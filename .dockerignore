@@ -16,3 +16,7 @@
 
 Dockerfile
 docker-compose*.yml
+
+.pnpm-store/
+**/*.db.before-*.bak*
+/EdgeGateway.WebApi/

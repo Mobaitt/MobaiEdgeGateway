@@ -1,0 +1,13 @@
+<component name="ProjectRunConfigurationManager">
+  <configuration default="false" name="EdgeGateway.WebApi (src)" type="DotNetProject" factoryName=".NET Project">
+    <option name="PROJECT_PATH" value="$PROJECT_DIR$/src/EdgeGateway.WebApi/EdgeGateway.WebApi.csproj" />
+    <option name="WORKING_DIRECTORY" value="$PROJECT_DIR$/src/EdgeGateway.WebApi" />
+    <option name="PROGRAM_PARAMETERS" value="" />
+    <option name="PASS_PARENT_ENVS" value="1" />
+    <option name="USE_EXTERNAL_CONSOLE" value="0" />
+    <option name="PROJECT_WORKING_DIRECTORY_TRACKING" value="0" />
+    <option name="PROJECT_ARGUMENTS_TRACKING" value="1" />
+    <option name="PROJECT_ENVS_TRACKING" value="1" />
+    <method v="2"><option name="Build" /></method>
+  </configuration>
+</component>

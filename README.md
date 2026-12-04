@@ -1,6 +1,6 @@
 # EdgeGateway 🚀
 
-> 一个面向工业边缘场景的采集网关项目，负责设备接入、点位采集、控制写入、规则处理、虚拟点计算和多通道数据转发。
+> 一个面向工业边缘场景的采集网关项目，负责设备接入、点位采集、控制写入、规则处理和多通道数据转发。
 
 🌐 **在线演示**: https://edgegateway.mobai.site
 
@@ -12,7 +12,6 @@
 - 📍 数据点配置与实时采集
 - 🎛️ 点位控制写入
 - 🧠 规则引擎处理
-- 🧮 虚拟点计算
 - 📤 多通道数据发送
 - 🔄 自动重连与运行状态监控
 - 🖥️ 可视化管理后台
@@ -85,27 +84,45 @@ Modbus 设备连接是从容器主动发起的。设备在局域网内时，点�
 
 ## 🧱 项目结构
 
+职责与依赖约定见 [代码分层与目录约定](docs/代码分层与目录约定.md)。
+
+```text
+MobaiEdgeGateway/
+├── src/
+│   ├── EdgeGateway.Domain/
+│   ├── EdgeGateway.Application/
+│   ├── EdgeGateway.Infrastructure/
+│   ├── EdgeGateway.Host/
+│   ├── EdgeGateway.WebApi/
+│   └── EdgeGateway.Web/
+├── tests/
+│   └── EdgeGateway.Tests/
+├── docs/
+├── EdgeGateway.sln
+└── Dockerfile
+```
+
 ### 后端项目
 
-- `EdgeGateway.Domain`
-  领域实体、枚举、接口、配置选项
+- `src/EdgeGateway.Domain`
+  按设备、点位、通道、规则和 Modbus 分包的领域模型与校验
 
-- `EdgeGateway.Application`
+- `src/EdgeGateway.Application`
   应用服务层，负责采集调度、点位控制、发送调度、设备管理、规则执行、运行状态维护
 
-- `EdgeGateway.Infrastructure`
-  数据库上下文、仓储实现、采集策略、发送策略、规则引擎、虚拟点基础设施
+- `src/EdgeGateway.Infrastructure`
+  数据库上下文、仓储实现、采集策略、发送策略、规则引擎
 
-- `EdgeGateway.Host`
-  依赖注入注册、数据库初始化、启动扩展
+- `src/EdgeGateway.Host`
+  组合应用层与基础设施注册，统一后台任务生命周期
 
-- `EdgeGateway.WebApi`
+- `src/EdgeGateway.WebApi`
   HTTP API 入口
 
 ### 前端项目
 
-- `edge-gateway-ui`
-  管理后台，负责设备、点位、通道、规则、虚拟点的配置与运行状态展示
+- `src/EdgeGateway.Web`
+  管理后台，负责设备、点位、通道、规则的配置与运行状态展示
 
 ---
 
@@ -154,7 +171,6 @@ Modbus 设备连接是从容器主动发起的。设备在局域网内时，点�
 
 - 规则引擎执行
 - 限幅、校验、转换、计算
-- 虚拟数据点表达式计算
 - 快照过期处理
 
 ### 📤 数据发送
@@ -171,7 +187,7 @@ Modbus 设备连接是从容器主动发起的。设备在局域网内时，点�
 ### 1. 采集主流程 📥
 
 1. 应用启动，初始化依赖注入和数据库
-2. `DataCollectionService` 启动聚合器与虚拟点计算器
+2. `DataCollectionService` 启动聚合器
 3. 加载所有启用设备
 4. 按设备启动独立采集任务
 5. 通过 `CollectionStrategyRegistry` 解析对应采集策略
@@ -292,7 +308,7 @@ Modbus 设备连接是从容器主动发起的。设备在局域网内时，点�
 
 相关入口：
 
-- `EdgeGateway.Host/ServiceCollectionExtensions.cs`
+- `src/EdgeGateway.Host/ServiceCollectionExtensions.cs`
 
 ---
 
@@ -300,45 +316,45 @@ Modbus 设备连接是从容器主动发起的。设备在局域网内时，点�
 
 ### 后端核心入口
 
-- `EdgeGateway.Host/ServiceCollectionExtensions.cs`
+- `src/EdgeGateway.Host/ServiceCollectionExtensions.cs`
   服务注册、数据库初始化、启动扩展
 
-- `EdgeGateway.Application/Services/DataCollectionService.cs`
+- `src/EdgeGateway.Application/Collection/DataCollectionService.cs`
   采集调度中心
 
-- `EdgeGateway.Application/Services/DataPointControlService.cs`
+- `src/EdgeGateway.Application/DataPoints/DataPointControlService.cs`
   点位控制写入
 
-- `EdgeGateway.Application/Services/DataSendService.cs`
+- `src/EdgeGateway.Application/Sending/DataSendService.cs`
   数据聚合发送
 
-- `EdgeGateway.Application/Services/CollectionStrategyRegistry.cs`
+- `src/EdgeGateway.Infrastructure/Communication/CollectionStrategyRegistry.cs`
   采集策略注册与解析
 
-- `EdgeGateway.WebApi/Controllers/DevicesController.cs`
+- `src/EdgeGateway.WebApi/Controllers/DevicesController.cs`
   设备、点位、控制相关 API
 
-- `EdgeGateway.Infrastructure/Data/GatewayDbContext.cs`
+- `src/EdgeGateway.Infrastructure/Persistence/Sqlite/GatewayDbContext.cs`
   数据库上下文
 
 ### 前端核心入口
 
-- `edge-gateway-ui/src/layouts/MainLayout.vue`
+- `src/EdgeGateway.Web/src/layouts/MainLayout.vue`
   主布局、导航、主题切换
 
-- `edge-gateway-ui/src/views/DevicesView.vue`
+- `src/EdgeGateway.Web/src/views/DevicesView.vue`
   设备管理页
 
-- `edge-gateway-ui/src/views/DataPointsView.vue`
+- `src/EdgeGateway.Web/src/views/DataPointsView.vue`
   数据点管理与控制页
 
-- `edge-gateway-ui/src/views/ChannelsView.vue`
+- `src/EdgeGateway.Web/src/views/ChannelsView.vue`
   通道管理页
 
-- `edge-gateway-ui/src/views/MappingsView.vue`
+- `src/EdgeGateway.Web/src/views/MappingsView.vue`
   通道与数据点映射页
 
-- `edge-gateway-ui/src/views/RulesView.vue`
+- `src/EdgeGateway.Web/src/views/RulesView.vue`
   规则管理页
 
 ---
@@ -365,7 +381,7 @@ Modbus 设备连接是从容器主动发起的。设备在局域网内时，点�
 
 ### 第一步：增加协议枚举 🏷️
 
-在 `EdgeGateway.Domain/Enums` 中补充 `CollectionProtocol` 枚举值。
+在 `src/EdgeGateway.Domain/Enums` 中补充 `CollectionProtocol` 枚举值。
 
 ### 第二步：实现采集策略 🛠️
 
@@ -385,7 +401,7 @@ Modbus 设备连接是从容器主动发起的。设备在局域网内时，点�
 
 ### 第三步：注册到 DI 🧩
 
-在 `EdgeGateway.Host/ServiceCollectionExtensions.cs` 中注册：
+在 `src/EdgeGateway.Infrastructure/DependencyInjection.cs` 中注册：
 
 ```csharp
 services.AddTransient<YourCollectionStrategy>();
@@ -420,7 +436,7 @@ registry.Register<YourCollectionStrategy>(CollectionProtocol.YourProtocol);
 
 ### 第一步：补充发送协议枚举 🏷️
 
-在 `EdgeGateway.Domain/Enums` 中增加新的 `SendProtocol`。
+在 `src/EdgeGateway.Domain/Enums` 中增加新的 `SendProtocol`。
 
 ### 第二步：实现发送策略 🛠️
 
@@ -467,7 +483,6 @@ registry.Register<YourSendStrategy>(SendProtocol.YourProtocol);
 - 设备级轮询
 - 协议策略采集
 - 规则引擎处理
-- 虚拟点计算
 - 聚合快照分发
 
 ### 扩展设备级采集调度 ⏱️
@@ -501,13 +516,6 @@ registry.Register<YourSendStrategy>(SendProtocol.YourProtocol);
 - 合法性校验
 - 默认值替换
 
-### 扩展虚拟点模式 🧮
-
-适合处理：
-
-- 表达式计算
-- 多点聚合
-- 派生指标
 
 ---
 
@@ -546,11 +554,6 @@ registry.Register<YourSendStrategy>(SendProtocol.YourProtocol);
 - 优先级
 - 失败处理方式
 
-### 虚拟点管理页 🧮
-
-- 表达式
-- 数据类型
-- 依赖点位
 
 ---
 
@@ -566,10 +569,10 @@ registry.Register<YourSendStrategy>(SendProtocol.YourProtocol);
 
 主题相关文件：
 
-- `edge-gateway-ui/src/styles/theme.css`
-- `edge-gateway-ui/src/styles/global.css`
-- `edge-gateway-ui/src/styles/page-patterns.css`
-- `edge-gateway-ui/src/composables/useTheme.ts`
+- `src/EdgeGateway.Web/src/styles/theme.css`
+- `src/EdgeGateway.Web/src/styles/global.css`
+- `src/EdgeGateway.Web/src/styles/page-patterns.css`
+- `src/EdgeGateway.Web/src/composables/useTheme.ts`
 
 ---
 
@@ -592,13 +595,13 @@ registry.Register<YourSendStrategy>(SendProtocol.YourProtocol);
 
 ```bash
 dotnet build EdgeGateway.sln
-dotnet run --project EdgeGateway.WebApi
+dotnet run --project src/EdgeGateway.WebApi
 ```
 
 ### 前端启动
 
 ```bash
-cd edge-gateway-ui
+cd src/EdgeGateway.Web
 npm install
 npm run dev
 ```
@@ -606,7 +609,7 @@ npm run dev
 ### 前端打包
 
 ```bash
-cd edge-gateway-ui
+cd src/EdgeGateway.Web
 npm run build
 ```
 
@@ -617,7 +620,7 @@ npm run build
 如有测试项目，可执行：
 
 ```bash
-dotnet test EdgeGateway.Tests
+dotnet test tests/EdgeGateway.Tests
 ```
 
 推荐开发时最少验证这几项：

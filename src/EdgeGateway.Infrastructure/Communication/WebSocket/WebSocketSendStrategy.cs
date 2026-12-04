@@ -1,0 +1,114 @@
+using EdgeGateway.Application.Abstractions.Sending;
+using EdgeGateway.Application.Sending.Models;
+using EdgeGateway.Domain.Channels;
+using System.Text.Json;
+using Microsoft.Extensions.Logging;
+
+namespace EdgeGateway.Infrastructure.Communication.WebSocket;
+
+/// <summary>
+/// 【发送策略实现】WebSocket 服务端推送策略
+/// 
+/// 作为 WebSocket 服务器，等待客户端连接，并将采集数据推送给订阅的客户端
+/// 
+/// 通道配置说明：
+///   Endpoint: WebSocket 路径，如 "/ws"
+///   ConfigJson: {
+///     "port": 5000,                    // WebSocket 服务端口（可选，默认使用 ASP.NET Core 监听端口）
+///     "subscribeTopic": "device/data", // 默认订阅主题
+///     "heartbeatInterval": 30000       // 心跳间隔（毫秒）
+///   }
+/// </summary>
+public class WebSocketSendStrategy : ISendStrategy
+{
+    private readonly ILogger<WebSocketSendStrategy> _logger;
+    private readonly WebSocketConnectionManager _connectionManager;
+    private readonly ISendStrategyRegistry _sendStrategyRegistry;
+
+    private string _subscribeTopic = "device/data";
+
+    public WebSocketSendStrategy(
+        ILogger<WebSocketSendStrategy> logger,
+        WebSocketConnectionManager connectionManager,
+        ISendStrategyRegistry sendStrategyRegistry)
+    {
+        _logger = logger;
+        _connectionManager = connectionManager;
+        _sendStrategyRegistry = sendStrategyRegistry;
+    }
+
+    /// <inheritdoc/>
+    public string ProtocolName => "WebSocket";
+
+    /// <inheritdoc/>
+    public Task InitializeAsync(Channel channel, CancellationToken cancellationToken = default)
+    {
+        // 使用通道配置中的订阅主题
+        _subscribeTopic = channel.WsSubscribeTopic ?? "device/data";
+
+        _logger.LogInformation(
+            "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n" +
+            "WebSocket 服务端策略已启动\n" +
+            "  通道：{ChannelName}\n" +
+            "  订阅地址：ws://<host>:5000/ws\n" +
+            "  订阅主题：{Topic}\n" +
+            "  \n" +
+            "  客户端连接示例:\n" +
+            "    Apifox: ws://localhost:5000/ws?topic={Topic}\n" +
+            "    Header: X-Subscribe-Topic: {Topic}\n" +
+            "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━",
+            channel.Name, _subscribeTopic, _subscribeTopic, _subscribeTopic);
+
+        return Task.CompletedTask;
+    }
+
+    /// <inheritdoc/>
+    /// <remarks>
+    /// 将采集数据推送给所有订阅了该主题的 WebSocket 客户端
+    /// 包含所有数据点（即使质量为 Uncertain/Bad），确保数据结构完整
+    /// </remarks>
+    public async Task<SendResult> SendAsync(SendPackage package, CancellationToken cancellationToken = default)
+    {
+        try
+        {
+            // 构建推送数据（包含所有数据点，不过滤质量）
+            // 格式统一为：{ "name": "DEV_SIMULATOR_001.DEV_SIMULATOR_001.Temperature", "value": 61.42, "unit": "℃", "quality": "Good" }
+            var payload = new
+            {
+                type = "data",
+                timestamp = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+                channelCode = package.Channel.Code,
+                channelName = package.Channel.Name,
+                data = package.DataList
+                    .Select(d => new
+                    {
+                        name = d.Tag,  // 使用完整 Tag（设备编码。数据点 Tag）
+                        value = d.Value,
+                        unit = d.Unit ?? string.Empty,
+                        quality = d.Quality.ToString()
+                    })
+            };
+
+            var json = JsonSerializer.Serialize(payload);
+
+            // 推送给订阅该主题的客户端
+            await _connectionManager.BroadcastToTopicAsync(_subscribeTopic, json);
+
+            return SendResult.Success(package.DataList.Count());
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "WebSocket 推送失败，通道：{Channel}", package.Channel.Name);
+            return SendResult.Failure(ex.Message);
+        }
+    }
+
+    /// <inheritdoc/>
+    public async Task DisposeAsync()
+    {
+        // 关闭所有客户端连接
+        await _connectionManager.CloseTopicAsync(_subscribeTopic);
+
+        _logger.LogInformation("WebSocket 服务端策略已停止");
+    }
+}

@@ -58,9 +58,22 @@ tmp/
 temp/
 *.tmp
 
-/EdgeGateway.WebApi/gateway.db-wal
-/EdgeGateway.WebApi/gateway.db-shm
-/EdgeGateway.WebApi/output
+/src/EdgeGateway.WebApi/gateway.db-wal
+/src/EdgeGateway.WebApi/gateway.db-shm
+/src/EdgeGateway.WebApi/output
 
-*/wwwroot/*
+**/wwwroot/
+**/output/
+**/.vite/
+*.db
+*.db-shm
+*.db-wal
+*.log
 .build-verify
+
+# Local dependency cache and database migration backups
+.pnpm-store/
+*.db.before-*.bak*
+
+# Old local database files retained while Rider holds their connection
+/EdgeGateway.WebApi/*.db*

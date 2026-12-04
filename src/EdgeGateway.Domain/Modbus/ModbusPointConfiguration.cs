@@ -1,0 +1,52 @@
+using EdgeGateway.Domain.DataPoints;
+using System.Globalization;
+
+namespace EdgeGateway.Domain.Modbus;
+
+public static class ModbusPointConfiguration
+{
+    public static string? Normalize(DataPoint point)
+    {
+        ModbusAddress parsed;
+        try { parsed = ModbusAddress.Parse(point.Address); }
+        catch (FormatException ex) { return ex.Message; }
+        if (parsed.BitIndex.HasValue) point.DataType = DataValueType.Bool;
+        if (!double.IsFinite(point.Scale) || !double.IsFinite(point.Offset)) return "倍率和偏移须为有限数值";
+        if (point.DataType is not (DataValueType.Bool or DataValueType.Int16 or DataValueType.UInt16 or DataValueType.Int32 or DataValueType.UInt32 or DataValueType.Float32 or DataValueType.Float64))
+            return "Modbus 数据类型须为 Bool、Int16、UInt16、Int32、UInt32、Float32 或 Float64";
+        if (point.DataType == DataValueType.Bool)
+        {
+            if (parsed.FunctionCode is 3 or 4 && !parsed.BitIndex.HasValue) return "寄存器 Bool 须指定 0～15 的位索引，例如 40001.4";
+            if (point.Scale != 1 || point.Offset != 0) return "Bool 的倍率须为 1，偏移须为 0";
+        }
+        point.Address = parsed.ToString();
+        point.RegisterLength = point.DataType switch
+        {
+            DataValueType.Int32 or DataValueType.UInt32 or DataValueType.Float32 => 2,
+            DataValueType.Int64 or DataValueType.UInt64 or DataValueType.Float64 => 4,
+            _ => 1
+        };
+        if (point.ModbusSlaveId is < 1 or > 247) return "Invalid Modbus slave ID";
+        if (parsed.FunctionCode is 1 or 2)
+            point.ModbusByteOrder = null;
+        else
+        {
+            point.ModbusByteOrder ??= ModbusByteOrder.ABCD;
+            if (!Enum.IsDefined(point.ModbusByteOrder.Value) || (point.RegisterLength == 1 && point.ModbusByteOrder is not (ModbusByteOrder.ABCD or ModbusByteOrder.BADC)))
+                return point.RegisterLength == 1 ? "16 位寄存器的字节序须为 AB 或 BA" : "Invalid byte order";
+        }
+        if (parsed.FunctionCode is 1 or 2 && point.DataType != DataValueType.Bool)
+            return "Coils and discrete inputs require Boolean data";
+        if (point.IsControllable && parsed.IsReadOnly) return "输入数据区为只读，不能允许控制";
+        if (parsed.Offset + point.RegisterLength > 65536) return "Register range exceeds Modbus address space";
+        return null;
+    }
+
+    public static object? ApplyTransform(DataPoint point, object? value)
+    {
+        if (value is double doubleValue && !double.IsFinite(doubleValue) || value is float floatValue && !float.IsFinite(floatValue)) return null;
+        if (value == null || value is bool or string || (point.Scale == 1 && point.Offset == 0)) return value;
+        var result = Convert.ToDouble(value, CultureInfo.InvariantCulture) * point.Scale + point.Offset;
+        return double.IsFinite(result) ? result : null;
+    }
+}

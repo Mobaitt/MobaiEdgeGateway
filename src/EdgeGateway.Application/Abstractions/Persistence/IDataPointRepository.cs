@@ -1,0 +1,38 @@
+using EdgeGateway.Domain.DataPoints;
+
+namespace EdgeGateway.Application.Abstractions.Persistence;
+
+/// <summary>
+/// 数据点仓储接口
+/// 定义数据点实体的持久化操作契约
+/// </summary>
+public interface IDataPointRepository
+{
+    /// <summary>根据ID获取数据点</summary>
+    Task<DataPoint?> GetByIdAsync(int id);
+
+    Task<DataPoint?> GetByTagAsync(string tag);
+
+    /// <summary>获取指定设备下的所有数据点</summary>
+    Task<IEnumerable<DataPoint>> GetByDeviceIdAsync(int deviceId);
+
+    Task<(List<DataPoint> Items, int Total)> GetPagedByDeviceIdAsync(
+        int deviceId,
+        int page,
+        int pageSize,
+        string? search = null,
+        int? dataType = null,
+        bool? isEnabled = null);
+
+    /// <summary>新增数据点</summary>
+    Task<DataPoint> AddAsync(DataPoint dataPoint);
+
+    /// <summary>更新数据点信息</summary>
+    Task UpdateAsync(DataPoint dataPoint);
+
+    /// <summary>一次事务保存模板套用产生的全部新增和更新。</summary>
+    Task SaveRangeAsync(IReadOnlyCollection<DataPoint> dataPoints, CancellationToken cancellationToken = default);
+
+    /// <summary>删除数据点（级联删除相关映射关系）</summary>
+    Task DeleteAsync(int id);
+}
