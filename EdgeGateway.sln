@@ -13,10 +13,6 @@ EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "EdgeGateway.Tests", "tests\EdgeGateway.Tests\EdgeGateway.Tests.csproj", "{6E7F11A4-7A8C-4FE3-9B1A-0A2C3B4D5E6F}"
 EndProject
 Project("{2150E333-8FDC-42A3-9474-1A3956D46DE8}") = "src", "src", "{D7314C74-B98F-4AD9-91FD-51446DAA0721}"
-	ProjectSection(SolutionItems) = preProject
-		src\EdgeGateway.Web\package.json = src\EdgeGateway.Web\package.json
-		src\EdgeGateway.Web\vite.config.ts = src\EdgeGateway.Web\vite.config.ts
-	EndProjectSection
 EndProject
 Project("{2150E333-8FDC-42A3-9474-1A3956D46DE8}") = "tests", "tests", "{D7314C74-B98F-4AD9-91FD-51446DAA0722}"
 EndProject

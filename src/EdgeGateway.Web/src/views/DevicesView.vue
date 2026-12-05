@@ -24,11 +24,12 @@
       <span class="total-hint mono">共 {{ filteredDevices.length }} 台设备</span>
     </div>
 
-    <div class="devices-grid">
+    <div class="devices-scroll" role="region" aria-label="设备卡片列表" tabindex="0">
+    <div class="devices-grid management-grid">
       <div
         v-for="device in filteredDevices"
         :key="device.id"
-        class="device-card"
+        class="device-card management-card"
         :class="{ disabled: !device.isEnabled }"
       >
         <div class="card-head">
@@ -45,17 +46,14 @@
         </div>
 
         <div class="card-body">
-          <div class="device-name">{{ device.name }}</div>
-          <div class="device-code mono">{{ device.code }}</div>
-          <div class="device-protocol">
-            <el-tag
-              :style="{ background: getProtocolBg(device.protocolValue), color: getProtocolColor(device.protocolValue), border: 'none' }"
-              size="small"
-            >
+          <div class="card-title">{{ device.name }}</div>
+          <div class="card-code mono">{{ device.code }}</div>
+          <div class="card-protocol">
+            <el-tag class="card-protocol-tag" size="small">
               {{ device.protocol }}
             </el-tag>
           </div>
-          <div class="device-address mono">
+          <div class="card-address mono">
             <el-icon size="12"><Location /></el-icon>
             {{ device.address }}{{ device.port ? `:${device.port}` : '' }}
           </div>
@@ -80,7 +78,7 @@
             <span class="runtime-label">异常信息</span>
             <span class="runtime-value">{{ device.lastError }}</span>
           </div>
-          <div v-if="device.description" class="device-desc">{{ device.description }}</div>
+          <div v-if="device.description" class="card-description">{{ device.description }}</div>
         </div>
 
         <div class="card-foot">
@@ -100,20 +98,21 @@
             </div>
           </div>
           <div class="foot-actions">
-            <el-button size="small" text @click="goDataPoints(device)">
+            <el-button size="small" text title="管理数据点" aria-label="管理数据点" @click="goDataPoints(device)">
               <el-icon><DataLine /></el-icon>
             </el-button>
-            <el-button size="small" text @click="openEdit(device)">
+            <el-button size="small" text title="编辑设备" aria-label="编辑设备" @click="openEdit(device)">
               <el-icon><Edit /></el-icon>
             </el-button>
-            <el-button size="small" text type="danger" @click="confirmDelete(device)">
+            <el-button size="small" text type="danger" title="删除设备" aria-label="删除设备" @click="confirmDelete(device)">
               <el-icon><Delete /></el-icon>
             </el-button>
           </div>
         </div>
       </div>
 
-      <AddCard class="device-card" text="新增设备" @click="openCreate" />
+      <AddCard class="device-card management-card" text="新增设备" @click="openCreate" />
+    </div>
     </div>
 
     <DeviceDialog
@@ -190,15 +189,7 @@ const filteredDevices = computed(() => {
   })
 })
 
-const getProtocolColor = (value: number) => {
-  const protocol = CollectionProtocolOptions.value.find(p => p.value === value)
-  return protocol ? '#38dcc4' : '#8fa5c5'
-}
 
-const getProtocolBg = (value: number) => {
-  const protocol = CollectionProtocolOptions.value.find(p => p.value === value)
-  return protocol ? `${protocol.color}22` : '#8fa5c522'
-}
 
 const fetchDevices = async () => {
   try {
@@ -353,13 +344,49 @@ onUnmounted(() => {
 </script>
 
 <style scoped lang="scss">
+@use '@/styles/management-card' as cards;
+@include cards.management-card;
+
+.devices-view {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.devices-view > :deep(.page-header) {
+  flex: 0 0 auto;
+  margin-bottom: 18px;
+}
+
+.devices-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+  scrollbar-width: thin;
+  scrollbar-color: var(--border-muted) transparent;
+  padding: 3px 4px 12px;
+}
+
+.devices-scroll:focus-visible {
+  outline: 1px solid var(--cyan);
+  outline-offset: -1px;
+  border-radius: 8px;
+}
+
 .toolbar {
+  flex: 0 0 auto;
   display: flex;
   align-items: center;
   gap: 12px;
   min-height: 58px;
   min-width: 0;
-  margin-bottom: 20px;
+  margin-bottom: 14px;
   padding: 10px 14px;
   flex-wrap: wrap;
 }
@@ -370,144 +397,27 @@ onUnmounted(() => {
   margin-left: auto;
 }
 
-.devices-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(min(100%, 380px), 1fr));
-  gap: 20px;
-  min-width: 0;
-}
 
-.device-card {
-  background: var(--bg-card);
-  border: 1px solid var(--border-subtle);
-  border-radius: var(--radius-lg);
-  padding: 20px;
-  display: flex;
-  flex-direction: column;
-  gap: 14px;
-  transition: all 0.25s ease;
-  position: relative;
-  overflow: hidden;
-  min-width: 0;
-  min-height: 360px;
 
-  &::before {
-    content: '';
-    position: absolute;
-    top: 0;
-    left: 0;
-    right: 0;
-    height: 3px;
-    background: linear-gradient(90deg, transparent, var(--cyan), transparent);
-    opacity: 0;
-    transition: opacity 0.25s;
-  }
 
-  &:hover {
-    border-color: var(--cyan);
-    box-shadow: 0 8px 32px rgba(0, 255, 255, 0.1);
-    transform: translateY(-2px);
-  }
 
-  &:hover::before {
-    opacity: 1;
-  }
 
-  &.disabled {
-    opacity: 0.5;
-    filter: grayscale(0.3);
 
-    &:hover {
-      transform: none;
-    }
-  }
-}
 
-.card-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-}
 
-.status-indicator {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
 
-.status-text {
-  font-size: 12px;
-  color: var(--text-secondary);
-  font-weight: 500;
-}
 
-.pulse-dot {
-  width: 10px;
-  height: 10px;
-  border-radius: 50%;
-  background: #8fa5c5;
 
-  &.online {
-    background: #38dcc4;
-    box-shadow: 0 0 0 4px rgba(56, 220, 196, 0.18);
-  }
 
-  &.offline {
-    background: #8fa5c5;
-  }
 
-  &.warning {
-    background: #f2b24d;
-    box-shadow: 0 0 0 4px rgba(242, 178, 77, 0.18);
-  }
 
-  &.error {
-    background: #ef6b73;
-    box-shadow: 0 0 0 4px rgba(239, 107, 115, 0.18);
-  }
-}
 
-.card-body {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  padding: 8px 0;
-  flex: 1 1 auto;
-}
 
-.device-name {
-  font-size: 16px;
-  font-weight: 700;
-  color: var(--text-primary);
-  letter-spacing: 0.02em;
-}
 
-.device-code {
-  font-size: 11px;
-  color: var(--text-muted);
-  font-family: var(--font-mono);
-  background: var(--bg-base);
-  padding: 3px 8px;
-  border-radius: 4px;
-  align-self: flex-start;
-}
 
-.device-protocol {
-  align-self: flex-start;
-}
 
-.device-address {
-  font-size: 12px;
-  color: var(--text-secondary);
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  word-break: break-all;
 
-  .el-icon {
-    flex-shrink: 0;
-  }
-}
+
 
 .device-runtime {
   display: flex;
@@ -530,76 +440,22 @@ onUnmounted(() => {
   color: #ef6b73;
 }
 
-.device-desc {
-  font-size: 12px;
-  color: var(--text-muted);
-  line-height: 1.5;
-  display: -webkit-box;
-  -webkit-line-clamp: 2;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
-}
 
-.card-foot {
-  display: flex;
-  align-items: flex-start;
-  flex-wrap: wrap;
-  gap: 10px;
-  border-top: 1px solid var(--border-subtle);
-  padding-top: 12px;
-  margin-top: 4px;
-}
 
-.card-foot { margin-top: auto; }
 
-.stats-row {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 16px;
-  min-width: 0;
-}
 
-.stat-item {
-  display: flex;
-  align-items: center;
-  gap: 5px;
-  font-size: 12px;
-  color: var(--text-secondary);
 
-  .mono {
-    font-size: 14px;
-    font-weight: 600;
-    color: var(--cyan);
-  }
-}
 
-.stat-label {
-  font-size: 11px;
-  color: var(--text-muted);
-}
 
-.dp-count {
-  font-size: 15px;
-  font-weight: 700;
-  color: var(--text-accent);
-}
 
-.foot-actions {
-  display: flex;
-  align-items: center;
-  margin-left: auto;
-  flex-shrink: 0;
-  gap: 4px;
 
-  .el-button {
-    font-size: 12px;
-    padding: 4px 8px;
-  }
-}
+
+
+
+
 
 .device-card.add-card {
-  min-height: 360px;
+  min-height: 310px;
 }
 
 @media (max-width: 640px) {

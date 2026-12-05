@@ -26,7 +26,7 @@
 
     <div class="table-wrap">
       <AppTable :data="templates" :loading="loading" row-key="id">
-        <el-table-column prop="name" label="模板名称" min-width="220" />
+          <el-table-column prop="name" label="模板名称" min-width="220" />
         <el-table-column prop="description" label="描述" min-width="260" show-overflow-tooltip />
         <el-table-column prop="protocol" label="协议" width="120" />
         <el-table-column prop="pointCount" label="点位数" width="100" align="center" />
@@ -71,17 +71,17 @@
         <div class="point-table-wrap">
           <AppTable :data="detail.points" border max-height="480" class="point-table">
           <el-table-column type="index" width="55" />
-          <el-table-column label="名称" min-width="150">
+          <el-table-column label="名称" width="275">
             <template #default="{ row }"><el-input v-if="editing" v-model="row.name" size="small" /><span v-else>{{ row.name }}</span></template>
           </el-table-column>
-          <el-table-column label="Tag 后缀" min-width="180">
+          <el-table-column label="Tag 后缀" min-width="250">
             <template #default="{ row }"><el-input v-if="editing" v-model="row.tagSuffix" size="small" /><span v-else class="mono">{{ row.tagSuffix }}</span></template>
           </el-table-column>
-          <el-table-column label="地址" width="140">
+          <el-table-column label="地址" width="165">
             <template #default="{ row }"><el-input v-if="editing" v-model="row.address" size="small" /><span v-else class="mono">{{ row.address }}</span></template>
           </el-table-column>
 
-          <el-table-column label="寄存器数" width="100">
+          <el-table-column label="寄存器数" width="155">
             <template #default="{ row }">
               <el-select v-if="editing" v-model="row.registerLength" size="small">
                 <el-option v-for="option in registerLengthOptions" :key="option.value" :label="option.label" :value="option.value" />
@@ -90,7 +90,7 @@
             </template>
           </el-table-column>
 
-          <el-table-column label="类型" width="120">
+          <el-table-column label="类型" width="145">
             <template #default="{ row }"><el-select v-if="editing" v-model="row.dataType" size="small" @change="syncRegisterLength(row)"><el-option v-for="type in dataTypeOptions" :key="type.value" :label="type.label" :value="type.value" /></el-select><span v-else>{{ dataTypeLabel(row.dataType) }}</span></template>
           </el-table-column>
           <el-table-column label="启用" width="80" align="center">
@@ -348,16 +348,22 @@ onMounted(async () => {
   --el-table-tr-bg-color: transparent;
   --el-table-bg-color: transparent;
   :deep(.el-table__header-wrapper th) {
-    height: 42px;
+    height: 40px;
+    padding: 8px 0;
     background: rgba(56, 220, 196, .06);
     color: var(--cyan);
     font-size: 12px;
     font-weight: 700;
   }
   :deep(.el-table__body-wrapper td) {
-    height: 46px;
+    height: 42px;
+    padding: 6px 0;
     color: var(--text-secondary);
     font-size: 12px;
+  }
+  :deep(.el-table .cell) {
+    padding: 0 12px;
+    line-height: 18px;
   }
   :deep(.el-table__body tr:hover > td) { background: rgba(56, 220, 196, .06) !important; }
   :deep(.el-input__wrapper), :deep(.el-select__wrapper) { box-shadow: 0 0 0 1px rgba(103, 145, 190, .32) inset; }

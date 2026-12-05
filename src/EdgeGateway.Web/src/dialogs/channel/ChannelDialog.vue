@@ -1,277 +1,96 @@
-﻿<template>
+<template>
   <el-dialog
     :model-value="modelValue"
     :title="editingChannel ? '编辑发送通道' : '新增发送通道'"
-    width="840px"
+    width="960px"
+    append-to-body
     destroy-on-close
     class="app-dialog channel-dialog"
     align-center
     @update:model-value="$emit('update:modelValue', $event)"
     @close="handleClose"
   >
-    <el-form
-      ref="formRef"
-      :model="form"
-      :rules="rules"
-      label-width="96px"
-      label-position="left"
-      class="channel-form"
-    >
-      <FormSection title="基本信息" icon="Document" class="compact">
-        <el-row :gutter="16">
-          <el-col :span="12">
-            <el-form-item label="通道名称" prop="name">
-              <el-input
-                v-model="form.name"
-                placeholder="如：云端 MQTT"
-                @blur="handleNameBlur"
-              />
-            </el-form-item>
-          </el-col>
-          <el-col :span="12">
-            <el-form-item label="通道编码" prop="code">
-              <div class="input-with-btn">
-                <el-input
-                  v-model="form.code"
-                  placeholder="全局唯一编码，如 CH_MQTT_01"
-                  class="input-field"
-                />
-                <el-button size="small" text class="btn-auto-generate" @click="handleGenerateCode">
-                  <el-icon><MagicStick /></el-icon>
-                  <span>自动生成</span>
-                </el-button>
-              </div>
-            </el-form-item>
-          </el-col>
-        </el-row>
-        <el-form-item label="描述">
-          <el-input
-            v-model="form.description"
-            type="textarea"
-            :rows="1"
-            placeholder="可选描述信息"
-            autosize
-          />
-        </el-form-item>
+    <el-form ref="formRef" :model="form" :rules="rules" label-position="top" class="channel-form">
+      <FormSection title="基本信息" icon="Document" class="channel-section">
+        <template #actions>
+          <div class="section-toggle"><span>启用通道</span><el-switch v-model="form.isEnabled" aria-label="启用通道" /></div>
+        </template>
+        <div class="fields-grid">
+          <el-form-item label="通道名称" prop="name">
+            <el-input v-model="form.name" placeholder="如：云端 MQTT" @blur="handleNameBlur" />
+          </el-form-item>
+          <el-form-item label="通道编码" prop="code">
+            <div class="input-with-btn">
+              <el-input v-model="form.code" placeholder="如：CH_MQTT_01" class="input-field" />
+              <el-button v-if="!editingChannel" size="small" text class="btn-auto-generate" @click="handleGenerateCode">
+                <el-icon><MagicStick /></el-icon>自动生成
+              </el-button>
+            </div>
+          </el-form-item>
+        </div>
+        <el-form-item label="描述"><el-input v-model="form.description" placeholder="选填，补充通道用途或目标系统" /></el-form-item>
       </FormSection>
 
-      <FormSection title="协议配置" icon="Setting" class="compact">
-        <el-row :gutter="16">
-          <el-col :span="form.protocol === 2 ? 12 : 24">
-            <el-form-item label="发送协议" prop="protocol">
-              <el-select v-model="form.protocol" placeholder="选择协议" style="width: 100%">
-                <el-option
-                  v-for="o in protocolOptions"
-                  :key="o.value"
-                  :label="o.label"
-                  :value="o.value"
-                >
-                  <div class="protocol-option">
-                    <span>{{ o.label }}</span>
-                    <span class="protocol-desc">{{ o.desc }}</span>
-                  </div>
-                </el-option>
-              </el-select>
-            </el-form-item>
-          </el-col>
-          <el-col v-if="form.protocol === 2" :span="12">
-            <el-form-item label="运行模式">
-              <el-radio-group v-model="form.httpMode" class="mode-radio-group">
-                <el-radio label="client">
-                  <el-icon><Upload /></el-icon> 客户端
-                </el-radio>
-                <el-radio label="server">
-                  <el-icon><Download /></el-icon> 服务端
-                </el-radio>
-              </el-radio-group>
-            </el-form-item>
-          </el-col>
-        </el-row>
-
-        <!-- 协议提示 -->
-        <div v-if="form.protocol === 5" class="protocol-hint protocol-hint-inline">
-          <el-icon class="hint-icon"><InfoFilled /></el-icon>
-          <span>WebSocket 服务端，数据推送给订阅客户端。</span>
-          <code v-if="channelLink" class="hint-code">{{ channelLink }}</code>
-          <el-button
-            v-if="channelLink"
-            size="small"
-            text
-            class="copy-link-button"
-            @click="copyChannelLink"
-          >
-            <el-icon><CopyDocument /></el-icon>
-            复制链接
-          </el-button>
-        </div>
-        <div v-else-if="form.protocol === 2 && form.httpMode === 'client'" class="protocol-hint protocol-hint-inline">
-          <el-icon class="hint-icon"><InfoFilled /></el-icon>
-          <span>HTTP 客户端，主动 POST 到目标接口。</span>
-        </div>
-        <div v-else-if="form.protocol === 2 && form.httpMode === 'server'" class="protocol-hint protocol-hint-inline">
-          <el-icon class="hint-icon"><InfoFilled /></el-icon>
-          <span>HTTP 服务端，GET 获取数据。</span>
-          <code v-if="channelLink" class="hint-code">{{ channelLink }}</code>
-          <el-button
-            v-if="channelLink"
-            size="small"
-            text
-            class="copy-link-button"
-            @click="copyChannelLink"
-          >
-            <el-icon><CopyDocument /></el-icon>
-            复制链接
-          </el-button>
-        </div>
-        <div v-else-if="form.protocol === 1" class="protocol-hint protocol-hint-inline">
-          <el-icon class="hint-icon"><InfoFilled /></el-icon>
-          <span>发布到 MQTT 主题，支持 QoS。</span>
-          <code class="hint-code">edge/device/data</code>
-        </div>
-        <div v-else-if="form.protocol === 4" class="protocol-hint protocol-hint-inline">
-          <el-icon class="hint-icon"><InfoFilled /></el-icon>
-          <span>追加写入本地 JSON（NDJSON）。</span>
-        </div>
-      </FormSection>
-
-      <FormSection title="连接配置" icon="Connection" class="compact">
-        <el-form-item label="端点地址" prop="endpoint">
-          <el-input
-            v-model="form.endpoint"
-            :placeholder="getEndpointPlaceholder(form.protocol)"
-          />
-        </el-form-item>
-
-        <!-- MQTT 协议配置 -->
-        <template v-if="form.protocol === 1">
-          <el-row :gutter="16">
-            <el-col :span="12">
-              <el-form-item label="主题" prop="mqttTopic">
-                <el-input v-model="form.mqttTopic" placeholder="edge/device/data" />
-              </el-form-item>
-            </el-col>
-            <el-col :span="12">
-              <el-form-item label="客户端 ID">
-                <el-input v-model="form.mqttClientId" placeholder="device_001" />
-              </el-form-item>
-            </el-col>
-          </el-row>
-          <el-row :gutter="16">
-            <el-col :span="12">
-              <el-form-item label="用户名">
-                <el-input v-model="form.mqttUsername" placeholder="可选" />
-              </el-form-item>
-            </el-col>
-            <el-col :span="12">
-              <el-form-item label="密码">
-                <el-input v-model="form.mqttPassword" type="password" placeholder="可选" />
-              </el-form-item>
-            </el-col>
-          </el-row>
-          <el-form-item label="QoS">
-            <el-radio-group v-model="form.mqttQos">
-              <el-radio :label="0">0 - 至多一次</el-radio>
-              <el-radio :label="1">1 - 至少一次</el-radio>
-              <el-radio :label="2">2 - 只有一次</el-radio>
+      <FormSection title="连接与发送" icon="Connection" class="channel-section">
+        <div class="fields-grid">
+          <el-form-item label="发送协议" prop="protocol">
+            <el-select v-model="form.protocol" placeholder="选择发送协议">
+              <el-option v-for="o in protocolOptions" :key="o.value" :label="o.label" :value="o.value" />
+            </el-select>
+          </el-form-item>
+          <el-form-item v-if="form.protocol === 2" label="运行模式">
+            <el-radio-group v-model="form.httpMode" class="http-mode-toggle">
+              <el-radio-button label="client">主动发送</el-radio-button>
+              <el-radio-button label="server">提供数据接口</el-radio-button>
             </el-radio-group>
           </el-form-item>
-        </template>
-
-        <!-- HTTP 客户端配置 -->
-        <template v-if="form.protocol === 2 && form.httpMode === 'client'">
-          <el-row :gutter="16">
-            <el-col :span="8">
-              <el-form-item label="HTTP 方法">
-                <el-select v-model="form.httpMethod" style="width: 100%">
-                  <el-option label="POST" value="POST" />
-                  <el-option label="PUT" value="PUT" />
-                </el-select>
-              </el-form-item>
-            </el-col>
-            <el-col :span="8">
-              <el-form-item label="认证 Token">
-                <el-input v-model="form.httpToken" type="password" placeholder="Bearer xxx" />
-              </el-form-item>
-            </el-col>
-            <el-col :span="8">
-              <el-form-item label="超时 (ms)">
-                <el-input-number
-                  v-model="form.httpTimeout"
-                  :min="1000"
-                  :max="60000"
-                  :step="1000"
-                  style="width: 100%"
-                  controls-position="right"
-                />
-              </el-form-item>
-            </el-col>
-          </el-row>
-        </template>
-
-        <!-- HTTP 服务端提示 -->
-        <div v-if="form.protocol === 2 && form.httpMode === 'server'" class="protocol-hint protocol-hint-inline">
-          <el-icon class="hint-icon"><InfoFilled /></el-icon>
-          <span>服务端复用当前访问地址和端口。</span>
+          <el-form-item v-if="form.protocol === 1" label="消息质量（QoS）">
+            <el-select v-model="form.mqttQos">
+              <el-option label="0 · 至多一次" :value="0" />
+              <el-option label="1 · 至少一次" :value="1" />
+              <el-option label="2 · 恰好一次" :value="2" />
+            </el-select>
+          </el-form-item>
+          <el-form-item v-if="form.protocol === 5" label="订阅主题">
+            <el-input v-model="form.wsSubscribeTopic" placeholder="device/data" />
+          </el-form-item>
         </div>
-
-        <!-- WebSocket 配置 -->
-        <template v-if="form.protocol === 5">
-          <el-row :gutter="16">
-            <el-col :span="12">
-              <el-form-item label="订阅主题">
-                <el-input v-model="form.wsSubscribeTopic" placeholder="device/data" />
-              </el-form-item>
-            </el-col>
-            <el-col :span="12">
-              <el-form-item label="心跳间隔 (ms)">
-                <el-input-number
-                  v-model="form.wsHeartbeatInterval"
-                  :min="5000"
-                  :max="120000"
-                  :step="5000"
-                  style="width: 100%"
-                  controls-position="right"
-                />
-              </el-form-item>
-            </el-col>
-          </el-row>
+        <template v-if="form.protocol !== null">
+          <el-form-item v-if="form.protocol !== 5" :label="endpointLabel" prop="endpoint">
+            <el-input v-model="form.endpoint" :placeholder="endpointPlaceholder" />
+          </el-form-item>
+          <div v-if="form.protocol === 1" class="fields-grid">
+            <el-form-item label="发布主题"><el-input v-model="form.mqttTopic" placeholder="edge/device/data" /></el-form-item>
+            <el-form-item label="客户端 ID"><el-input v-model="form.mqttClientId" placeholder="选填，留空自动生成" /></el-form-item>
+          </div>
+          <div v-if="isHttpClient" class="fields-grid">
+            <el-form-item label="请求方法">
+              <el-select v-model="form.httpMethod"><el-option label="POST" value="POST" /><el-option label="PUT" value="PUT" /></el-select>
+            </el-form-item>
+            <el-form-item label="请求超时（ms）">
+              <el-input-number v-model="form.httpTimeout" :min="1000" :max="60000" :step="1000" controls-position="right" />
+            </el-form-item>
+          </div>
+          <el-form-item v-if="channelLink && (form.protocol === 5 || form.endpoint.trim())" :label="form.protocol === 5 ? '订阅链接' : '访问链接'">
+            <el-input :model-value="channelLink" readonly class="link-input">
+              <template #append><el-button :icon="CopyDocument" title="复制链接" aria-label="复制链接" @click="copyChannelLink" /></template>
+            </el-input>
+          </el-form-item>
+          <p v-if="form.protocol === 4" class="field-note">按 NDJSON 格式逐行追加，路径相对于网关运行目录。</p>
         </template>
+      </FormSection>
 
-        <!-- 文件配置 -->
-        <template v-if="form.protocol === 4">
-          <el-row :gutter="16">
-            <el-col :span="12">
-              <el-form-item label="文件格式">
-                <el-select v-model="form.fileFormat" style="width: 100%">
-                  <el-option label="JSON" value="json" />
-                  <el-option label="CSV" value="csv" />
-                </el-select>
-              </el-form-item>
-            </el-col>
-            <el-col :span="12">
-              <el-form-item label="保存路径">
-                <el-input v-model="form.filePath" placeholder="./output/data.json" />
-              </el-form-item>
-            </el-col>
-          </el-row>
-        </template>
-
-        <el-form-item label="是否启用" class="form-item-inline">
-          <el-switch v-model="form.isEnabled" active-color="#38dcc4" />
-          <span class="form-hint">停用后停止发送</span>
-        </el-form-item>
+      <FormSection v-if="hasAuthentication" title="身份认证（可选）" icon="Lock" class="channel-section">
+        <div v-if="form.protocol === 1" class="fields-grid">
+          <el-form-item label="用户名"><el-input v-model="form.mqttUsername" placeholder="无需认证可留空" autocomplete="off" /></el-form-item>
+          <el-form-item label="密码"><el-input v-model="form.mqttPassword" type="password" show-password placeholder="无需认证可留空" autocomplete="new-password" /></el-form-item>
+        </div>
+        <el-form-item v-else label="Bearer Token"><el-input v-model="form.httpToken" type="password" show-password placeholder="无需认证可留空" autocomplete="new-password" /></el-form-item>
       </FormSection>
     </el-form>
-
     <template #footer>
       <el-button @click="handleCancel">取消</el-button>
-      <el-button
-        type="primary"
-        :loading="submitting"
-        @click="handleSubmit"
-      >
-        {{ editingChannel ? '保存修改' : '创建通道' }}
-      </el-button>
+      <el-button type="primary" :loading="submitting" @click="handleSubmit">{{ editingChannel ? '保存修改' : '创建通道' }}</el-button>
     </template>
   </el-dialog>
 </template>
@@ -279,7 +98,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
-import { CopyDocument, InfoFilled, Upload, Download, MagicStick } from '@element-plus/icons-vue'
+import { CopyDocument, MagicStick } from '@element-plus/icons-vue'
 import FormSection from '@/components/FormSection.vue'
 import { generateCodeWithTimestamp } from '@/utils/codeGenerate'
 import { copyText, getChannelLink } from '@/utils/channelLink'
@@ -431,13 +250,20 @@ watch(
   { immediate: true }
 )
 
-const getEndpointPlaceholder = (protocol: number | null) => {
-  if (protocol === 1) return 'mqtt://host:1883'
-  if (protocol === 2) return 'https://api.example.com/data/upload'
-  if (protocol === 5) return '当前访问地址/ws 或 wss://api.example.com/ws'
-  if (protocol === 4) return './output/data.json'
-  return '请输入端点地址'
-}
+const isHttpClient = computed(() => form.value.protocol === 2 && form.value.httpMode === 'client')
+const hasAuthentication = computed(() => form.value.protocol === 1 || isHttpClient.value)
+const endpointLabel = computed(() => {
+  if (form.value.protocol === 1) return 'MQTT 服务器'
+  if (form.value.protocol === 4) return '保存路径'
+  if (form.value.protocol === 2 && form.value.httpMode === 'server') return '访问路径'
+  return '目标地址'
+})
+const endpointPlaceholder = computed(() => {
+  if (form.value.protocol === 1) return 'mqtt://192.168.1.10:1883'
+  if (form.value.protocol === 4) return './output/data.json'
+  if (form.value.protocol === 2 && form.value.httpMode === 'server') return '如：device-data'
+  return 'https://api.example.com/data/upload'
+})
 
 const handleNameBlur = () => {
   if (!form.value.code && form.value.name?.trim()) {
@@ -455,6 +281,8 @@ const handleGenerateCode = () => {
 }
 
 const handleSubmit = async () => {
+  if (form.value.protocol === 5) form.value.endpoint = '/ws'
+  if (form.value.protocol === 4) { form.value.filePath = form.value.endpoint; form.value.fileFormat = 'json' }
   await formRef.value?.validate()
   emit('submit', { ...form.value })
 }
@@ -470,14 +298,88 @@ const handleClose = () => {
 </script>
 
 <style scoped lang="scss">
-.channel-form {
-  .compact {
-    margin-bottom: 16px;
-  }
-
-  .copy-link-button {
-    color: var(--cyan);
-    padding: 2px 6px;
-  }
+@use '@/styles/configuration-dialog' as config;
+.channel-form { @include config.form-layout; }
+.fields-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 20px; }
+.section-toggle { display: flex; align-items: center; gap: 10px; color: var(--text-secondary); font-size: 12px; font-weight: 400; }
+.http-mode-toggle {
+  display: inline-flex;
+  gap: 3px;
+  padding: 3px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 9px;
+  background: var(--bg-base);
 }
+.http-mode-toggle :deep(.el-radio-button__inner) {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 30px;
+  line-height: 1;
+  vertical-align: middle;
+  padding: 0 14px;
+  border: 0 !important;
+  outline: none !important;
+  border-radius: 6px;
+  background: transparent !important;
+  box-shadow: none !important;
+  color: var(--text-secondary);
+  transition: color .16s ease, background-color .16s ease;
+}
+.http-mode-toggle :deep(.el-radio-button:first-child .el-radio-button__inner),
+.http-mode-toggle :deep(.el-radio-button:last-child .el-radio-button__inner) { border-radius: 6px; }
+.http-mode-toggle :deep(.el-radio-button__inner:hover) {
+  color: var(--text-primary);
+  background: var(--bg-hover) !important;
+}
+.http-mode-toggle :deep(.el-radio-button.is-active .el-radio-button__inner) {
+  border: 0 !important;
+  outline: none !important;
+  background: var(--cyan-dim) !important;
+  box-shadow: inset 0 0 0 1px var(--border-accent) !important;
+  color: var(--cyan) !important;
+  font-weight: 600;
+}
+.http-mode-toggle :deep(.el-radio-button__original-radio:focus-visible + .el-radio-button__inner) {
+  outline: none !important;
+  box-shadow: inset 0 0 0 1px var(--cyan) !important;
+}
+.input-with-btn { display: flex; align-items: center; gap: 8px; width: 100%; }
+.input-field { flex: 1; min-width: 0; }
+.btn-auto-generate { flex-shrink: 0; }
+.field-note { margin: -4px 0 14px; font-size: 12px; color: var(--text-muted); line-height: 1.6; }
+.link-input :deep(.el-input__inner) { font-family: var(--font-mono); font-size: 12px; }
+.link-input :deep(.el-input-group__append) {
+  width: 48px;
+  min-width: 48px;
+  padding: 0 4px;
+  border: 0 !important;
+  border-left: 0 !important;
+  border-radius: 0;
+  background: transparent !important;
+  box-shadow: none !important;
+}
+.link-input :deep(.el-input-group__append .el-button) {
+  width: 38px;
+  min-width: 0;
+  margin: 0 !important;
+  flex: 0 0 38px;
+  height: 30px;
+  padding: 0;
+  border: 0 !important;
+  border-radius: 6px;
+  background: rgba(66, 153, 225, .07) !important;
+  box-shadow: none !important;
+  color: var(--text-muted) !important;
+}
+.link-input :deep(.el-input-group__append .el-button:hover) {
+  background: var(--bg-hover) !important;
+  color: var(--cyan) !important;
+}
+@media (max-width: 600px) { .fields-grid { grid-template-columns: 1fr; gap: 0; } }
+</style>
+
+<style lang="scss">
+@use '@/styles/configuration-dialog' as config;
+.channel-dialog.el-dialog { @include config.shell; }
 </style>

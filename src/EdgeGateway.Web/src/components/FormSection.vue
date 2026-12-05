@@ -4,7 +4,8 @@
       <slot name="icon">
         <el-icon v-if="icon"><component :is="icon" /></el-icon>
       </slot>
-      <span>{{ title }}</span>
+      <span class="section-title-text"><slot name="title">{{ title }}</slot></span>
+      <slot name="actions" />
     </div>
     <slot />
   </div>
@@ -42,5 +43,9 @@ defineProps<{
 .section-title :deep(.el-icon) {
   color: var(--cyan);
   font-size: 14px;
+}
+.section-title-text {
+  flex: 1;
+  min-width: 0;
 }
 </style>
