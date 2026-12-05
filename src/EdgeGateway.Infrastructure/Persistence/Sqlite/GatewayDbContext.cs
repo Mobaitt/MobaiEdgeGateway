@@ -2,6 +2,7 @@ using EdgeGateway.Application.Exceptions;
 using EdgeGateway.Domain.Channels;
 using EdgeGateway.Domain.DataPoints;
 using EdgeGateway.Domain.Devices;
+using EdgeGateway.Domain.Modbus;
 using EdgeGateway.Domain.Rules;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
@@ -53,6 +54,11 @@ public class GatewayDbContext : DbContext
             entity.Property(e => e.Name).IsRequired().HasMaxLength(100);
             entity.Property(e => e.Code).IsRequired().HasMaxLength(50);
             entity.Property(e => e.Address).IsRequired().HasMaxLength(200);
+            entity.Property(e => e.ModbusMode).HasDefaultValue(ModbusConnectionMode.Tcp);
+            entity.Property(e => e.ModbusBaudRate).HasDefaultValue(9600);
+            entity.Property(e => e.ModbusDataBits).HasDefaultValue(8);
+            entity.Property(e => e.ModbusParity).HasDefaultValue(ModbusParity.None);
+            entity.Property(e => e.ModbusStopBits).HasDefaultValue(ModbusStopBits.One);
             entity.HasIndex(e => e.Code).IsUnique();
 
             // 一个设备有多个数据点

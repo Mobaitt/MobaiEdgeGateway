@@ -50,12 +50,12 @@
           <div class="card-code mono">{{ device.code }}</div>
           <div class="card-protocol">
             <el-tag class="card-protocol-tag" size="small">
-              {{ device.protocol }}
+              {{ device.protocolValue === 1 ? (device.modbusMode === 1 ? 'Modbus RTU' : 'Modbus TCP') : device.protocol }}
             </el-tag>
           </div>
           <div class="card-address mono">
             <el-icon size="12"><Location /></el-icon>
-            {{ device.address }}{{ device.port ? `:${device.port}` : '' }}
+            {{ device.address }}{{ device.protocolValue === 1 && device.modbusMode === 1 ? ` · ${getModbusSerialFrame(device)}` : device.port ? `:${device.port}` : '' }}
           </div>
           <div class="device-runtime">
             <span class="runtime-label">运行状态</span>
@@ -188,6 +188,11 @@ const filteredDevices = computed(() => {
     return matchText && matchProtocol
   })
 })
+
+const getModbusSerialFrame = (device: DeviceItem) => {
+  const parity = device.modbusParity === 1 ? 'E' : device.modbusParity === 2 ? 'O' : 'N'
+  return `${device.modbusBaudRate ?? 9600} ${device.modbusDataBits ?? 8}${parity}${device.modbusStopBits ?? 1}`
+}
 
 
 

@@ -1,5 +1,6 @@
 namespace EdgeGateway.WebApi.Contracts.Devices;
 
+
 /// <summary>设备详情响应（完整信息，用于详情页）</summary>
 public class DeviceResponse
 {
@@ -16,6 +17,11 @@ public class DeviceResponse
 
     public string Address { get; set; } = string.Empty;
     public int? Port { get; set; }
+    public int ModbusMode { get; set; }
+    public int ModbusBaudRate { get; set; }
+    public int ModbusDataBits { get; set; }
+    public int ModbusParity { get; set; }
+    public int ModbusStopBits { get; set; }
     public bool IsEnabled { get; set; }
     public int PollingIntervalMs { get; set; }
     public bool ReconnectEnabled { get; set; }

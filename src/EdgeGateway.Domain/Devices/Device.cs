@@ -1,4 +1,5 @@
 using EdgeGateway.Domain.DataPoints;
+using EdgeGateway.Domain.Modbus;
 
 namespace EdgeGateway.Domain.Devices;
 
@@ -27,6 +28,13 @@ public class Device
 
     /// <summary>通信端口（TCP时使用）</summary>
     public int? Port { get; set; }
+
+    /// <summary>Modbus 通信方式，默认 TCP 以兼容已有设备。</summary>
+    public ModbusConnectionMode ModbusMode { get; set; } = ModbusConnectionMode.Tcp;
+    public int ModbusBaudRate { get; set; } = 9600;
+    public int ModbusDataBits { get; set; } = 8;
+    public ModbusParity ModbusParity { get; set; } = ModbusParity.None;
+    public ModbusStopBits ModbusStopBits { get; set; } = ModbusStopBits.One;
 
     /// <summary>设备是否启用</summary>
     public bool IsEnabled { get; set; } = true;

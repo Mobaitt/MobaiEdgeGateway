@@ -79,6 +79,14 @@ public class DevicesController : ControllerBase
     [ProducesResponseType(typeof(ApiResponse), 400)]
     public async Task<IActionResult> Create([FromBody] CreateDeviceRequest req)
     {
+        var modbusSettingsError = ValidateModbusSettings(
+            req.Protocol, req.ModbusMode, req.ModbusBaudRate, req.ModbusDataBits, req.ModbusParity, req.ModbusStopBits);
+        if (modbusSettingsError != null)
+            return BadRequest(ApiResponse.Fail(modbusSettingsError));
+
+        var modbusMode = req.Protocol == CollectionProtocol.Modbus
+            ? (ModbusConnectionMode)req.ModbusMode
+            : ModbusConnectionMode.Tcp;
         var device = new Device
         {
             Name = req.Name,
@@ -86,7 +94,12 @@ public class DevicesController : ControllerBase
             Description = req.Description,
             Protocol = req.Protocol,
             Address = req.Address,
-            Port = req.Port,
+            Port = modbusMode == ModbusConnectionMode.Rtu ? null : req.Port,
+            ModbusMode = modbusMode,
+            ModbusBaudRate = req.ModbusBaudRate,
+            ModbusDataBits = req.ModbusDataBits,
+            ModbusParity = (ModbusParity)req.ModbusParity,
+            ModbusStopBits = (ModbusStopBits)req.ModbusStopBits,
             PollingIntervalMs = req.PollingIntervalMs,
             IsEnabled = req.IsEnabled,
             ReconnectEnabled = req.ReconnectEnabled,
@@ -116,10 +129,24 @@ public class DevicesController : ControllerBase
         if (device == null)
             return NotFound(ApiResponse.Fail($"Device ID={id} was not found"));
 
+        var modbusSettingsError = ValidateModbusSettings(
+            device.Protocol, req.ModbusMode, req.ModbusBaudRate, req.ModbusDataBits, req.ModbusParity, req.ModbusStopBits);
+        if (modbusSettingsError != null)
+            return BadRequest(ApiResponse.Fail(modbusSettingsError));
+
         var wasEnabled = device.IsEnabled;
+        var requestedModbusMode = device.Protocol == CollectionProtocol.Modbus
+            ? (ModbusConnectionMode)req.ModbusMode
+            : ModbusConnectionMode.Tcp;
+        var requestedPort = requestedModbusMode == ModbusConnectionMode.Rtu ? null : req.Port;
         var connectionConfigChanged =
             !string.Equals(device.Address, req.Address, StringComparison.OrdinalIgnoreCase) ||
-            device.Port != req.Port ||
+            device.Port != requestedPort ||
+            device.ModbusMode != requestedModbusMode ||
+            device.ModbusBaudRate != req.ModbusBaudRate ||
+            device.ModbusDataBits != req.ModbusDataBits ||
+            device.ModbusParity != (ModbusParity)req.ModbusParity ||
+            device.ModbusStopBits != (ModbusStopBits)req.ModbusStopBits ||
             device.PollingIntervalMs != req.PollingIntervalMs ||
             device.ReconnectEnabled != req.ReconnectEnabled ||
             device.ReconnectRetryCount != req.ReconnectRetryCount ||
@@ -132,7 +159,12 @@ public class DevicesController : ControllerBase
         device.Name = req.Name;
         device.Description = req.Description;
         device.Address = req.Address;
-        device.Port = req.Port;
+        device.Port = requestedPort;
+        device.ModbusMode = requestedModbusMode;
+        device.ModbusBaudRate = req.ModbusBaudRate;
+        device.ModbusDataBits = req.ModbusDataBits;
+        device.ModbusParity = (ModbusParity)req.ModbusParity;
+        device.ModbusStopBits = (ModbusStopBits)req.ModbusStopBits;
         device.PollingIntervalMs = req.PollingIntervalMs;
         device.IsEnabled = req.IsEnabled;
         device.ReconnectEnabled = req.ReconnectEnabled;
@@ -503,6 +535,11 @@ public class DevicesController : ControllerBase
             ProtocolValue = (int)d.Protocol,
             Address = d.Address,
             Port = d.Port,
+            ModbusMode = (int)d.ModbusMode,
+            ModbusBaudRate = d.ModbusBaudRate,
+            ModbusDataBits = d.ModbusDataBits,
+            ModbusParity = (int)d.ModbusParity,
+            ModbusStopBits = (int)d.ModbusStopBits,
             PollingIntervalMs = d.PollingIntervalMs,
             IsEnabled = d.IsEnabled,
             ReconnectEnabled = d.ReconnectEnabled,
@@ -533,6 +570,11 @@ public class DevicesController : ControllerBase
             ProtocolValue = (int)d.Protocol,
             Address = d.Address,
             Port = d.Port,
+            ModbusMode = (int)d.ModbusMode,
+            ModbusBaudRate = d.ModbusBaudRate,
+            ModbusDataBits = d.ModbusDataBits,
+            ModbusParity = (int)d.ModbusParity,
+            ModbusStopBits = (int)d.ModbusStopBits,
             IsEnabled = d.IsEnabled,
             PollingIntervalMs = d.PollingIntervalMs,
             ReconnectEnabled = d.ReconnectEnabled,
@@ -567,6 +609,29 @@ public class DevicesController : ControllerBase
         target.CurrentReconnectRound = runtimeStatus.CurrentReconnectRound;
         target.CurrentReconnectAttempt = runtimeStatus.CurrentReconnectAttempt;
         target.IsConnected = runtimeStatus.IsConnected;
+    }
+
+    private static string? ValidateModbusSettings(
+        CollectionProtocol protocol,
+        int mode,
+        int baudRate,
+        int dataBits,
+        int parity,
+        int stopBits)
+    {
+        if (protocol != CollectionProtocol.Modbus)
+            return null;
+        if (!Enum.IsDefined(typeof(ModbusConnectionMode), mode))
+            return "Modbus 通信方式无效";
+        if (baudRate is < 50 or > 1_000_000)
+            return "RTU 波特率范围须为 50 - 1000000";
+        if (dataBits != 8)
+            return "Modbus RTU 数据位固定为 8 位";
+        if (!Enum.IsDefined(typeof(ModbusParity), parity))
+            return "RTU 校验位无效";
+        if (stopBits != (int)ModbusStopBits.One && stopBits != (int)ModbusStopBits.Two)
+            return "RTU 停止位只能设置为 1 或 2";
+        return null;
     }
 
     private static void ApplyRuntimeStatus(DeviceResponse target, RuntimeDeviceSnapshot? runtimeStatus)

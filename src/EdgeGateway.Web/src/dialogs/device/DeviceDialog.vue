@@ -47,13 +47,40 @@
             </el-option>
           </el-select>
         </el-form-item>
-        <div class="connection-fields" :class="{ 'connection-fields--no-port': !showPortField, 'connection-fields--simulator': !needAddressPort }">
-          <el-form-item v-if="needAddressPort" label="设备地址" prop="address">
+        <div class="connection-fields" :class="connectionFieldsClass">
+          <el-form-item v-if="isModbusDevice" label="Modbus 模式">
+            <el-select v-model="form.modbusMode" @change="handleModbusModeChange">
+              <el-option label="TCP/IP" :value="0" />
+              <el-option label="RTU 串口" :value="1" />
+            </el-select>
+          </el-form-item>
+          <el-form-item v-if="needAddressPort" :label="addressLabel" prop="address">
             <el-input v-model="form.address" :placeholder="addressPlaceholder" />
           </el-form-item>
-          <el-form-item v-if="showPortField" label="端口">
+          <el-form-item v-if="showPortField" label="TCP 端口">
             <el-input-number v-model="form.port" :min="1" :max="65535" :precision="0" controls-position="right" />
           </el-form-item>
+          <template v-if="isModbusRtu">
+            <el-form-item label="波特率">
+              <el-input-number v-model="form.modbusBaudRate" :min="50" :max="1000000" :step="1200" :precision="0" controls-position="right" />
+            </el-form-item>
+            <el-form-item label="数据位">
+              <el-input-number v-model="form.modbusDataBits" :min="8" :max="8" :precision="0" controls-position="right" disabled />
+            </el-form-item>
+            <el-form-item label="校验位">
+              <el-select v-model="form.modbusParity">
+                <el-option label="无校验 (N)" :value="0" />
+                <el-option label="偶校验 (E)" :value="1" />
+                <el-option label="奇校验 (O)" :value="2" />
+              </el-select>
+            </el-form-item>
+            <el-form-item label="停止位">
+              <el-select v-model="form.modbusStopBits">
+                <el-option label="1 位" :value="1" />
+                <el-option label="2 位" :value="2" />
+              </el-select>
+            </el-form-item>
+          </template>
           <el-form-item label="采集周期（ms）" prop="pollingIntervalMs">
             <el-input-number v-model="form.pollingIntervalMs" :min="100" :max="60000" :step="500" controls-position="right" />
           </el-form-item>
@@ -215,6 +242,11 @@ interface DeviceForm {
   protocol: number | null
   address: string
   port: number | null
+  modbusMode: number
+  modbusBaudRate: number
+  modbusDataBits: number
+  modbusParity: number
+  modbusStopBits: number
   pollingIntervalMs: number
   isEnabled: boolean
   reconnectEnabled: boolean
@@ -256,6 +288,11 @@ const form = ref<DeviceForm>({
   protocol: null,
   address: '',
   port: null,
+  modbusMode: 0,
+  modbusBaudRate: 9600,
+  modbusDataBits: 8,
+  modbusParity: 0,
+  modbusStopBits: 1,
   pollingIntervalMs: 1000,
   isEnabled: true,
   reconnectEnabled: true,
@@ -294,6 +331,11 @@ const resetForm = () => {
     protocol: null,
     address: '',
     port: null,
+    modbusMode: 0,
+    modbusBaudRate: 9600,
+    modbusDataBits: 8,
+    modbusParity: 0,
+    modbusStopBits: 1,
     pollingIntervalMs: 1000,
     isEnabled: true,
     reconnectEnabled: true,
@@ -319,6 +361,11 @@ watch(
         protocol: protocolNum,
         address: device.address ?? '',
         port: device.port ?? null,
+        modbusMode: device.modbusMode ?? 0,
+        modbusBaudRate: device.modbusBaudRate ?? 9600,
+        modbusDataBits: device.modbusDataBits ?? 8,
+        modbusParity: device.modbusParity ?? 0,
+        modbusStopBits: device.modbusStopBits ?? 1,
         pollingIntervalMs: device.pollingIntervalMs ?? 1000,
         isEnabled: device.isEnabled ?? true,
         reconnectEnabled: device.reconnectEnabled ?? true,
@@ -336,15 +383,36 @@ watch(
   { immediate: true }
 )
 
+watch(() => form.value.protocol, (protocol) => {
+  if (protocol === CollectionProtocol.Modbus.value) {
+    if (form.value.modbusMode === 0 && !form.value.port) form.value.port = 502
+  } else if (form.value.modbusMode === 1) {
+    form.value.modbusMode = 0
+    if (/^(COM\d+|\/dev\/)/i.test(form.value.address.trim())) form.value.address = ''
+    form.value.port = null
+  }
+})
+
 
 const needAddressPort = computed(() => {
   const p = form.value.protocol
   return p !== null && p !== CollectionProtocol.Simulator.value
 })
 
+const isModbusDevice = computed(() => form.value.protocol === CollectionProtocol.Modbus.value)
+const isModbusRtu = computed(() => isModbusDevice.value && form.value.modbusMode === 1)
+const addressLabel = computed(() => isModbusRtu.value ? '串口号' : '设备地址')
+const connectionFieldsClass = computed(() => ({
+  'connection-fields--no-port': !showPortField.value && !isModbusRtu.value,
+  'connection-fields--simulator': !needAddressPort.value,
+  'connection-fields--modbus-tcp': isModbusDevice.value && !isModbusRtu.value,
+  'connection-fields--modbus-rtu': isModbusRtu.value
+}))
+
 const addressPlaceholder = computed(() => {
+  if (isModbusRtu.value) return 'COM3 或 /dev/ttyUSB0'
   switch (form.value.protocol) {
-    case CollectionProtocol.Modbus.value: return 'IP 地址 或 COM3'
+    case CollectionProtocol.Modbus.value: return 'IP 地址或主机名'
     case CollectionProtocol.OpcUa.value: return 'opc.tcp://host:4840'
     case CollectionProtocol.S7.value: return 'PLC IP 地址'
     case CollectionProtocol.Http.value: return 'https://api.example.com/data'
@@ -354,8 +422,18 @@ const addressPlaceholder = computed(() => {
 
 const showPortField = computed(() => {
   const p = form.value.protocol
-  return p === CollectionProtocol.Modbus.value || p === CollectionProtocol.S7.value
+  return (p === CollectionProtocol.Modbus.value && form.value.modbusMode === 0) || p === CollectionProtocol.S7.value
 })
+
+const handleModbusModeChange = (mode: number) => {
+  if (mode === 1) {
+    if (!/^(COM\d+|\/dev\/)/i.test(form.value.address.trim())) form.value.address = 'COM3'
+    form.value.port = null
+  } else {
+    if (/^(COM\d+|\/dev\/)/i.test(form.value.address.trim())) form.value.address = '127.0.0.1'
+    form.value.port ||= 502
+  }
+}
 
 const handleNameBlur = () => {
   if (!form.value.code && form.value.name?.trim()) {
@@ -392,6 +470,8 @@ const handleClose = () => {
 .device-form { @include config.form-layout; }
 .identity-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 20px; }
 .connection-fields { display: grid; grid-template-columns: minmax(0, 2fr) repeat(2, minmax(0, 1fr)); gap: 20px; }
+.connection-fields--modbus-tcp { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+.connection-fields--modbus-rtu { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 .connection-fields--no-port { grid-template-columns: minmax(0, 2fr) minmax(0, 1fr); }
 .connection-fields--simulator { grid-template-columns: minmax(0, 1fr) minmax(0, 2fr); }
 .section-toggle { display: flex; align-items: center; gap: 10px; color: var(--text-secondary); font-size: 12px; font-weight: 400; }
@@ -403,7 +483,7 @@ const handleClose = () => {
 .label-with-tip { display: inline-flex; align-items: center; gap: 6px; }
 .field-help { font-size: 12px; color: var(--text-muted); cursor: help; }
 @media (max-width: 600px) {
-  .identity-fields, .connection-fields { grid-template-columns: 1fr; gap: 0; }
+  .identity-fields, .connection-fields, .connection-fields--modbus-tcp, .connection-fields--modbus-rtu { grid-template-columns: 1fr; gap: 0; }
   .device-form :deep(.section-title) { margin-bottom: 12px; }
 }
 </style>

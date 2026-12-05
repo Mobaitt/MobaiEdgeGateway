@@ -12,6 +12,11 @@ export interface DeviceItem {
   protocolValue: number
   address: string
   port?: number | null
+  modbusMode?: number
+  modbusBaudRate?: number
+  modbusDataBits?: number
+  modbusParity?: number
+  modbusStopBits?: number
   pollingIntervalMs: number
   isEnabled: boolean
   reconnectEnabled?: boolean

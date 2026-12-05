@@ -28,6 +28,21 @@ public class CreateDeviceRequest
 
     public int? Port { get; set; }
 
+    [Range(0, 1, ErrorMessage = "Modbus 通信方式无效")]
+    public int ModbusMode { get; set; }
+
+    [Range(50, 1000000, ErrorMessage = "波特率范围：50 - 1000000")]
+    public int ModbusBaudRate { get; set; } = 9600;
+
+    [Range(8, 8, ErrorMessage = "Modbus RTU 数据位固定为 8 位")]
+    public int ModbusDataBits { get; set; } = 8;
+
+    [Range(0, 2, ErrorMessage = "校验位无效")]
+    public int ModbusParity { get; set; }
+
+    [Range(1, 2, ErrorMessage = "停止位无效")]
+    public int ModbusStopBits { get; set; } = 1;
+
     [Range(100, 60000, ErrorMessage = "采集周期范围：100ms - 60000ms")]
     public int PollingIntervalMs { get; set; } = 1000;
 

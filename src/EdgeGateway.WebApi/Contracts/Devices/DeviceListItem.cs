@@ -1,5 +1,6 @@
 namespace EdgeGateway.WebApi.Contracts.Devices;
 
+
 /// <summary>设备列表项响应（精简版，用于列表展示，减少传输数据量）</summary>
 public class DeviceListItem
 {
@@ -17,6 +18,11 @@ public class DeviceListItem
 
     public string Address { get; set; } = string.Empty;
     public int? Port { get; set; }
+    public int ModbusMode { get; set; }
+    public int ModbusBaudRate { get; set; }
+    public int ModbusDataBits { get; set; }
+    public int ModbusParity { get; set; }
+    public int ModbusStopBits { get; set; }
     public bool IsEnabled { get; set; }
     public bool ReconnectEnabled { get; set; }
     public int ReconnectRetryCount { get; set; }

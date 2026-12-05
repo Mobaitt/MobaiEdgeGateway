@@ -6,6 +6,7 @@ using EdgeGateway.Domain.Devices;
 using EdgeGateway.Domain.Modbus;
 using EdgeGateway.Infrastructure.Communication.Conversion;
 using System.IO;
+using System.IO.Ports;
 using System.Net.Sockets;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
@@ -14,7 +15,7 @@ using Modbus.Device;
 namespace EdgeGateway.Infrastructure.Communication.Modbus;
 
 /// <summary>
-/// Modbus TCP 采集与写入策略。
+/// Modbus TCP/RTU 采集与写入策略。
 /// 统一处理寄存器读取、类型转换以及点位写入。
 /// </summary>
 public class ModbusCollectionStrategy : ICollectionStrategy
@@ -26,10 +27,10 @@ public class ModbusCollectionStrategy : ICollectionStrategy
     private readonly int _communicationTimeoutMs;
     private readonly SemaphoreSlim _connectionLock = new(1, 1);
     private TcpClient? _tcpClient;
+    private SerialPort? _serialPort;
     private IModbusMaster? _master;
     private bool _isConnected;
-    private string? _connectedAddress;
-    private int? _connectedPort;
+    private string? _connectedConfigurationKey;
     private readonly object _planLock = new();
     private string? _planKey;
     private List<ReadGroupPlan>? _readPlan;
@@ -51,46 +52,87 @@ public class ModbusCollectionStrategy : ICollectionStrategy
         deadline.CancelAfter(_communicationTimeoutMs);
         try
         {
-            var port = device.Port ?? 502;
-            if (_isConnected &&
-                string.Equals(_connectedAddress, device.Address, StringComparison.OrdinalIgnoreCase) &&
-                _connectedPort == port)
+            var connectionKey = BuildConnectionKey(device);
+            if (_isConnected && string.Equals(_connectedConfigurationKey, connectionKey, StringComparison.OrdinalIgnoreCase))
             {
                 _logger.LogDebug("Modbus device [{DeviceName}] connection reused", device.Name);
                 return;
             }
 
             DisconnectCore();
-            _logger.LogInformation(
-                "Connecting Modbus device [{DeviceName}] -> {Address}:{Port}",
-                device.Name,
-                device.Address,
-                port);
+            if (device.ModbusMode == ModbusConnectionMode.Rtu)
+            {
+                _logger.LogInformation(
+                    "Connecting Modbus RTU device [{DeviceName}] -> {SerialPort}, {BaudRate} baud, {DataBits}{Parity}{StopBits}",
+                    device.Name,
+                    device.Address,
+                    device.ModbusBaudRate,
+                    device.ModbusDataBits,
+                    device.ModbusParity,
+                    device.ModbusStopBits);
 
-            var tcpClient = new TcpClient
-            {
-                SendTimeout = _communicationTimeoutMs,
-                ReceiveTimeout = _communicationTimeoutMs
-            };
+                var serialPort = new SerialPort(
+                    device.Address.Trim(),
+                    device.ModbusBaudRate,
+                    ToSerialParity(device.ModbusParity),
+                    device.ModbusDataBits,
+                    ToSerialStopBits(device.ModbusStopBits))
+                {
+                    ReadTimeout = _communicationTimeoutMs,
+                    WriteTimeout = _communicationTimeoutMs,
+                    Handshake = Handshake.None
+                };
 
-            try
-            {
-                await tcpClient.ConnectAsync(device.Address, port, deadline.Token);
-                _tcpClient = tcpClient;
-                _master = ModbusIpMaster.CreateIp(tcpClient);
-                _master.Transport.ReadTimeout = _communicationTimeoutMs;
-                _master.Transport.WriteTimeout = _communicationTimeoutMs;
-                _master.Transport.Retries = 0;
-                _connectedAddress = device.Address;
-                _connectedPort = port;
-                _isConnected = true;
-                _logger.LogInformation("Modbus device [{DeviceName}] connected", device.Name);
+                try
+                {
+                    serialPort.Open();
+                    deadline.Token.ThrowIfCancellationRequested();
+                    var master = ModbusSerialMaster.CreateRtu(serialPort);
+                    ConfigureMaster(master);
+                    _serialPort = serialPort;
+                    _master = master;
+                }
+                catch
+                {
+                    serialPort.Dispose();
+                    throw;
+                }
             }
-            catch
+            else if (device.ModbusMode == ModbusConnectionMode.Tcp)
             {
-                tcpClient.Dispose();
-                throw;
+                var port = device.Port ?? 502;
+                _logger.LogInformation(
+                    "Connecting Modbus TCP device [{DeviceName}] -> {Address}:{Port}",
+                    device.Name,
+                    device.Address,
+                    port);
+
+                var tcpClient = new TcpClient
+                {
+                    SendTimeout = _communicationTimeoutMs,
+                    ReceiveTimeout = _communicationTimeoutMs
+                };
+
+                try
+                {
+                    await tcpClient.ConnectAsync(device.Address, port, deadline.Token);
+                    var master = ModbusIpMaster.CreateIp(tcpClient);
+                    ConfigureMaster(master);
+                    _tcpClient = tcpClient;
+                    _master = master;
+                }
+                catch
+                {
+                    tcpClient.Dispose();
+                    throw;
+                }
             }
+            else
+                throw new InvalidOperationException($"Unsupported Modbus connection mode: {device.ModbusMode}");
+
+            _connectedConfigurationKey = connectionKey;
+            _isConnected = true;
+            _logger.LogInformation("Modbus device [{DeviceName}] connected", device.Name);
         }
         catch (OperationCanceledException ex) when (!cancellationToken.IsCancellationRequested && deadline.IsCancellationRequested)
         {
@@ -140,9 +182,14 @@ public class ModbusCollectionStrategy : ICollectionStrategy
         {
             using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             deadline.CancelAfter(_communicationTimeoutMs);
-            // 旧 Modbus 库不接受取消令牌，释放当前套接字可中断正在等待的网络读取。
+            // NModbus4 不接受取消令牌；释放底层 TCP/串口资源可中断等待中的读写。
             var client = _tcpClient;
-            using var registration = deadline.Token.Register(() => client?.Dispose());
+            var serialPort = _serialPort;
+            using var registration = deadline.Token.Register(() =>
+            {
+                try { client?.Dispose(); } catch { }
+                try { serialPort?.Dispose(); } catch { }
+            });
             try
             {
                 deadline.Token.ThrowIfCancellationRequested();
@@ -287,12 +334,42 @@ public class ModbusCollectionStrategy : ICollectionStrategy
     {
         _master?.Dispose();
         _tcpClient?.Dispose();
+        _serialPort?.Dispose();
         _master = null;
         _tcpClient = null;
-        _connectedAddress = null;
-        _connectedPort = null;
+        _serialPort = null;
+        _connectedConfigurationKey = null;
         _isConnected = false;
     }
+
+    private void ConfigureMaster(IModbusMaster master)
+    {
+        master.Transport.ReadTimeout = _communicationTimeoutMs;
+        master.Transport.WriteTimeout = _communicationTimeoutMs;
+        master.Transport.Retries = 0;
+    }
+
+    private static string BuildConnectionKey(Device device) => device.ModbusMode switch
+    {
+        ModbusConnectionMode.Tcp => $"TCP|{device.Address}|{device.Port ?? 502}",
+        ModbusConnectionMode.Rtu => $"RTU|{device.Address}|{device.ModbusBaudRate}|{device.ModbusDataBits}|{(int)device.ModbusParity}|{(int)device.ModbusStopBits}",
+        _ => throw new InvalidOperationException($"Unsupported Modbus connection mode: {device.ModbusMode}")
+    };
+
+    private static Parity ToSerialParity(ModbusParity parity) => parity switch
+    {
+        ModbusParity.None => Parity.None,
+        ModbusParity.Even => Parity.Even,
+        ModbusParity.Odd => Parity.Odd,
+        _ => throw new ArgumentOutOfRangeException(nameof(parity), parity, "Unsupported Modbus RTU parity")
+    };
+
+    private static StopBits ToSerialStopBits(ModbusStopBits stopBits) => stopBits switch
+    {
+        ModbusStopBits.One => StopBits.One,
+        ModbusStopBits.Two => StopBits.Two,
+        _ => throw new ArgumentOutOfRangeException(nameof(stopBits), stopBits, "Unsupported Modbus RTU stop bits")
+    };
 
     private List<ReadGroupPlan> GetReadPlan(List<DataPoint> dataPoints)
     {
@@ -402,7 +479,9 @@ public class ModbusCollectionStrategy : ICollectionStrategy
             var message = invalidOperationException.Message;
             if (!string.IsNullOrWhiteSpace(message) &&
                 (message.Contains("non-connected sockets", StringComparison.OrdinalIgnoreCase) ||
-                 message.Contains("not connected", StringComparison.OrdinalIgnoreCase)))
+                 message.Contains("not connected", StringComparison.OrdinalIgnoreCase) ||
+                 message.Contains("port is closed", StringComparison.OrdinalIgnoreCase) ||
+                 message.Contains("port is not open", StringComparison.OrdinalIgnoreCase)))
             {
                 return true;
             }
