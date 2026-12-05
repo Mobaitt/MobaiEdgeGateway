@@ -560,6 +560,7 @@ public class ModbusCollectionStrategy : ICollectionStrategy
         return new CollectedData
         {
             Tag = dp.Tag,
+            DataPointName = dp.Name,
             DataPointId = dp.Id,
             DeviceId = dp.DeviceId,
             DeviceName = deviceCode,

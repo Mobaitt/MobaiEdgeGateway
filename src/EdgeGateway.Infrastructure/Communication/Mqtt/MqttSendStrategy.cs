@@ -85,7 +85,9 @@ public class MqttSendStrategy : ISendStrategy
                 gatewayId = "edge-gateway-001",
                 data = data.Select(d => new
                 {
-                    name = d.Tag, value = d.Value, unit = d.Unit ?? string.Empty,
+                    name = d.Tag,
+                    displayName = string.IsNullOrWhiteSpace(d.DataPointName) ? d.Tag : d.DataPointName,
+                    value = d.Value, unit = d.Unit ?? string.Empty,
                     quality = d.Quality.ToString()
                 })
             });

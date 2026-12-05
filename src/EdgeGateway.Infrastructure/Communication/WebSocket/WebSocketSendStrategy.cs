@@ -82,7 +82,8 @@ public class WebSocketSendStrategy : ISendStrategy
                 data = package.DataList
                     .Select(d => new
                     {
-                        name = d.Tag,  // 使用完整 Tag（设备编码。数据点 Tag）
+                        name = d.Tag,  // 保持原有 Tag 字段，兼容既有接收端
+                        displayName = string.IsNullOrWhiteSpace(d.DataPointName) ? d.Tag : d.DataPointName,
                         value = d.Value,
                         unit = d.Unit ?? string.Empty,
                         quality = d.Quality.ToString()

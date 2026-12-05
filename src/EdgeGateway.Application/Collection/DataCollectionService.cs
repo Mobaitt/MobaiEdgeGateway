@@ -173,7 +173,7 @@ public class DataCollectionService
     {
         foreach (var point in GetEnabledDataPoints(deviceId))
         {
-            var data = new CollectedData { DataPointId = point.Id, DeviceId = deviceId, Tag = point.Tag,
+            var data = new CollectedData { DataPointId = point.Id, DeviceId = deviceId, Tag = point.Tag, DataPointName = point.Name,
                 DeviceName = point.Device?.Code ?? "", Unit = point.Unit, Value = null, Quality = DataQuality.Bad,
                 Timestamp = UtcNow, ErrorMessage = error };
             SetLatestObservedSnapshot(data);
@@ -187,6 +187,7 @@ public class DataCollectionService
         {
             DataPointId = dataPoint.Id,
             Tag = dataPoint.Tag,
+            DataPointName = dataPoint.Name,
             DeviceId = dataPoint.DeviceId,
             DeviceName = deviceCode,
             Value = value,
@@ -781,6 +782,7 @@ public class DataCollectionService
     private static CollectedData CloneCollectedData(CollectedData data) => new()
     {
         Tag = data.Tag,
+        DataPointName = data.DataPointName,
         DataPointId = data.DataPointId,
         DeviceId = data.DeviceId,
         DeviceName = data.DeviceName,

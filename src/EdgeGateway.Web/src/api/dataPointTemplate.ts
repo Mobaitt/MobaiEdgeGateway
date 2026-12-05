@@ -16,6 +16,8 @@ export interface DataPointTemplatePoint {
   description?: string | null
   address: string
   dataType: number
+  scale: number
+  offset: number
   unit?: string | null
   modbusSlaveId?: number | null
   modbusByteOrder?: number | null

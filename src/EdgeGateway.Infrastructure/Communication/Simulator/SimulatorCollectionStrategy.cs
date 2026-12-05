@@ -77,6 +77,7 @@ public class SimulatorCollectionStrategy : ICollectionStrategy
             callback(new CollectedData
             {
                 Tag = dp.Tag,
+                DataPointName = dp.Name,
                 DataPointId = dp.Id,
                 DeviceId = _currentDevice.Id,
                 DeviceName = _currentDevice.Code,

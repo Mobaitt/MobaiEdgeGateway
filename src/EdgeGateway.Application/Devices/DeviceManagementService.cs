@@ -139,6 +139,42 @@ public class DeviceManagementService
         return created;
     }
 
+    /// <summary>批量导入数据点；已存在的 Tag 保留原数据并计为跳过。</summary>
+    public async Task<DataPointImportResult> ImportDataPointsAsync(
+        Device device,
+        IReadOnlyCollection<DataPoint> importedPoints,
+        CancellationToken cancellationToken = default)
+    {
+        var existingTags = (await _dataPointRepo.GetByDeviceIdAsync(device.Id))
+            .Select(point => point.Tag)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var pointsToCreate = new List<DataPoint>(importedPoints.Count);
+        var skipped = 0;
+
+        foreach (var point in importedPoints)
+        {
+            if (!existingTags.Add(point.Tag))
+            {
+                skipped++;
+                continue;
+            }
+
+            point.DeviceId = device.Id;
+            pointsToCreate.Add(point);
+        }
+
+        if (pointsToCreate.Count > 0)
+        {
+            await _dataPointRepo.SaveRangeAsync(pointsToCreate, cancellationToken);
+            if (device.IsEnabled)
+                await _collectionService.RefreshDeviceDataPointsAsync(device.Id, cancellationToken);
+        }
+
+        _logger.LogInformation("设备 {DeviceId} 批量导入点位：新增 {Created}，跳过 {Skipped}",
+            device.Id, pointsToCreate.Count, skipped);
+        return new DataPointImportResult(pointsToCreate.Count, skipped);
+    }
+
     /// <summary>更新数据点</summary>
     public async Task UpdateDataPointAsync(DataPoint dataPoint)
     {
@@ -290,3 +326,5 @@ public class DeviceManagementService
         _collectionService.StopDevice(deviceId);
     }
 }
+
+public sealed record DataPointImportResult(int Created, int Skipped);

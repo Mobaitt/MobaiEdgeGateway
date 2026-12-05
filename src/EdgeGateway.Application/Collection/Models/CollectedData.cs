@@ -10,6 +10,9 @@ public class CollectedData
     /// <summary>数据点 Tag（全局唯一标识，如 "Device01.Temperature"）</summary>
     public string Tag { get; set; } = string.Empty;
 
+    /// <summary>数据点中文名称（用于发送给外部系统展示）</summary>
+    public string DataPointName { get; set; } = string.Empty;
+
     /// <summary>数据点 ID（对应 DataPoint.Id）</summary>
     public int DataPointId { get; set; }
 

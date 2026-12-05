@@ -66,6 +66,13 @@ public class CreateDataPointRequest
     public bool IsControllable { get; set; }
 }
 
+public class ImportDataPointsRequest
+{
+    [MinLength(1, ErrorMessage = "导入文件中没有点位")]
+    [MaxLength(2000, ErrorMessage = "单次最多导入 2000 个点位")]
+    public List<CreateDataPointRequest> Items { get; set; } = [];
+}
+
 public class UpdateDataPointRequest
 {
     public double? Scale { get; set; }

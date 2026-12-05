@@ -32,6 +32,10 @@ export const getDataPointsPaged = (deviceId, params?: {
 export const getDataPoints = (deviceId) =>
   request.get(`/devices/${deviceId}/datapoints`)
 
+/** 批量导入设备数据点 */
+export const importDataPoints = (deviceId: number, items: unknown[]) =>
+  request.post(`/devices/${deviceId}/datapoints/import`, { items })
+
 /** 获取所有数据点 */
 export const getAllDataPoints = () =>
   request.get('/devices/datapoints')

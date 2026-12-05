@@ -55,6 +55,17 @@
         <div class="toolbar-right">
           <el-button class="eg-circle-action" :icon="Refresh" circle :loading="refreshing" @click="refreshData" />
           <el-button type="primary" :icon="Plus" @click="openCreate">新增数据点</el-button>
+          <el-dropdown trigger="click" @command="handleCsvCommand">
+            <el-button :icon="Download" :loading="csvBusy">导入 / 导出</el-button>
+            <template #dropdown>
+              <el-dropdown-menu>
+                <el-dropdown-item command="export">导出全部点位 CSV</el-dropdown-item>
+                <el-dropdown-item command="import">导入点位 CSV</el-dropdown-item>
+                <el-dropdown-item command="template">下载导入模板</el-dropdown-item>
+              </el-dropdown-menu>
+            </template>
+          </el-dropdown>
+          <input ref="csvInput" class="csv-file-input" type="file" accept=".csv,text/csv" @change="handleCsvFile" />
           <el-button class="template-action" @click="saveAsTemplate" :disabled="normalDataPointCount === 0">保存为模板</el-button>
           <el-select
             v-model="selectedTemplateId"
@@ -123,14 +134,16 @@
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { ArrowLeft, Plus, Refresh } from '@element-plus/icons-vue'
+import { ArrowLeft, Download, Plus, Refresh } from '@element-plus/icons-vue'
 import {
   createDataPoint,
   controlDataPoint,
   deleteDataPoint,
+  getDataPoints,
   getDataPointsPaged,
   getDevice,
   getDeviceRealtimeData,
+  importDataPoints as apiImportDataPoints,
   toggleDataPoint as apiToggleDataPoint,
   updateDataPoint
 } from '@/api/device'
@@ -143,6 +156,7 @@ import DataPointDialog from '@/dialogs/dataPoint/DataPointDialog.vue'
 import DataPointDiagnosticDialog from '@/dialogs/dataPoint/DataPointDiagnosticDialog.vue'
 import DataPointControlDialog from '@/dialogs/dataPoint/DataPointControlDialog.vue'
 import DataPointTable from '@/components/DataPointTable.vue'
+import { createDataPointImportTemplate, downloadCsv, exportDataPointsCsv, parseDataPointsCsv } from '@/utils/dataPointCsv'
 
 type DataPointForm = {
   scale?: number
@@ -196,6 +210,8 @@ const controllingDataPoint = ref<DataPointItem | null>(null)
 const controlSubmitting = ref(false)
 const templates = ref<DataPointTemplateItem[]>([])
 const selectedTemplateId = ref<number | null>(null)
+const csvInput = ref<HTMLInputElement | null>(null)
+const csvBusy = ref(false)
 
 const enabledCount = computed(() => dataPoints.value.filter(item => item.isEnabled).length)
 const normalDataPointCount = computed(() => dataPoints.value.length)
@@ -310,6 +326,79 @@ const refreshData = async () => {
   }
 }
 
+const handleCsvCommand = async (command: string) => {
+  if (command === 'template') {
+    downloadCsv('点位导入模板.csv', createDataPointImportTemplate())
+    return
+  }
+  if (command === 'import') {
+    if (deviceProtocol.value === null) await fetchDevice()
+    csvInput.value?.click()
+    return
+  }
+  if (command !== 'export') return
+
+  csvBusy.value = true
+  try {
+    const response = await getDataPoints(deviceId.value)
+    const points = ((response as { data?: DataPointItem[] }).data || [])
+    downloadCsv(
+      `点位_${deviceCode.value || deviceId.value}.csv`,
+      exportDataPointsCsv(points, deviceCode.value, DataValueTypeOptions.value, deviceProtocol.value === CollectionProtocol.Modbus.value)
+    )
+    ElMessage.success(`已导出 ${points.length} 个点位`)
+  } catch (error: any) {
+    ElMessage.error(error.message || '点位导出失败')
+  } finally {
+    csvBusy.value = false
+  }
+}
+
+const handleCsvFile = async (event: Event) => {
+  const input = event.target as HTMLInputElement
+  const file = input.files?.[0]
+  input.value = ''
+  if (!file) return
+
+  csvBusy.value = true
+  try {
+    if (deviceProtocol.value === null) await fetchDevice()
+    if (!DataValueTypeOptions.value.length) await loadDataValueTypes()
+    const parsed = parseDataPointsCsv(
+      await file.text(),
+      deviceCode.value,
+      DataValueTypeOptions.value,
+      deviceProtocol.value === CollectionProtocol.Modbus.value
+    )
+    if (parsed.errors.length) {
+      await ElMessageBox.alert(parsed.errors.join('\n') + (parsed.errorCount > parsed.errors.length ? `\n另有 ${parsed.errorCount - parsed.errors.length} 条错误未显示` : ''), '导入文件有误', {
+        confirmButtonText: '知道了',
+        customClass: 'data-point-import-errors'
+      })
+      return
+    }
+    if (!parsed.items.length) {
+      ElMessage.warning('CSV 中没有可导入的点位')
+      return
+    }
+    await ElMessageBox.confirm(`读取到 ${parsed.items.length} 个点位。已存在的 Tag 将自动跳过，是否继续？`, '导入点位', {
+      confirmButtonText: '开始导入',
+      cancelButtonText: '取消',
+      type: 'info'
+    })
+    const response = await apiImportDataPoints(deviceId.value, parsed.items)
+    const result = (response as { data?: { created: number; skipped: number } }).data
+    pagination.value.page = 1
+    await fetchDataPoints()
+    await fetchRealtimeData()
+    ElMessage.success(`导入完成：新增 ${result?.created ?? 0}，跳过 ${result?.skipped ?? 0}`)
+  } catch (error: any) {
+    if (error !== 'cancel' && error !== 'close') ElMessage.error(error.message || '点位导入失败')
+  } finally {
+    csvBusy.value = false
+  }
+}
+
 const handleFilterChange = () => {
   pagination.value.page = 1
   void fetchDataPoints()
@@ -317,7 +406,7 @@ const handleFilterChange = () => {
 
 const saveAsTemplate = async () => {
   try {
-    const { value: name } = await ElMessageBox.prompt('模板会保存当前设备的全部普通数据点配置。', '保存点位模板', {
+    const { value: name } = await ElMessageBox.prompt('模板会保存当前设备的全部数据点配置。', '保存点位模板', {
       confirmButtonText: '保存',
       cancelButtonText: '取消',
       inputPlaceholder: '例如：标准水泵点位',
@@ -665,7 +754,11 @@ onUnmounted(() => {
 
 .toolbar-right {
   gap: 10px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
 }
+.toolbar-left { flex-wrap: wrap; }
+.csv-file-input { display: none; }
 
 .template-action.el-button {
   height: 38px;

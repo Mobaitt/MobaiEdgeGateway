@@ -239,6 +239,61 @@ public class DevicesController : ControllerBase
         return Ok(ApiResponse<List<DataPointResponse>>.Ok(result, $"Loaded {result.Count} data points"));
     }
 
+    [HttpPost("{deviceId:int}/datapoints/import")]
+    [ProducesResponseType(typeof(ApiResponse<DataPointImportResult>), 200)]
+    public async Task<IActionResult> ImportDataPoints(
+        int deviceId,
+        [FromBody] ImportDataPointsRequest request,
+        CancellationToken cancellationToken)
+    {
+        var device = await _deviceService.GetDeviceAsync(deviceId);
+        if (device == null)
+            return NotFound(ApiResponse.Fail($"Device ID={deviceId} was not found"));
+
+        var points = new List<DataPoint>(request.Items.Count);
+        for (var index = 0; index < request.Items.Count; index++)
+        {
+            var item = request.Items[index];
+            var row = index + 1;
+            if (string.IsNullOrWhiteSpace(item.Name) || string.IsNullOrWhiteSpace(item.Tag) || string.IsNullOrWhiteSpace(item.Address))
+                return BadRequest(ApiResponse.Fail($"第 {row} 个点位的名称、Tag 和地址不能为空"));
+            if (!Enum.IsDefined(typeof(DataValueType), item.DataType))
+                return BadRequest(ApiResponse.Fail($"第 {row} 个点位的数据类型无效"));
+            if (!double.IsFinite(item.Scale) || !double.IsFinite(item.Offset))
+                return BadRequest(ApiResponse.Fail($"第 {row} 个点位的倍率或偏移不是有效数值"));
+
+            var point = new DataPoint
+            {
+                DeviceId = deviceId,
+                Name = item.Name.Trim(),
+                Tag = item.Tag.Trim(),
+                Description = item.Description,
+                Address = item.Address.Trim(),
+                DataType = item.DataType,
+                Unit = item.Unit,
+                Scale = item.Scale,
+                Offset = item.Offset,
+                ModbusSlaveId = item.ModbusSlaveId,
+                ModbusByteOrder = item.ModbusByteOrder,
+                RegisterLength = item.RegisterLength,
+                IsEnabled = item.IsEnabled,
+                IsControllable = item.IsControllable
+            };
+
+            if (device.Protocol == CollectionProtocol.Modbus)
+            {
+                var error = ModbusPointConfiguration.Normalize(point);
+                if (error != null)
+                    return BadRequest(ApiResponse.Fail($"第 {row} 个点位：{error}"));
+            }
+
+            points.Add(point);
+        }
+
+        var result = await _deviceService.ImportDataPointsAsync(device, points, cancellationToken);
+        return Ok(ApiResponse<DataPointImportResult>.Ok(result, "点位导入完成"));
+    }
+
     [HttpPost("{deviceId:int}/datapoints/templates/{templateId:int}/apply")]
     public async Task<IActionResult> ApplyDataPointTemplate(
         int deviceId,

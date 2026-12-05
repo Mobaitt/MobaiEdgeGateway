@@ -306,6 +306,7 @@ public class DataSendService
         {
             DataPointId = mapping.DataPointId ?? 0,
             Tag = mapping.DataPoint?.Tag ?? string.Empty,
+            DataPointName = mapping.DataPoint?.Name ?? mapping.DataPointName ?? string.Empty,
             DeviceId = mapping.DataPoint?.DeviceId ?? 0,
             DeviceName = mapping.DataPoint?.Device?.Name ?? "Unknown",
             Value = null,

@@ -71,17 +71,30 @@
         <div class="point-table-wrap">
           <AppTable :data="detail.points" border max-height="480" class="point-table">
           <el-table-column type="index" width="55" />
-          <el-table-column label="名称" width="275">
+          <el-table-column label="名称" width="170">
             <template #default="{ row }"><el-input v-if="editing" v-model="row.name" size="small" /><span v-else>{{ row.name }}</span></template>
           </el-table-column>
-          <el-table-column label="Tag 后缀" min-width="250">
+          <el-table-column label="Tag 后缀" width="160">
             <template #default="{ row }"><el-input v-if="editing" v-model="row.tagSuffix" size="small" /><span v-else class="mono">{{ row.tagSuffix }}</span></template>
           </el-table-column>
-          <el-table-column label="地址" width="165">
+          <el-table-column label="描述" width="160" show-overflow-tooltip>
+            <template #default="{ row }"><el-input v-if="editing" v-model="row.description" size="small" /><span v-else>{{ row.description || '-' }}</span></template>
+          </el-table-column>
+          <el-table-column label="地址" width="140">
             <template #default="{ row }"><el-input v-if="editing" v-model="row.address" size="small" /><span v-else class="mono">{{ row.address }}</span></template>
           </el-table-column>
-
-          <el-table-column label="寄存器数" width="155">
+          <el-table-column label="类型" width="125">
+            <template #default="{ row }"><el-select v-if="editing" v-model="row.dataType" size="small" @change="syncRegisterLength(row)"><el-option v-for="type in dataTypeOptions" :key="type.value" :label="type.label" :value="type.value" /></el-select><span v-else>{{ dataTypeLabel(row.dataType) }}</span></template>
+          </el-table-column>
+          <el-table-column v-if="isModbusTemplate" label="字节序" width="130">
+            <template #default="{ row }">
+              <el-select v-if="editing && byteOrderOptions(row).length" v-model="row.modbusByteOrder" size="small" clearable>
+                <el-option v-for="option in byteOrderOptions(row)" :key="option.value" :label="option.label" :value="option.value" />
+              </el-select>
+              <span v-else>{{ byteOrderLabel(row) }}</span>
+            </template>
+          </el-table-column>
+          <el-table-column label="寄存器数" width="145">
             <template #default="{ row }">
               <el-select v-if="editing" v-model="row.registerLength" size="small">
                 <el-option v-for="option in registerLengthOptions" :key="option.value" :label="option.label" :value="option.value" />
@@ -90,11 +103,20 @@
             </template>
           </el-table-column>
 
-          <el-table-column label="类型" width="145">
-            <template #default="{ row }"><el-select v-if="editing" v-model="row.dataType" size="small" @change="syncRegisterLength(row)"><el-option v-for="type in dataTypeOptions" :key="type.value" :label="type.label" :value="type.value" /></el-select><span v-else>{{ dataTypeLabel(row.dataType) }}</span></template>
+          <el-table-column label="单位" width="110">
+            <template #default="{ row }"><el-input v-if="editing" v-model="row.unit" size="small" /><span v-else>{{ row.unit || '-' }}</span></template>
+          </el-table-column>
+          <el-table-column label="倍率" width="110">
+            <template #default="{ row }"><el-input-number v-if="editing" v-model="row.scale" size="small" :controls="false" :precision="6" /><span v-else class="mono">{{ row.scale ?? 1 }}</span></template>
+          </el-table-column>
+          <el-table-column label="偏移" width="110">
+            <template #default="{ row }"><el-input-number v-if="editing" v-model="row.offset" size="small" :controls="false" :precision="6" /><span v-else class="mono">{{ row.offset ?? 0 }}</span></template>
           </el-table-column>
           <el-table-column label="启用" width="80" align="center">
             <template #default="{ row }"><el-switch v-if="editing" v-model="row.isEnabled" size="small" /><span v-else>{{ row.isEnabled ? '是' : '否' }}</span></template>
+          </el-table-column>
+          <el-table-column label="允许控制" width="95" align="center">
+            <template #default="{ row }"><el-switch v-if="editing" v-model="row.isControllable" size="small" /><span v-else>{{ row.isControllable ? '是' : '否' }}</span></template>
           </el-table-column>
           </AppTable>
         </div>
@@ -109,12 +131,13 @@
 </template>
 
 <script setup lang="ts">
-import { onMounted, ref } from 'vue'
+import { computed, onMounted, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Refresh } from '@element-plus/icons-vue'
 import AppTable from '@/components/AppTable.vue'
 import { formatDateTime } from '@/api/constants'
 import { getDataValueTypes } from '@/api/enums'
+import { isModbusBitTable, modbusByteOrders, modbusDataTypes } from '@/utils/modbusFormat'
 import {
   deleteDataPointTemplate,
   getDataPointTemplate,
@@ -135,6 +158,8 @@ const detailVisible = ref(false)
 const editing = ref(false)
 const detail = ref<DataPointTemplateDetail | null>(null)
 const dataTypeOptions = ref<any[]>([])
+const allDataTypeOptions = ref<any[]>([])
+const isModbusTemplate = computed(() => detail.value?.protocol?.toLowerCase() === 'modbus')
 const registerLengthOptions = [
   { value: 1, label: '1 个 · 16 位' },
   { value: 2, label: '2 个 · 32 位' },
@@ -166,6 +191,7 @@ const handlePageSizeChange = () => {
 const openTemplate = async (id: number) => {
   const res = await getDataPointTemplate(id)
   detail.value = (res as { data?: DataPointTemplateDetail }).data || null
+  dataTypeOptions.value = isModbusTemplate.value ? modbusDataTypes : allDataTypeOptions.value
   editing.value = false
   detailVisible.value = true
 }
@@ -177,7 +203,11 @@ const saveTemplate = async () => {
     await updateDataPointTemplate(detail.value.id, {
       name: detail.value.name,
       description: detail.value.description || undefined,
-      points: detail.value.points
+      points: detail.value.points.map(point => ({
+        ...point,
+        scale: point.scale !== null && point.scale !== undefined && Number.isFinite(Number(point.scale)) ? Number(point.scale) : 1,
+        offset: point.offset !== null && point.offset !== undefined && Number.isFinite(Number(point.offset)) ? Number(point.offset) : 0
+      }))
     })
     editing.value = false
     await fetchTemplates()
@@ -210,11 +240,21 @@ const syncRegisterLength = (point: DataPointTemplateDetail['points'][number]) =>
   if ([4, 5, 6].includes(Number(point.dataType))) point.registerLength = 2
   else if ([7, 8, 9].includes(Number(point.dataType))) point.registerLength = 4
   else point.registerLength = 1
+  const options = byteOrderOptions(point)
+  if (options.length && !options.some(option => option.value === point.modbusByteOrder)) point.modbusByteOrder = options[0].value
+  if (!options.length) point.modbusByteOrder = null
 }
+
+const byteOrderOptions = (point: DataPointTemplateDetail['points'][number]) =>
+  isModbusTemplate.value ? modbusByteOrders(Number(point.dataType), isModbusBitTable(point.address)) : []
+
+const byteOrderLabel = (point: DataPointTemplateDetail['points'][number]) =>
+  byteOrderOptions(point).find(option => option.value === point.modbusByteOrder)?.label || '-'
 
 onMounted(async () => {
   const typeRes = await getDataValueTypes()
-  dataTypeOptions.value = (typeRes as any).data || []
+  allDataTypeOptions.value = (typeRes as any).data || []
+  dataTypeOptions.value = allDataTypeOptions.value
   await fetchTemplates()
 })
 </script>
@@ -335,13 +375,15 @@ onMounted(async () => {
 }
 
 .point-table-wrap {
-  overflow: hidden;
+  overflow-x: auto;
+  overflow-y: hidden;
   border: 1px solid rgba(120, 155, 190, .12);
   border-radius: 12px;
   background: var(--bg-base);
 }
 
 .point-table {
+  min-width: 1430px;
   --el-table-border-color: rgba(120, 155, 190, .12);
   --el-table-header-bg-color: rgba(56, 220, 196, .06);
   --el-table-row-hover-bg-color: rgba(56, 220, 196, .06);

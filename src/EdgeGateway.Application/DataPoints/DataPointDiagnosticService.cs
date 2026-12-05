@@ -29,7 +29,7 @@ public sealed class DataPointDiagnosticService(
             await strategy.ConnectAsync(device, cancellationToken);
             CollectedData? sample = null;
             await strategy.ReadAsync([point], data => sample = data, cancellationToken);
-            sample ??= new CollectedData { DataPointId = point.Id, DeviceId = device.Id, Tag = point.Tag,
+            sample ??= new CollectedData { DataPointId = point.Id, DeviceId = device.Id, Tag = point.Tag, DataPointName = point.Name,
                 Quality = DataQuality.Bad, ErrorMessage = "设备未返回该点位的数据" };
             return new PointReadDiagnostic(device, point, sample, elapsed.Elapsed.TotalMilliseconds);
         }
