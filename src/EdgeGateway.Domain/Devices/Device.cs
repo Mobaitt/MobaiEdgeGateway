@@ -1,3 +1,4 @@
+// 业务说明：本领域模块定义设备配置、运行状态与生命周期所需的实体、值对象和状态约束，为上层业务判断提供统一语义。
 using EdgeGateway.Domain.DataPoints;
 using EdgeGateway.Domain.Connections;
 using EdgeGateway.Domain.Modbus;

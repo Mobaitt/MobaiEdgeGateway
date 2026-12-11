@@ -1,3 +1,4 @@
+// 业务说明：本应用模块编排设备采集、数据处理与实时快照的业务流程，集中执行规则校验并通过抽象接口调用运行能力。
 using EdgeGateway.Domain.DataPoints;
 namespace EdgeGateway.Application.Collection.Models;
 

@@ -1,6 +1,7 @@
+// 业务说明：记录单台网关接收的升级发布分配、签名载荷及代理执行状态，供任务领取和结果追踪使用。
 namespace EdgeGateway.Domain.Gateways;
 
-/// <summary>The latest update assignment and report state for one managed gateway.</summary>
+/// <summary>表示一个发布版本分配给单台网关后的执行记录，保存代理领取的签名载荷和最新回报状态。</summary>
 public sealed class GatewayUpdateAssignment
 {
     public string GatewayId { get; set; } = string.Empty;

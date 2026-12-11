@@ -1,10 +1,17 @@
+// 业务说明：本领域模块定义Modbus 点位地址、寄存器读写与设备连接所需的实体、值对象和状态约束，为上层业务判断提供统一语义。
 using EdgeGateway.Domain.DataPoints;
 using System.Globalization;
 
 namespace EdgeGateway.Domain.Modbus;
+/// <summary>
+/// 声明Modbus 点位地址、寄存器读写与设备连接运行所需的配置项，并集中表达默认值及其业务用途。
+/// </summary>
 
 public static class ModbusPointConfiguration
 {
+    /// <summary>
+    /// 校验 Modbus 点位地址、读写权限和解析参数，并规范化寄存器长度及字节序。
+    /// </summary>
     public static string? Normalize(DataPoint point)
     {
         ModbusAddress parsed;
@@ -42,6 +49,9 @@ public static class ModbusPointConfiguration
         return null;
     }
 
+    /// <summary>
+    /// 按点位倍率和偏移将协议原值转换为业务工程值，并过滤非有限数值。
+    /// </summary>
     public static object? ApplyTransform(DataPoint point, object? value)
     {
         if (value is double doubleValue && !double.IsFinite(doubleValue) || value is float floatValue && !float.IsFinite(floatValue)) return null;

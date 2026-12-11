@@ -1,3 +1,4 @@
+// 业务说明：本应用模块编排点位配置、实时值、诊断与控制的业务流程，集中执行规则校验并通过抽象接口调用运行能力。
 using EdgeGateway.Application.Abstractions.Collection;
 using EdgeGateway.Application.Abstractions.Persistence;
 using EdgeGateway.Application.Collection.Models;
@@ -8,6 +9,9 @@ using System.Diagnostics;
 using System.Net.Sockets;
 
 namespace EdgeGateway.Application.DataPoints;
+/// <summary>
+/// 汇总单个点位一次诊断读取的寄存器原值、解析结果、质量和错误信息。
+/// </summary>
 
 public sealed record PointReadDiagnostic(Device Device, DataPoint Point, CollectedData Sample, double DurationMs);
 
@@ -16,6 +20,9 @@ public sealed class DataPointDiagnosticService(
     IDeviceRepository devices, IDataPointRepository points,
     ICollectionStrategyRegistry strategies, IDataCollectionRuntime collection)
 {
+    /// <summary>
+    /// 对指定设备点位执行一次读取并汇总原始寄存器、解析值和质量信息。
+    /// </summary>
     public async Task<PointReadDiagnostic> ReadAsync(int deviceId, int pointId, CancellationToken cancellationToken = default)
     {
         var device = await devices.GetByIdAsync(deviceId) ?? throw new GatewayNotFoundException("设备不存在");

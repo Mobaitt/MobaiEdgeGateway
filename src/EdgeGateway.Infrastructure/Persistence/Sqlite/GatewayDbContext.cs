@@ -1,3 +1,4 @@
+// 业务说明：定义设备、点位、通道、映射、规则和受管网关与 SQLite 表之间的关系及索引约束。
 using EdgeGateway.Application.Exceptions;
 using EdgeGateway.Domain.Channels;
 using EdgeGateway.Domain.Connections;

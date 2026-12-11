@@ -1,10 +1,17 @@
+// 业务说明：本 Web API 模块处理管理端身份认证、权限校验与凭据保护的 HTTP 边界，校验请求和访问权限后调用应用业务并返回稳定契约。
 using Microsoft.AspNetCore.Identity;
 using Microsoft.Extensions.Options;
 
 namespace EdgeGateway.WebApi.Security;
+/// <summary>
+/// 维护管理端身份认证、权限校验与凭据保护状态的读取、更新和清理，保证数据生命周期符合设备运行规则。
+/// </summary>
 
 public sealed class GatewayCredentialStore
 {
+/// <summary>
+/// 保存经过安全处理的用户凭据及认证所需的派生信息。
+/// </summary>
     private sealed record StoredCredential(string PasswordHash, IReadOnlyList<string> Permissions);
 
     private readonly Dictionary<string, StoredCredential> _users;
@@ -49,6 +56,9 @@ public sealed class GatewayCredentialStore
         }
     }
 
+    /// <summary>
+    /// 校验提交的用户名和密码，并返回匹配的用户权限信息。
+    /// </summary>
     public bool TryAuthenticate(string username, string password, out AuthenticatedGatewayUser? user)
     {
         user = null;

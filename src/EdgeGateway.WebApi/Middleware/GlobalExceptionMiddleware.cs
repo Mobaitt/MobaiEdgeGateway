@@ -1,3 +1,4 @@
+// 业务说明：将 API 请求链路中未处理的异常记录为可追踪日志，并转换成不泄露内部堆栈的统一错误响应。
 using EdgeGateway.Application.Exceptions;
 using EdgeGateway.WebApi.Contracts.Common;
 using System.Net;
@@ -21,6 +22,9 @@ public class GlobalExceptionMiddleware
         _logger = logger;
     }
 
+    /// <summary>
+    /// 统一捕获请求处理异常并返回稳定错误响应，同时记录服务端诊断信息。
+    /// </summary>
     public async Task InvokeAsync(HttpContext context)
     {
         try
@@ -41,6 +45,7 @@ public class GlobalExceptionMiddleware
         {
             GatewayNotFoundException => (HttpStatusCode.NotFound, ex.Message, "NOT_FOUND"),
             GatewayConflictException => (HttpStatusCode.Conflict, ex.Message, "CONFLICT"),
+            UnknownControlOutcomeException => (HttpStatusCode.BadGateway, ex.Message, "CONTROL_OUTCOME_UNKNOWN"),
             TimeoutException => (HttpStatusCode.GatewayTimeout, ex.Message, "DEVICE_TIMEOUT"),
             DeviceCommunicationException => (HttpStatusCode.BadGateway, ex.Message, "DEVICE_COMMUNICATION_ERROR"),
             FormatException => (HttpStatusCode.BadRequest, ex.Message, "VALIDATION_ERROR"),

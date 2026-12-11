@@ -1,10 +1,11 @@
+// 业务说明：本通信适配模块负责设备驱动能力、会话与宿主交互契约的协议交互，把设备或目标端的数据格式转换为网关统一契约。
 using EdgeGateway.Application.Abstractions.Collection;
 using EdgeGateway.DriverSdk;
 using Microsoft.Extensions.DependencyInjection;
 
 namespace EdgeGateway.Infrastructure.Communication.Drivers;
 
-/// <summary>Creates a scoped strategy from a registered compile-time driver and validates device settings.</summary>
+/// <summary>负责驱动能力、会话和宿主交互相关能力，并保持网关内部接口和领域语义一致。 原有设计说明：Creates a scoped strategy from a registered compile-time driver and validates device settings.</summary>
 public sealed class DriverFactory
 {
     internal ICollectionStrategy Create(IServiceProvider scopedServices, DriverRegistration registration, EdgeGateway.Domain.Devices.Device? device)

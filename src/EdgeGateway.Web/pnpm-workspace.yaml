@@ -1,0 +1,5 @@
+## 业务说明：仅允许前端打包必需的二进制安装、原生文件监听器和 Vue 兼容层脚本运行。
+allowBuilds:
+  '@parcel/watcher': true
+  esbuild: true
+  vue-demi: true

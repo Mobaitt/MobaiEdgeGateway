@@ -1,3 +1,4 @@
+// 业务说明：接收设备通过 HTTP 主动上报的点位数据，按 API Key 和上报契约校验后交给采集处理链路。
 using System.Text.Json;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.Logging;

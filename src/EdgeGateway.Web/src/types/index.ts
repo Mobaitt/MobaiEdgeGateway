@@ -1,3 +1,4 @@
+// 业务说明：本模块负责前后端共享的业务数据契约和枚举，保持前端交互与网关业务契约一致。
 /**
  * 全局共享类型定义，与后端模型、API 响应保持一致
  */
@@ -45,6 +46,7 @@ export interface DeviceItem {
 }
 
 /** Backend registered southbound driver and its UI configuration schema. */
+/** 定义网关设备接入和采集管理所需的 DriverDefinitionItem 数据结构，保持表单字段与后端接口契约一致。 */
 export interface DriverDefinitionItem {
   id: string
   name: string
@@ -75,6 +77,7 @@ export interface DataPointItem {
   offset?: number
 }
 
+/** 定义网关设备接入和采集管理所需的 DataPointTemplateItem 数据结构，保持表单字段与后端接口契约一致。 */
 export interface DataPointTemplateItem {
   id: number
   name: string
@@ -136,6 +139,7 @@ export interface GatewayStatus {
   totalDataPoints?: number
 }
 
+/** 定义网关设备接入和采集管理所需的 ManagedGatewayItem 数据结构，保持表单字段与后端接口契约一致。 */
 export interface ManagedGatewayItem {
   gatewayId: string
   name: string
@@ -149,6 +153,7 @@ export interface ManagedGatewayItem {
   totalDataPoints: number
 }
 
+/** 定义网关设备接入和采集管理所需的 GatewayUpdateAssignmentItem 数据结构，保持表单字段与后端接口契约一致。 */
 export interface GatewayUpdateAssignmentItem {
   gatewayId: string
   releaseId: string

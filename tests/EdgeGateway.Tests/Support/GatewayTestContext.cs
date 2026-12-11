@@ -1,3 +1,4 @@
+// 业务说明：本测试模块围绕网关业务规则、异常处理与运行生命周期验证正常流程、异常处理和生命周期边界，确保问题能以自动化场景稳定复现。
 using EdgeGateway.Host;
 using EdgeGateway.Infrastructure.Persistence.Sqlite;
 using EdgeGateway.Application.Collection;
@@ -11,6 +12,9 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 
 namespace EdgeGateway.Tests;
+/// <summary>
+/// 为网关业务规则、异常处理与运行生命周期场景提供测试夹具或替身，帮助验证边界行为而不依赖真实设备。
+/// </summary>
 
 internal sealed class GatewayTestContext : IAsyncDisposable
 {

@@ -1,3 +1,4 @@
+// 业务说明：定义遥测可靠队列的持久化、租约领取、确认和终态清理边界。
 using EdgeGateway.Application.Sending.Models;
 
 namespace EdgeGateway.Application.Abstractions.Persistence;
@@ -10,7 +11,7 @@ public interface IReliableMessageStore
     /// <returns>false when the configured payload quota would be exceeded.</returns>
     Task<bool> EnqueueAsync(
         ReliableQueueMessage message,
-        long maxPayloadBytes,
+        long maxStorageBytes,
         TimeSpan terminalRetention,
         CancellationToken cancellationToken = default);
 

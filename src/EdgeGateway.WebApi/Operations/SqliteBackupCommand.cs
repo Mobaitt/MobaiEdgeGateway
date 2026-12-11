@@ -1,9 +1,16 @@
+// 业务说明：通过 SQLite 一致性备份机制复制配置或可靠消息数据库，避免运行期间只复制主文件而漏掉 WAL 数据。
 using Microsoft.Data.Sqlite;
 
 namespace EdgeGateway.WebApi.Operations;
+/// <summary>
+/// 在一致性保护下生成网关 SQLite 数据库备份文件。
+/// </summary>
 
 internal static class SqliteBackupCommand
 {
+    /// <summary>
+    /// 通过一致性备份流程保存当前 SQLite 数据库。
+    /// </summary>
     public static async Task<int> ExecuteAsync(string[] args)
     {
         if (args.Length is < 2 or > 3)
@@ -40,13 +47,15 @@ internal static class SqliteBackupCommand
             {
                 DataSource = sourcePath,
                 Mode = SqliteOpenMode.ReadOnly,
-                DefaultTimeout = 30
+                DefaultTimeout = 30,
+                Pooling = false
             }.ToString();
             var destinationConnectionString = new SqliteConnectionStringBuilder
             {
                 DataSource = temporaryPath,
                 Mode = SqliteOpenMode.ReadWriteCreate,
-                DefaultTimeout = 30
+                DefaultTimeout = 30,
+                Pooling = false
             }.ToString();
 
             await using (var source = new SqliteConnection(sourceConnectionString))

@@ -1,3 +1,4 @@
+// 业务说明：本领域模块定义Modbus 点位地址、寄存器读写与设备连接所需的实体、值对象和状态约束，为上层业务判断提供统一语义。
 using System.Globalization;
 
 namespace EdgeGateway.Domain.Modbus;
@@ -7,6 +8,9 @@ public readonly record struct ModbusAddress(byte FunctionCode, ushort Offset, by
 {
     public bool IsReadOnly => FunctionCode is 2 or 4;
 
+    /// <summary>
+    /// 解析含数据区前缀和可选位索引的 Modbus 引用地址，得到功能码与零基偏移。
+    /// </summary>
     public static ModbusAddress Parse(string address)
     {
         var parts = address.Trim().Split('.');
@@ -28,6 +32,9 @@ public readonly record struct ModbusAddress(byte FunctionCode, ushort Offset, by
         return new ModbusAddress((byte)function, (ushort)(number - 1), bitIndex);
     }
 
+    /// <summary>
+    /// 将 Modbus 功能码、零基偏移和位索引格式化为统一引用地址。
+    /// </summary>
     public override string ToString()
     {
         var prefix = FunctionCode switch { 1 => '0', 2 => '1', 3 => '4', 4 => '3', _ => throw new FormatException("Invalid Modbus function code") };

@@ -26,6 +26,7 @@
 </template>
 
 <script setup lang="ts">
+// 业务说明：本模块负责管理页面中的业务编辑或操作弹窗，保持前端交互与网关业务契约一致。
 interface Props {
   modelValue: boolean
 }

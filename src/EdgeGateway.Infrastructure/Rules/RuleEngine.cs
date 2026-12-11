@@ -1,3 +1,4 @@
+// 业务说明：本基础设施模块实现点位数据规则的配置、校验与执行所需的外部技术适配，并通过应用层定义的接口提供能力。
 using EdgeGateway.Application.Rules.Models;
 using EdgeGateway.Application.Abstractions.Rules;
 using EdgeGateway.Application.Collection.Models;

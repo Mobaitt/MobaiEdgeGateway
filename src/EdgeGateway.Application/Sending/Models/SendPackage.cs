@@ -1,3 +1,4 @@
+// 业务说明：本应用模块编排发送通道的数据路由、排队与协议投递的业务流程，集中执行规则校验并通过抽象接口调用运行能力。
 using EdgeGateway.Application.Collection.Models;
 using EdgeGateway.Application.Sending;
 using EdgeGateway.Domain.Channels;

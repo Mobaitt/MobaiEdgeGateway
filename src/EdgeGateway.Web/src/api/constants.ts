@@ -1,6 +1,8 @@
+// 业务说明：本模块负责管理端设备接入、点位维护和数据通道配置，保持前端交互与网关业务契约一致。
 // =============================================
 // 采集协议枚举（与后端 CollectionProtocol 对应）
 // =============================================
+/** 查询网关设备接入和采集管理数据，供管理页面展示并执行对应业务操作。 */
 export const CollectionProtocol = {
   Modbus:    { value: 1, label: 'Modbus',    color: '#4299e1', desc: '工业协议' },
   OpcUa:     { value: 2, label: 'OPC UA',    color: '#9f7aea', desc: '工业自动化' },
@@ -9,6 +11,7 @@ export const CollectionProtocol = {
   Simulator: { value: 0, label: 'Simulator',   color: '#38dcc4', desc: '模拟器' }
 }
 
+/** 查询网关设备接入和采集管理数据，供管理页面展示并执行对应业务操作。 */
 export const CollectionProtocolOptions = Object.values(CollectionProtocol).map(p => ({
   label: p.label, value: p.value, desc: p.desc
 }))
@@ -16,6 +19,7 @@ export const CollectionProtocolOptions = Object.values(CollectionProtocol).map(p
 // =============================================
 // 发送协议枚举（与后端 SendProtocol 对应）
 // =============================================
+/** 查询网关设备接入和采集管理数据，供管理页面展示并执行对应业务操作。 */
 export const SendProtocol = {
   Mqtt:      { value: 1, label: 'MQTT',       icon: 'Connection', color: '#f6b73c', desc: '发布/订阅模式' },
   Http:      { value: 2, label: 'HTTP',        icon: 'Link',       color: '#4299e1', desc: '客户端/服务端模式' },
@@ -24,6 +28,7 @@ export const SendProtocol = {
   WebSocket: { value: 5, label: 'WebSocket',   icon: 'Refresh',    color: '#38dcc4', desc: '服务端推送' }
 }
 
+/** 查询网关设备接入和采集管理数据，供管理页面展示并执行对应业务操作。 */
 export const SendProtocolOptions = Object.values(SendProtocol).map(p => ({
   label: p.label, value: p.value, desc: p.desc
 }))
@@ -31,6 +36,7 @@ export const SendProtocolOptions = Object.values(SendProtocol).map(p => ({
 // =============================================
 // 数据值类型枚举
 // =============================================
+/** 查询网关设备接入和采集管理数据，供管理页面展示并执行对应业务操作。 */
 export const DataValueType = {
   Bool:   { value: 1, label: 'Bool' },
   Int16:  { value: 2, label: 'Int16' },
@@ -46,6 +52,7 @@ export const DataValueType = {
   Binary: { value: 12, label: 'Binary' }
 }
 
+/** 查询网关设备接入和采集管理数据，供管理页面展示并执行对应业务操作。 */
 export const DataValueTypeOptions = Object.values(DataValueType).map(t => ({
   label: t.label, value: t.value
 }))

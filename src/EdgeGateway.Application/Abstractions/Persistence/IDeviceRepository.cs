@@ -1,3 +1,4 @@
+// 业务说明：本契约模块声明设备配置、运行状态与生命周期所依赖的接口边界，使应用业务不直接依赖具体协议或存储实现。
 using EdgeGateway.Domain.Devices;
 
 namespace EdgeGateway.Application.Abstractions.Persistence;

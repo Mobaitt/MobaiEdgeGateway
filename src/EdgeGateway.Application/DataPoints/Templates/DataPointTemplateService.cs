@@ -1,3 +1,4 @@
+// 业务说明：本应用模块编排点位模板的定义、应用与维护的业务流程，集中执行规则校验并通过抽象接口调用运行能力。
 using EdgeGateway.Application.Abstractions.Collection;
 using EdgeGateway.Application.Abstractions.Persistence;
 using EdgeGateway.Application.Exceptions;
@@ -29,11 +30,23 @@ public class DataPointTemplateService
         _collectionService = collectionService;
     }
 
+    /// <summary>
+    /// 按采集协议读取可复用的点位模板。
+    /// </summary>
     public Task<List<DataPointTemplate>> GetAllAsync(CollectionProtocol? protocol = null) => _templates.GetAllAsync(protocol);
+    /// <summary>
+    /// 按模板编号读取模板及其点位明细。
+    /// </summary>
     public Task<DataPointTemplate?> GetByIdAsync(int id) => _templates.GetByIdAsync(id);
+    /// <summary>
+    /// 按页查询点位模板并应用名称和协议筛选。
+    /// </summary>
     public Task<(List<DataPointTemplate> Items, int Total)> GetPagedAsync(int page, int pageSize, string? search = null, CollectionProtocol? protocol = null) =>
         _templates.GetPagedAsync(Math.Max(1, page), Math.Clamp(pageSize, 1, 200), search, protocol);
 
+    /// <summary>
+    /// 校验并保存模板基本信息和点位配置变更。
+    /// </summary>
     public async Task<DataPointTemplate> UpdateAsync(
         int id, string name, string? description, IReadOnlyList<DataPointTemplateItem> items,
         CancellationToken cancellationToken = default)
@@ -61,6 +74,9 @@ public class DataPointTemplateService
         return template;
     }
 
+    /// <summary>
+    /// 将设备现有点位整理为可供其他设备复用的模板。
+    /// </summary>
     public async Task<DataPointTemplate> CreateFromDeviceAsync(
         int deviceId,
         string name,
@@ -89,6 +105,9 @@ public class DataPointTemplateService
         return template;
     }
 
+    /// <summary>
+    /// 删除指定点位模板及其关联点位配置。
+    /// </summary>
     public async Task DeleteAsync(int id, CancellationToken cancellationToken = default)
     {
         var template = await _templates.GetByIdAsync(id, cancellationToken)
@@ -96,6 +115,9 @@ public class DataPointTemplateService
         await _templates.DeleteAsync(template, cancellationToken);
     }
 
+    /// <summary>
+    /// 将模板点位映射到目标设备并返回应用结果。
+    /// </summary>
     public async Task<ApplyTemplateResult> ApplyAsync(
         int deviceId,
         int templateId,
@@ -218,5 +240,8 @@ public class DataPointTemplateService
         }
     }
 }
+/// <summary>
+/// 承载点位模板的定义、应用与维护操作的结果及状态，使调用方能够区分成功、拒绝和可恢复失败。
+/// </summary>
 
 public sealed record ApplyTemplateResult(int Created, int Overwritten, int Skipped);

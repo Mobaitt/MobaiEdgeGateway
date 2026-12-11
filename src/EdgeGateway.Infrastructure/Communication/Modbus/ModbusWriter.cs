@@ -1,3 +1,4 @@
+// 业务说明：本通信适配模块负责Modbus 点位地址、寄存器读写与设备连接的协议交互，把设备或目标端的数据格式转换为网关统一契约。
 using EdgeGateway.Domain.DataPoints;
 using EdgeGateway.Domain.Modbus;
 using EdgeGateway.Infrastructure.Communication.Conversion;
@@ -5,7 +6,7 @@ using NModbus;
 
 namespace EdgeGateway.Infrastructure.Communication.Modbus;
 
-/// <summary>Encodes values and executes Modbus write transactions.</summary>
+/// <summary>根据点位类型和地址编码控制值，并通过共享会话执行 Modbus 线圈或寄存器写入。</summary>
 internal sealed class ModbusWriter
 {
     public async Task<object?> WriteAsync(IModbusMaster master, DataPoint dataPoint, object? value)

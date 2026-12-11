@@ -1,3 +1,4 @@
+// 业务说明：保存模拟设备的当前点位值，使测试和演示中的采集读取与控制写入共享同一状态。
 using System.Collections.Concurrent;
 
 namespace EdgeGateway.Infrastructure.Communication.Simulator;

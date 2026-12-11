@@ -1,3 +1,4 @@
+// 业务说明：本通信适配模块负责驱动插件的发现、隔离加载与运行的协议交互，把设备或目标端的数据格式转换为网关统一契约。
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -8,8 +9,14 @@ using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 
 namespace EdgeGateway.Infrastructure.Communication.Drivers.Plugins;
+/// <summary>
+/// 标识驱动插件采用进程内加载还是隔离工作进程运行。
+/// </summary>
 
 internal enum DriverPluginExecutionMode { InProcess, IsolatedProcess }
+/// <summary>
+/// 记录插件目录加载后通过校验并可供驱动注册使用的清单信息。
+/// </summary>
 
 internal sealed record LoadedDriverPlugin(
     DriverDefinition Definition,
@@ -21,7 +28,7 @@ internal sealed record LoadedDriverPlugin(
     DriverPluginExecutionMode ExecutionMode,
     Func<IServiceProvider, IDriverFactory> FactoryResolver);
 
-/// <summary>Discovers and validates trusted plugin directories during host service registration.</summary>
+/// <summary>负责驱动插件发现、隔离加载和运行相关能力，并保持网关内部接口和领域语义一致。 原有设计说明：Discovers and validates trusted plugin directories during host service registration.</summary>
 internal static partial class DriverPluginCatalog
 {
     private const string ManifestFileName = "plugin.json";
@@ -206,6 +213,9 @@ internal static partial class DriverPluginCatalog
 
     [GeneratedRegex("^[0-9]+\\.[0-9]+\\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\\+[0-9A-Za-z.-]+)?$", RegexOptions.CultureInvariant)]
     private static partial Regex SemanticVersionRegex();
+/// <summary>
+/// 承载驱动插件清单中的协议、版本、入口程序集和兼容性声明。
+/// </summary>
 
     [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
     private sealed class DriverPluginManifestDocument

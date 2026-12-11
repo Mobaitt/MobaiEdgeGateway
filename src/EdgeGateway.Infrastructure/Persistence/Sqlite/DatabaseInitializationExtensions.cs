@@ -1,10 +1,15 @@
+// 业务说明：创建或升级网关 SQLite 配置库，按版本迁移旧表并保留已有设备、点位、通道和规则数据。
 using EdgeGateway.Domain.Rules;
 using EdgeGateway.Application.Abstractions.Persistence;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Metadata;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Data.Sqlite;
 
 namespace EdgeGateway.Infrastructure.Persistence.Sqlite;
+/// <summary>
+/// 在应用启动时检查并补齐 SQLite 数据库结构和历史迁移。
+/// </summary>
 
 public static class DatabaseInitializationExtensions
 {
@@ -15,7 +20,10 @@ public static class DatabaseInitializationExtensions
     {
         using var scope = services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<GatewayDbContext>();
+        var migrationBackup = await CreateMigrationBackupIfRequiredAsync(db);
 
+        try
+        {
         await db.Database.EnsureCreatedAsync();
 
         var reliableMessageStore = scope.ServiceProvider.GetRequiredService<IReliableMessageStore>();
@@ -126,6 +134,175 @@ public static class DatabaseInitializationExtensions
 
         var seeder = scope.ServiceProvider.GetRequiredService<DatabaseSeeder>();
         await seeder.InitializeTestDataAsync();
+        }
+        catch (Exception migrationError)
+        {
+            if (migrationBackup is null)
+                throw;
+
+            try
+            {
+                await RestoreMigrationBackupAsync(db, migrationBackup);
+            }
+            catch (Exception restoreError)
+            {
+                throw new AggregateException(
+                    $"数据库升级失败，且无法从迁移前备份恢复。备份位置：{migrationBackup}",
+                    migrationError,
+                    restoreError);
+            }
+
+            throw new InvalidOperationException(
+                $"数据库升级失败，已从迁移前一致性备份恢复。备份位置：{migrationBackup}",
+                migrationError);
+        }
+    }
+
+    private static async Task<string?> CreateMigrationBackupIfRequiredAsync(GatewayDbContext db)
+    {
+        if (db.Database.GetDbConnection() is not SqliteConnection connection ||
+            string.IsNullOrWhiteSpace(connection.DataSource) ||
+            connection.DataSource.Equals(":memory:", StringComparison.OrdinalIgnoreCase) ||
+            connection.DataSource.Contains("mode=memory", StringComparison.OrdinalIgnoreCase) ||
+            !File.Exists(connection.DataSource))
+            return null;
+
+        if (!await HasExistingTablesAsync(connection))
+            return null;
+
+        if (!await HasPendingSchemaChangesAsync(db))
+            return null;
+
+        var sourcePath = Path.GetFullPath(connection.DataSource);
+        var backupPath = $"{sourcePath}.before-migration-{DateTimeOffset.UtcNow:yyyyMMdd-HHmmssfff}.bak";
+        var temporaryPath = $"{backupPath}.partial-{Guid.NewGuid():N}";
+        try
+        {
+            using (File.Create(temporaryPath)) { }
+            var sourceConnectionString = new SqliteConnectionStringBuilder
+            {
+                DataSource = sourcePath,
+                Mode = SqliteOpenMode.ReadOnly,
+                DefaultTimeout = 30
+            }.ToString();
+            var backupConnectionString = new SqliteConnectionStringBuilder
+            {
+                DataSource = temporaryPath,
+                Mode = SqliteOpenMode.ReadWriteCreate,
+                DefaultTimeout = 30,
+                Pooling = false
+            }.ToString();
+
+            await using (var source = new SqliteConnection(sourceConnectionString))
+            await using (var destination = new SqliteConnection(backupConnectionString))
+            {
+                await source.OpenAsync();
+                await destination.OpenAsync();
+                source.BackupDatabase(destination);
+                await VerifyDatabaseAsync(destination);
+            }
+
+            File.Move(temporaryPath, backupPath);
+            Console.WriteLine($"数据库结构需要升级，迁移前一致性备份已创建：{backupPath}");
+            return backupPath;
+        }
+        catch
+        {
+            try { File.Delete(temporaryPath); }
+            catch (Exception cleanupError) { Console.Error.WriteLine($"清理未完成迁移备份失败：{cleanupError.Message}"); }
+            throw;
+        }
+    }
+
+    private static async Task<bool> HasExistingTablesAsync(SqliteConnection connection)
+    {
+        await using var probe = new SqliteConnection(new SqliteConnectionStringBuilder
+        {
+            DataSource = connection.DataSource,
+            Mode = SqliteOpenMode.ReadOnly,
+            DefaultTimeout = 5
+        }.ToString());
+        await probe.OpenAsync();
+        await using var command = probe.CreateCommand();
+        command.CommandText = "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%')";
+        return Convert.ToInt32(await command.ExecuteScalarAsync()) != 0;
+    }
+
+    private static async Task<bool> HasPendingSchemaChangesAsync(GatewayDbContext db)
+    {
+        foreach (var entityType in db.Model.GetEntityTypes())
+        {
+            if (entityType.IsOwned() || entityType.FindPrimaryKey() is null)
+                continue;
+            var tableName = entityType.GetTableName();
+            if (string.IsNullOrWhiteSpace(tableName))
+                continue;
+            var existing = await GetTableInfoAsync(db, tableName);
+            if (existing.Count == 0)
+                return true;
+
+            var existingNames = existing.Select(column => column.Name).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            var store = StoreObjectIdentifier.Table(tableName, entityType.GetSchema());
+            if (entityType.GetProperties().Any(property => !property.IsPrimaryKey() &&
+                    property.GetColumnName(store) is { Length: > 0 } columnName && !existingNames.Contains(columnName)))
+                return true;
+        }
+
+        var dataPointColumns = await GetTableInfoAsync(db, "DataPoints");
+        if (dataPointColumns.Any(column => column.Name is "ModbusFunctionCode" or "ModbusBitIndex"))
+            return true;
+        var mappingColumns = await GetTableInfoAsync(db, "ChannelDataPointMappings");
+        if (mappingColumns.Any(column => column.Name.Equals("VirtualDataPointId", StringComparison.OrdinalIgnoreCase)))
+            return true;
+
+        var connection = db.Database.GetDbConnection();
+        var openedConnection = connection.State != System.Data.ConnectionState.Open;
+        if (openedConnection)
+            await connection.OpenAsync();
+        try
+        {
+            await using var legacyObjects = connection.CreateCommand();
+            legacyObjects.CommandText = "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name IN ('VirtualDataPoints','DataPipelines','DataPipelineReleases','DataPipelineAudits'))";
+            if (Convert.ToInt32(await legacyObjects.ExecuteScalarAsync()) != 0)
+                return true;
+        }
+        finally
+        {
+            if (openedConnection)
+                await connection.CloseAsync();
+        }
+
+        return false;
+    }
+
+    private static async Task RestoreMigrationBackupAsync(GatewayDbContext db, string backupPath)
+    {
+        var sourcePath = Path.GetFullPath(db.Database.GetDbConnection().DataSource);
+        await db.Database.CloseConnectionAsync();
+        SqliteConnection.ClearAllPools();
+        File.Copy(backupPath, sourcePath, overwrite: true);
+        foreach (var suffix in new[] { "-wal", "-shm" })
+        {
+            var sidecar = sourcePath + suffix;
+            if (File.Exists(sidecar))
+                File.Delete(sidecar);
+        }
+    }
+
+    private static async Task VerifyDatabaseAsync(SqliteConnection connection)
+    {
+        await using var command = connection.CreateCommand();
+        command.CommandText = "PRAGMA quick_check;";
+        await using var reader = await command.ExecuteReaderAsync();
+        var resultFound = false;
+        while (await reader.ReadAsync())
+        {
+            resultFound = true;
+            if (!string.Equals(reader.GetString(0), "ok", StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException("迁移前 SQLite 备份快速完整性检查失败。");
+        }
+        if (!resultFound)
+            throw new InvalidDataException("迁移前 SQLite 备份未返回完整性检查结果。");
     }
 
     private static async Task MigrateStableDriverIdsAsync(GatewayDbContext db)
@@ -203,7 +380,7 @@ public static class DatabaseInitializationExtensions
         }
         catch (Exception ex)
         {
-            Console.WriteLine($"数据库迁移失败：{ex.Message}");
+            throw new InvalidOperationException("迁移旧版 DataPointRules 点位关联字段失败，启动已中止。", ex);
         }
     }
 
@@ -252,26 +429,33 @@ public static class DatabaseInitializationExtensions
     {
         var result = new List<ColumnInfo>();
         var escapedTableName = EscapeSqliteIdentifier(tableName);
-
-        await using var connection = db.Database.GetDbConnection();
-        if (connection.State != System.Data.ConnectionState.Open)
+        var connection = db.Database.GetDbConnection();
+        var openedConnection = connection.State != System.Data.ConnectionState.Open;
+        if (openedConnection)
             await connection.OpenAsync();
-
-        await using var command = connection.CreateCommand();
-        command.CommandText = $"PRAGMA table_info(\"{escapedTableName}\")";
-
-        await using var reader = await command.ExecuteReaderAsync();
-        while (await reader.ReadAsync())
+        try
         {
-            result.Add(new ColumnInfo
+            await using var command = connection.CreateCommand();
+            command.CommandText = $"PRAGMA table_info(\"{escapedTableName}\")";
+
+            await using var reader = await command.ExecuteReaderAsync();
+            while (await reader.ReadAsync())
             {
-                Cid = reader.GetInt32(0),
-                Name = reader.GetString(1),
-                Type = reader.IsDBNull(2) ? string.Empty : reader.GetString(2),
-                Notnull = !reader.IsDBNull(3) && reader.GetInt32(3) == 1,
-                DfltValue = reader.IsDBNull(4) ? null : reader.GetString(4),
-                Pk = !reader.IsDBNull(5) ? reader.GetInt32(5) : 0
-            });
+                result.Add(new ColumnInfo
+                {
+                    Cid = reader.GetInt32(0),
+                    Name = reader.GetString(1),
+                    Type = reader.IsDBNull(2) ? string.Empty : reader.GetString(2),
+                    Notnull = !reader.IsDBNull(3) && reader.GetInt32(3) == 1,
+                    DfltValue = reader.IsDBNull(4) ? null : reader.GetString(4),
+                    Pk = !reader.IsDBNull(5) ? reader.GetInt32(5) : 0
+                });
+            }
+        }
+        finally
+        {
+            if (openedConnection)
+                await connection.CloseAsync();
         }
 
         return result;
@@ -385,6 +569,9 @@ public static class DatabaseInitializationExtensions
     {
         return identifier.Replace("\"", "\"\"");
     }
+/// <summary>
+/// 记录 SQLite 表列的名称、类型及约束，用于判断数据库是否需要迁移。
+/// </summary>
 
     private sealed class ColumnInfo
     {

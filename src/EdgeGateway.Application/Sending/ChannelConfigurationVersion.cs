@@ -1,3 +1,4 @@
+// 业务说明：本应用模块编排发送通道的数据路由、排队与协议投递的业务流程，集中执行规则校验并通过抽象接口调用运行能力。
 using EdgeGateway.Domain.Channels;
 using System.Security.Cryptography;
 using System.Text.Json;
@@ -5,11 +6,15 @@ using System.Text.Json;
 namespace EdgeGateway.Application.Sending;
 
 /// <summary>
+/// 负责发送通道路由、排队和协议投递相关能力，并保持网关内部接口和领域语义一致。
 /// Generates a stable destination/configuration fingerprint so queued data from an old channel
 /// configuration is never replayed to a newly configured target.
 /// </summary>
 public static class ChannelConfigurationVersion
 {
+    /// <summary>
+    /// 根据通道配置生成稳定版本标识，用于检测运行时配置变更。
+    /// </summary>
     public static string Compute(Channel channel)
     {
         var mappings = channel.DataPointMappings

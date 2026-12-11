@@ -1,3 +1,4 @@
+// 业务说明：本测试模块围绕Modbus 点位地址、寄存器读写与设备连接验证正常流程、异常处理和生命周期边界，确保问题能以自动化场景稳定复现。
 using System.Collections.Concurrent;
 using EdgeGateway.Domain.Connections;
 using EdgeGateway.Domain.Devices;
@@ -6,6 +7,9 @@ using EdgeGateway.Infrastructure.Communication.Modbus;
 using Xunit;
 
 namespace EdgeGateway.Tests.Unit;
+/// <summary>
+/// 验证Modbus 点位地址、寄存器读写与设备连接的关键业务行为，重点覆盖输入边界、失败恢复和并发时的结果一致性。
+/// </summary>
 
 public sealed class ModbusConnectionRuntimeTests
 {
@@ -20,7 +24,7 @@ public sealed class ModbusConnectionRuntimeTests
             CreateRtuDevice(3, " com3 ")
         };
 
-        var leases = await Task.WhenAll(devices.Select(runtime.AcquireAsync));
+        var leases = await Task.WhenAll(devices.Select(device => runtime.AcquireAsync(device, CancellationToken.None)));
 
         Assert.All(leases, lease => Assert.Same(leases[0].Connection, lease.Connection));
 
@@ -35,10 +39,10 @@ public sealed class ModbusConnectionRuntimeTests
     public async Task RtuDevicesWithConflictingSerialSettingsAreRejected()
     {
         var runtime = new ModbusConnectionRuntime();
-        var existingLease = await runtime.AcquireAsync(CreateRtuDevice(1, "COM3", baudRate: 9600));
+        var existingLease = await runtime.AcquireAsync(CreateRtuDevice(1, "COM3", baudRate: 9600), CancellationToken.None);
 
         var exception = await Assert.ThrowsAsync<InvalidOperationException>(() =>
-            runtime.AcquireAsync(CreateRtuDevice(2, @"\\.\COM3", baudRate: 19200)));
+            runtime.AcquireAsync(CreateRtuDevice(2, @"\\.\COM3", baudRate: 19200), CancellationToken.None));
 
         Assert.Contains("COM3", exception.Message, StringComparison.OrdinalIgnoreCase);
         await existingLease.DisposeAsync();
@@ -78,6 +82,79 @@ public sealed class ModbusConnectionRuntimeTests
         await Task.WhenAll(first, second, third);
 
         Assert.Equal(new[] { 1, 2, 3 }, order.ToArray());
+    }
+
+    [Fact]
+    public async Task CancelledWaiterReturnsPromptlyAndDoesNotBreakFifoForLaterRequests()
+    {
+        var scheduler = new ConnectionRequestScheduler();
+        var firstStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseFirst = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var executionOrder = new ConcurrentQueue<int>();
+        var first = scheduler.ExecuteAsync(async () =>
+        {
+            executionOrder.Enqueue(1);
+            firstStarted.TrySetResult();
+            await releaseFirst.Task;
+            return 1;
+        }, CancellationToken.None);
+        await firstStarted.Task;
+
+        using var cancellation = new CancellationTokenSource();
+        var cancelledWaiter = scheduler.ExecuteAsync(() => Task.FromResult(2), cancellation.Token);
+        var third = scheduler.ExecuteAsync(() =>
+        {
+            executionOrder.Enqueue(3);
+            return Task.FromResult(3);
+        }, CancellationToken.None);
+        cancellation.Cancel();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => cancelledWaiter.WaitAsync(TimeSpan.FromSeconds(1)));
+        Assert.Equal(new[] { 1 }, executionOrder.ToArray());
+        releaseFirst.TrySetResult();
+        await Task.WhenAll(first, third);
+        Assert.Equal(new[] { 1, 3 }, executionOrder.ToArray());
+    }
+
+    [Fact]
+    public async Task SharedConnection_ClosingCanBeCancelledAndPreventsDuplicateLease()
+    {
+        var runtime = new ModbusConnectionRuntime();
+        var device = CreateRtuDevice(1, "COM3");
+        var lease = await runtime.AcquireAsync(device, CancellationToken.None);
+        var operationStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseOperation = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var activeOperation = lease.ExecuteAsync(async _ =>
+        {
+            operationStarted.TrySetResult();
+            await releaseOperation.Task;
+            return true;
+        }, CancellationToken.None);
+        await operationStarted.Task;
+
+        var closing = lease.DisposeAsync().AsTask();
+        using var cancellation = new CancellationTokenSource(TimeSpan.FromMilliseconds(50));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            runtime.AcquireAsync(CreateRtuDevice(2, @"\\.\com003"), cancellation.Token));
+        Assert.False(closing.IsCompleted);
+
+        releaseOperation.TrySetResult();
+        await Task.WhenAll(activeOperation, closing).WaitAsync(TimeSpan.FromSeconds(2));
+        var replacement = await runtime.AcquireAsync(CreateRtuDevice(3, "COM3"), CancellationToken.None);
+        await replacement.DisposeAsync();
+    }
+
+    [Fact]
+    public async Task SharedConnection_ConcurrentLeaseReleaseIsSafe()
+    {
+        var runtime = new ModbusConnectionRuntime();
+        var leases = await Task.WhenAll(Enumerable.Range(1, 20)
+            .Select(id => runtime.AcquireAsync(CreateRtuDevice(id, "COM3"), CancellationToken.None)));
+
+        await Task.WhenAll(leases.Select(lease => lease.DisposeAsync().AsTask()));
+
+        var replacement = await runtime.AcquireAsync(CreateRtuDevice(21, "COM3"), CancellationToken.None);
+        await replacement.DisposeAsync();
     }
 
     private static Device CreateRtuDevice(int id, string address, int baudRate = 9600)

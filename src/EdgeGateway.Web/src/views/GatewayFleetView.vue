@@ -92,6 +92,7 @@
 </template>
 
 <script setup lang="ts">
+// 业务说明：本模块负责网关运行信息、集群管理和远程升级，保持前端交互与网关业务契约一致。
 import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
 import { Refresh } from '@element-plus/icons-vue'
 import { ElMessage } from 'element-plus'

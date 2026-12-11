@@ -1,4 +1,5 @@
-﻿import { createRouter, createWebHashHistory, type RouteRecordRaw } from 'vue-router'
+﻿// 业务说明：本模块负责页面路由、登录拦截和访问权限，保持前端交互与网关业务契约一致。
+import { createRouter, createWebHashHistory, type RouteRecordRaw } from 'vue-router'
 
 const routes: RouteRecordRaw[] = [
   {

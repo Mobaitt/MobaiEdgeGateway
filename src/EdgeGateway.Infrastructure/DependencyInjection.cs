@@ -1,3 +1,4 @@
+// 业务说明：本基础设施模块实现网关设备接入、运行管理与数据服务所需的外部技术适配，并通过应用层定义的接口提供能力。
 using EdgeGateway.Application.Abstractions.Collection;
 using EdgeGateway.Application.Abstractions.Persistence;
 using EdgeGateway.Application.Abstractions.Rules;

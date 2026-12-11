@@ -1,3 +1,4 @@
+// 业务说明：本控制器提供网关系统状态和演示模式管理接口。
 using EdgeGateway.Application.Configuration;
 using EdgeGateway.WebApi.Contracts.Common;
 using EdgeGateway.WebApi.Security;
@@ -8,6 +9,7 @@ using Microsoft.Extensions.Options;
 namespace EdgeGateway.WebApi.Controllers;
 
 /// <summary>
+/// 本控制器提供网关系统状态和演示模式管理接口。
 /// 系统管理控制器
 /// </summary>
 [ApiController]

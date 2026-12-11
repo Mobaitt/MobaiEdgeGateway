@@ -1,8 +1,10 @@
-﻿import type { CollectionProtocol } from './enums'
+﻿// 业务说明：本模块负责前后端共享的业务数据契约和枚举，保持前端交互与网关业务契约一致。
+import type { CollectionProtocol } from './enums'
 
 /**
  * 设备实体
  */
+/** 定义网关设备接入和采集管理所需的 Device 数据结构，保持表单字段与后端接口契约一致。 */
 export interface Device {
   id: number
   name: string
@@ -21,6 +23,7 @@ export interface Device {
 /**
  * 数据点实体
  */
+/** 定义网关设备接入和采集管理所需的 DataPoint 数据结构，保持表单字段与后端接口契约一致。 */
 export interface DataPoint {
   id: number
   deviceId: number
@@ -41,6 +44,7 @@ export interface DataPoint {
 /**
  * 创建设备请求
  */
+/** 定义网关设备接入和采集管理所需的 CreateDeviceRequest 数据结构，保持表单字段与后端接口契约一致。 */
 export interface CreateDeviceRequest {
   name: string
   code: string
@@ -55,6 +59,7 @@ export interface CreateDeviceRequest {
 /**
  * 更新设备请求
  */
+/** 定义网关设备接入和采集管理所需的 UpdateDeviceRequest 数据结构，保持表单字段与后端接口契约一致。 */
 export interface UpdateDeviceRequest {
   id: number
   name: string
@@ -70,6 +75,7 @@ export interface UpdateDeviceRequest {
 /**
  * 创建数据点请求
  */
+/** 定义网关设备接入和采集管理所需的 CreateDataPointRequest 数据结构，保持表单字段与后端接口契约一致。 */
 export interface CreateDataPointRequest {
   deviceId: number
   name: string
@@ -88,6 +94,7 @@ export interface CreateDataPointRequest {
 /**
  * 更新数据点请求
  */
+/** 定义网关设备接入和采集管理所需的 UpdateDataPointRequest 数据结构，保持表单字段与后端接口契约一致。 */
 export interface UpdateDataPointRequest {
   id: number
   name: string

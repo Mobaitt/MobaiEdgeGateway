@@ -1,3 +1,4 @@
+// 业务说明：本控制器负责设备配置、点位维护、实时数据和控制操作的接口。
 using EdgeGateway.Application.Abstractions.Collection;
 using EdgeGateway.Application.DataPoints;
 using EdgeGateway.Application.DataPoints.Templates;
@@ -18,6 +19,7 @@ using Microsoft.AspNetCore.Mvc;
 namespace EdgeGateway.WebApi.Controllers;
 
 /// <summary>
+/// 本控制器负责设备配置、点位维护、实时数据和控制操作的接口。
 /// Device management endpoints.
 /// </summary>
 [ApiController]
@@ -49,6 +51,9 @@ public class DevicesController : ControllerBase
         _logger = logger;
     }
 
+    /// <summary>
+    /// 查询设备列表，并附带每台设备的运行状态。
+    /// </summary>
     [Authorize(Policy = GatewayPermissions.DeviceRead)]
     [HttpGet]
     [ProducesResponseType(typeof(ApiResponse<List<DeviceListItem>>), 200)]
@@ -66,6 +71,9 @@ public class DevicesController : ControllerBase
         return Ok(ApiResponse<List<DeviceListItem>>.Ok(result, $"Loaded {result.Count} devices"));
     }
 
+    /// <summary>
+    /// 读取指定设备的通信配置和运行状态详情。
+    /// </summary>
     [Authorize(Policy = GatewayPermissions.DeviceRead)]
     [HttpGet("{id:int}")]
     [ProducesResponseType(typeof(ApiResponse<DeviceResponse>), 200)]
@@ -80,6 +88,9 @@ public class DevicesController : ControllerBase
         return Ok(ApiResponse<DeviceResponse>.Ok(MapToDetail(device, runtimeStatus)));
     }
 
+    /// <summary>
+    /// 校验协议连接参数并登记新的采集设备。
+    /// </summary>
     [Authorize(Policy = GatewayPermissions.DeviceManage)]
     [HttpPost]
     [ProducesResponseType(typeof(ApiResponse<DeviceResponse>), 201)]
@@ -128,6 +139,9 @@ public class DevicesController : ControllerBase
             ApiResponse<DeviceResponse>.Ok(MapToDetail(created), "Device created"));
     }
 
+    /// <summary>
+    /// 更新设备名称、通信参数、采集周期和重连策略。
+    /// </summary>
     [Authorize(Policy = GatewayPermissions.DeviceManage)]
     [HttpPut("{id:int}")]
     [ProducesResponseType(typeof(ApiResponse), 200)]
@@ -202,6 +216,9 @@ public class DevicesController : ControllerBase
         return Ok(ApiResponse.Ok("Device updated"));
     }
 
+    /// <summary>
+    /// 删除指定设备及其所属点位配置。
+    /// </summary>
     [Authorize(Policy = GatewayPermissions.DeviceManage)]
     [HttpDelete("{id:int}")]
     [ProducesResponseType(typeof(ApiResponse), 200)]
@@ -217,6 +234,9 @@ public class DevicesController : ControllerBase
         return Ok(ApiResponse.Ok("Device deleted"));
     }
 
+    /// <summary>
+    /// 切换设备启用状态，并同步设备采集运行状态。
+    /// </summary>
     [Authorize(Policy = GatewayPermissions.DeviceManage)]
     [HttpPatch("{id:int}/toggle")]
     [ProducesResponseType(typeof(ApiResponse), 200)]
@@ -241,6 +261,9 @@ public class DevicesController : ControllerBase
         return Ok(ApiResponse.Ok("Device enabled and collection started"));
     }
 
+    /// <summary>
+    /// 查询系统中的点位清单，供跨设备点位管理使用。
+    /// </summary>
     [Authorize(Policy = GatewayPermissions.DataPointRead)]
     [HttpGet("datapoints")]
     [ProducesResponseType(typeof(ApiResponse<List<DataPointResponse>>), 200)]
@@ -254,6 +277,9 @@ public class DevicesController : ControllerBase
         return Ok(ApiResponse<List<DataPointResponse>>.Ok(allDataPoints, $"Loaded {allDataPoints.Count} data points"));
     }
 
+    /// <summary>
+    /// 按页查询点位并应用搜索与状态筛选条件。
+    /// </summary>
     [Authorize(Policy = GatewayPermissions.DataPointRead)]
     [HttpGet("{deviceId:int}/datapoints/paged")]
     [ProducesResponseType(typeof(ApiResponse<PagedResponse<DataPointResponse>>), 200)]
@@ -276,6 +302,9 @@ public class DevicesController : ControllerBase
         return Ok(ApiResponse<PagedResponse<DataPointResponse>>.Ok(pagedResult, $"Loaded {total} data points"));
     }
 
+    /// <summary>
+    /// 读取指定设备关联的全部点位配置。
+    /// </summary>
     [Authorize(Policy = GatewayPermissions.DataPointRead)]
     [HttpGet("{deviceId:int}/datapoints")]
     [ProducesResponseType(typeof(ApiResponse<List<DataPointResponse>>), 200)]
@@ -291,6 +320,9 @@ public class DevicesController : ControllerBase
         return Ok(ApiResponse<List<DataPointResponse>>.Ok(result, $"Loaded {result.Count} data points"));
     }
 
+    /// <summary>
+    /// 解析上传的点位文件并将有效点位导入指定设备。
+    /// </summary>
     [Authorize(Policy = GatewayPermissions.DataPointManage)]
     [HttpPost("{deviceId:int}/datapoints/import")]
     [ProducesResponseType(typeof(ApiResponse<DataPointImportResult>), 200)]
@@ -347,6 +379,9 @@ public class DevicesController : ControllerBase
         return Ok(ApiResponse<DataPointImportResult>.Ok(result, "点位导入完成"));
     }
 
+    /// <summary>
+    /// 将点位模板中的配置应用到指定设备。
+    /// </summary>
     [Authorize(Policy = GatewayPermissions.DataPointManage)]
     [HttpPost("{deviceId:int}/datapoints/templates/{templateId:int}/apply")]
     public async Task<IActionResult> ApplyDataPointTemplate(
@@ -362,6 +397,9 @@ public class DevicesController : ControllerBase
         return Ok(ApiResponse<ApplyTemplateResult>.Ok(result, "Template applied"));
     }
 
+    /// <summary>
+    /// 读取指定设备最近一次采集到的实时点位值。
+    /// </summary>
     [Authorize(Policy = GatewayPermissions.DataPointRead)]
     [HttpGet("{deviceId:int}/datapoints/realtime")]
     [ResponseCache(NoStore = true, Location = ResponseCacheLocation.None)]
@@ -382,6 +420,9 @@ public class DevicesController : ControllerBase
         return Ok(ApiResponse<List<DataPointRealtimeResponse>>.Ok(result, $"Loaded {result.Count} realtime values"));
     }
 
+    /// <summary>
+    /// 对指定设备点位执行一次诊断读取并返回解析与通信结果。
+    /// </summary>
     [Authorize(Policy = GatewayPermissions.DataPointRead)]
     [HttpPost("{deviceId:int}/datapoints/{dataPointId:int}/read")]
     [ProducesResponseType(typeof(ApiResponse<DataPointDiagnosticResponse>), 200)]
@@ -406,6 +447,9 @@ public class DevicesController : ControllerBase
         }));
     }
 
+    /// <summary>
+    /// 校验点位地址和解析参数后，将新点位关联到设备。
+    /// </summary>
     [Authorize(Policy = GatewayPermissions.DataPointManage)]
     [HttpPost("{deviceId:int}/datapoints")]
     [ProducesResponseType(typeof(ApiResponse<DataPointResponse>), 201)]
@@ -455,6 +499,9 @@ public class DevicesController : ControllerBase
             ApiResponse<DataPointResponse>.Ok(MapDataPointToResponse(created, device.Name), "Data point created"));
     }
 
+    /// <summary>
+    /// 更新设备点位的名称、地址、类型及控制配置。
+    /// </summary>
     [Authorize(Policy = GatewayPermissions.DataPointManage)]
     [HttpPut("{deviceId:int}/datapoints/{dataPointId:int}")]
     [ProducesResponseType(typeof(ApiResponse), 200)]
@@ -510,6 +557,9 @@ public class DevicesController : ControllerBase
         return Ok(ApiResponse.Ok("Data point updated"));
     }
 
+    /// <summary>
+    /// 删除指定设备下的点位配置。
+    /// </summary>
     [Authorize(Policy = GatewayPermissions.DataPointManage)]
     [HttpDelete("{deviceId:int}/datapoints/{dataPointId:int}")]
     [ProducesResponseType(typeof(ApiResponse), 200)]
@@ -528,6 +578,9 @@ public class DevicesController : ControllerBase
         return Ok(ApiResponse.Ok("Data point deleted"));
     }
 
+    /// <summary>
+    /// 按点位编码提交控制值，并由应用服务校验写入权限后下发。
+    /// </summary>
     [Authorize(Policy = GatewayPermissions.DataPointWrite)]
     [HttpPost("datapoints/control")]
     [ProducesResponseType(typeof(ApiResponse<DataPointRealtimeResponse>), 200)]

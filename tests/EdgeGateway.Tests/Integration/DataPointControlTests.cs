@@ -1,3 +1,4 @@
+// 业务说明：本测试模块围绕点位配置、实时值、诊断与控制验证正常流程、异常处理和生命周期边界，确保问题能以自动化场景稳定复现。
 using EdgeGateway.Application.Abstractions.Collection;
 using EdgeGateway.Application.Collection.Models;
 using EdgeGateway.Application.DataPoints;
@@ -11,6 +12,9 @@ using Microsoft.Extensions.DependencyInjection;
 using Xunit;
 
 namespace EdgeGateway.Tests;
+/// <summary>
+/// 验证点位配置、实时值、诊断与控制的关键业务行为，重点覆盖输入边界、失败恢复和并发时的结果一致性。
+/// </summary>
 
 public class DataPointControlTests
 {
@@ -50,13 +54,43 @@ public class DataPointControlTests
         await context.Collection.OverrideDataPointValueAsync(point, (short)55, point.Device.Code);
         var control = context.Scope.ServiceProvider.GetRequiredService<DataPointControlService>();
 
-        var error = await Assert.ThrowsAsync<DeviceCommunicationException>(() => control.ControlAsync(point.DeviceId, point.Id, 123));
+        var error = await Assert.ThrowsAsync<UnknownControlOutcomeException>(() => control.ControlAsync(point.DeviceId, point.Id, 123));
         Assert.Contains("Write completed", error.Message);
         var snapshot = Assert.Single(context.Collection.GetDeviceSnapshotData(point.DeviceId));
         Assert.Equal(uncertain ? DataQuality.Uncertain : DataQuality.Bad, snapshot.Quality);
         if (!uncertain) Assert.Null(snapshot.Value);
         Assert.True(strategy.Written);
         Assert.True(strategy.Disconnected);
+    }
+
+    [Fact]
+    public async Task WriteTimeoutReportsUnknownOutcomeWithoutRetryingCommand()
+    {
+        var strategy = new FailedReadBackStrategy { ThrowOnWrite = true };
+        await using var context = await GatewayTestContext.CreateAsync(services => services.AddSingleton(strategy));
+        var point = await context.AddPointAsync();
+        context.Services.GetRequiredService<CollectionStrategyRegistry>().Register<FailedReadBackStrategy>(CollectionProtocol.Simulator);
+        var control = context.Scope.ServiceProvider.GetRequiredService<DataPointControlService>();
+
+        var error = await Assert.ThrowsAsync<UnknownControlOutcomeException>(() => control.ControlAsync(point.DeviceId, point.Id, 123));
+
+        Assert.Contains("设备是否执行未知", error.Message);
+        Assert.Equal(1, strategy.WriteAttempts);
+    }
+
+    [Fact]
+    public async Task ConfigurationChangedDuringConnect_IsRejectedBeforePhysicalWrite()
+    {
+        var strategy = new FailedReadBackStrategy();
+        await using var context = await GatewayTestContext.CreateAsync(services => services.AddSingleton(strategy));
+        var point = await context.AddPointAsync();
+        strategy.OnConnect = () => point.Address = "40002";
+        context.Services.GetRequiredService<CollectionStrategyRegistry>().Register<FailedReadBackStrategy>(CollectionProtocol.Simulator);
+        var control = context.Scope.ServiceProvider.GetRequiredService<DataPointControlService>();
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => control.ControlAsync(point.DeviceId, point.Id, 123));
+
+        Assert.Equal(0, strategy.WriteAttempts);
     }
 
     [Fact]
@@ -85,16 +119,26 @@ public class DataPointControlTests
         Assert.Null(observed.Value);
         Assert.Equal(DataQuality.Rejected, observed.Quality);
     }
+/// <summary>
+/// 按配置协议完成点位配置、实时值、诊断与控制交互，并将外部通信结果转换为网关统一业务结果。
+/// </summary>
 
     public sealed class FailedReadBackStrategy : ICollectionStrategy
     {
         public bool ThrowOnRead { get; init; }
+        public bool ThrowOnWrite { get; init; }
         public bool Uncertain { get; init; }
+        public Action? OnConnect { get; set; }
         public bool Written { get; private set; }
+        public int WriteAttempts { get; private set; }
         public bool Disconnected { get; private set; }
         public string ProtocolName => "Simulator";
         public bool IsConnected => true;
-        public Task ConnectAsync(Device device, CancellationToken cancellationToken = default) => Task.CompletedTask;
+        public Task ConnectAsync(Device device, CancellationToken cancellationToken = default)
+        {
+            OnConnect?.Invoke();
+            return Task.CompletedTask;
+        }
         public Task DisconnectAsync(CancellationToken cancellationToken = default)
         {
             Disconnected = true;
@@ -102,7 +146,10 @@ public class DataPointControlTests
         }
         public Task<object?> WriteAsync(DataPoint point, object? value, CancellationToken cancellationToken = default)
         {
+            WriteAttempts++;
             Written = true;
+            if (ThrowOnWrite)
+                throw new IOException("Simulated write acknowledgement loss after device execution");
             return Task.FromResult(value);
         }
         public async Task ReadAsync(IEnumerable<DataPoint> points, Func<CollectedData, Task> callback, CancellationToken cancellationToken = default)

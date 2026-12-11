@@ -1,3 +1,4 @@
+// 业务说明：本契约模块声明点位数据规则的配置、校验与执行所依赖的接口边界，使应用业务不直接依赖具体协议或存储实现。
 using EdgeGateway.Application.Rules.Models;
 using EdgeGateway.Application.Collection.Models;
 

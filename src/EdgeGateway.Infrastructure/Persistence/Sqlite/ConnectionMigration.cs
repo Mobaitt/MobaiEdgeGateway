@@ -1,3 +1,4 @@
+// 业务说明：本持久化模块将设备通信连接的配置、共享与生命周期映射到 SQLite 数据，负责查询、事务、迁移或恢复，不改变领域业务语义。
 using EdgeGateway.Domain.Connections;
 using EdgeGateway.Domain.Devices;
 using EdgeGateway.Domain.Modbus;
@@ -5,7 +6,7 @@ using Microsoft.EntityFrameworkCore;
 
 namespace EdgeGateway.Infrastructure.Persistence.Sqlite;
 
-/// <summary>Backfills shared physical connection records without changing device or point identity.</summary>
+/// <summary>把旧版设备连接配置和共享生命周期数据迁移到当前结构，同时保留已有业务数据和兼容语义。 原有设计说明：Backfills shared physical connection records without changing device or point identity.</summary>
 internal static partial class ConnectionMigration
 {
     public static async Task ApplyAsync(GatewayDbContext db)
@@ -96,6 +97,9 @@ internal static partial class ConnectionMigration
         CreatedAt = DateTime.UtcNow,
         UpdatedAt = DateTime.UtcNow
     };
+/// <summary>
+/// 声明设备通信连接的配置、共享与生命周期运行所需的配置项，并集中表达默认值及其业务用途。
+/// </summary>
 
     private sealed record SerialConfiguration(
         int BaudRate,

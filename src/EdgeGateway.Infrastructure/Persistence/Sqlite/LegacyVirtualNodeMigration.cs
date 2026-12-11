@@ -1,3 +1,4 @@
+// 业务说明：迁移旧数据库中的虚拟节点残留，保留有效点位配置并清理由旧版功能留下的数据结构。
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 

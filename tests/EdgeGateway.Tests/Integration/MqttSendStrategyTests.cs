@@ -1,3 +1,4 @@
+// 业务说明：本测试模块围绕MQTT 连接、订阅采集与遥测发送验证正常流程、异常处理和生命周期边界，确保问题能以自动化场景稳定复现。
 using EdgeGateway.Application.Collection.Models;
 using EdgeGateway.Application.Sending.Models;
 using EdgeGateway.Domain.Channels;
@@ -14,6 +15,9 @@ using MQTTnet.Server;
 using Xunit;
 
 namespace EdgeGateway.Tests;
+/// <summary>
+/// 验证MQTT 连接、订阅采集与遥测发送的关键业务行为，重点覆盖输入边界、失败恢复和并发时的结果一致性。
+/// </summary>
 
 public class MqttSendStrategyTests
 {

@@ -1,3 +1,4 @@
+// 业务说明：本通信适配模块负责OPC UA 设备连接与订阅采集的协议交互，把设备或目标端的数据格式转换为网关统一契约。
 using System.Diagnostics;
 using System.Threading.Channels;
 using EdgeGateway.Application.Abstractions.Collection;
@@ -11,7 +12,7 @@ using Opc.Ua.Configuration;
 
 namespace EdgeGateway.Infrastructure.Communication.OpcUa;
 
-/// <summary>Subscribes to OPC UA variable nodes and publishes data-change notifications.</summary>
+/// <summary>依据配置协议处理OPC UA 设备连接和订阅采集请求，并把外部结果转换为网关统一的业务结果。 原有设计说明：Subscribes to OPC UA variable nodes and publishes data-change notifications.</summary>
 public sealed class OpcUaSubscriptionCollectionStrategy : ICollectionStrategy, ISubscriptionReader
 {
     private static readonly object ApplicationContextLock = new();
@@ -346,6 +347,9 @@ public sealed class OpcUaSubscriptionCollectionStrategy : ICollectionStrategy, I
 
         return new OpcUaApplicationContext(configuration, application);
     }
+/// <summary>
+/// 保存 OPC UA 客户端建立安全连接和创建会话所需的应用配置。
+/// </summary>
 
     private sealed record OpcUaApplicationContext(ApplicationConfiguration Configuration, ApplicationInstance Instance);
 }

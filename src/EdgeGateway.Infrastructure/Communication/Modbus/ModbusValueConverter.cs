@@ -1,10 +1,11 @@
+// 业务说明：本通信适配模块负责Modbus 点位地址、寄存器读写与设备连接的协议交互，把设备或目标端的数据格式转换为网关统一契约。
 using EdgeGateway.Application.Collection.Models;
 using EdgeGateway.Domain.DataPoints;
 using EdgeGateway.Domain.Modbus;
 
 namespace EdgeGateway.Infrastructure.Communication.Modbus;
 
-/// <summary>Converts between Modbus register words and configured point values.</summary>
+/// <summary>按点位数据类型、字节序、倍率和偏移，在 Modbus 寄存器原始值与工程值之间转换。</summary>
 public static class ModbusValueConverter
 {
     public static object? ParseRegisterValue(DataPoint point, ushort[] registers, int index)

@@ -1,3 +1,4 @@
+// 业务说明：本测试模块围绕管理端身份认证、权限校验与凭据保护验证正常流程、异常处理和生命周期边界，确保问题能以自动化场景稳定复现。
 using EdgeGateway.WebApi.Security;
 using System.Security.Claims;
 using Microsoft.AspNetCore.Authentication.Cookies;
@@ -12,6 +13,9 @@ using Microsoft.Extensions.Options;
 using Xunit;
 
 namespace EdgeGateway.Tests.Unit;
+/// <summary>
+/// 验证管理端身份认证、权限校验与凭据保护的关键业务行为，重点覆盖输入边界、失败恢复和并发时的结果一致性。
+/// </summary>
 
 public sealed class GatewayAuthenticationTests
 {
@@ -59,10 +63,11 @@ public sealed class GatewayAuthenticationTests
         var configuredKey = new string('k', 32);
         var validator = new HttpIngressApiKeyValidator(Options.Create(new GatewayAuthenticationOptions
         {
-            HttpIngressApiKey = configuredKey
+            HttpIngressApiKeys = [configuredKey, new string('b', 32)]
         }));
 
         Assert.True(validator.IsValid(configuredKey));
+        Assert.True(validator.IsValid(new string('b', 32)));
         Assert.False(validator.IsValid(configuredKey + "x"));
         Assert.False(validator.IsValid(null));
 
@@ -117,6 +122,9 @@ public sealed class GatewayAuthenticationTests
         claims.AddRange(permissions.Select(permission => new Claim(GatewayPermissions.PermissionClaim, permission)));
         return new ClaimsPrincipal(new ClaimsIdentity(claims, CookieAuthenticationDefaults.AuthenticationScheme));
     }
+/// <summary>
+/// 为管理端身份认证、权限校验与凭据保护场景提供测试夹具或替身，帮助验证边界行为而不依赖真实设备。
+/// </summary>
 
     private sealed class TestHostEnvironment : IHostEnvironment
     {

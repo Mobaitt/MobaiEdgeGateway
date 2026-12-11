@@ -1,3 +1,4 @@
+<!-- 业务说明：组织网关单元测试、集成测试和架构边界验证，不连接真实生产设备。 -->
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <TargetFramework>net10.0</TargetFramework>
@@ -8,18 +9,30 @@
     <Authors>mobai</Authors>
   </PropertyGroup>
 
+  <!-- 外部组件依赖，供本项目实现协议、存储、托管或测试能力。 -->
   <ItemGroup>
+    <!-- 发现并运行自动化测试。 -->
     <PackageReference Include="Microsoft.NET.Test.Sdk" Version="18.11.0" />
+    <!-- 提供业务规则和运行流程的自动化测试框架。 -->
     <PackageReference Include="xunit" Version="2.9.2" />
+    <!-- 将 xUnit 测试接入 .NET 测试运行器。 -->
     <PackageReference Include="xunit.runner.visualstudio" Version="2.8.2">
       <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
       <PrivateAssets>all</PrivateAssets>
     </PackageReference>
   </ItemGroup>
 
+  <!-- 项目依赖声明，明确当前层可以调用的网关项目边界。 -->
   <ItemGroup>
     <ProjectReference Include="..\..\src\EdgeGateway.Application\EdgeGateway.Application.csproj" />
     <ProjectReference Include="..\..\src\EdgeGateway.Host\EdgeGateway.Host.csproj" />
     <ProjectReference Include="..\..\src\EdgeGateway.WebApi\EdgeGateway.WebApi.csproj" />
+    <ProjectReference Include="..\EdgeGateway.CrashHarness\EdgeGateway.CrashHarness.csproj" ReferenceOutputAssembly="false" SetConfiguration="Configuration=$(Configuration)" />
   </ItemGroup>
+  <Target Name="CopyReliableQueueCrashHarness" AfterTargets="Build">
+    <ItemGroup>
+      <ReliableQueueCrashHarnessFiles Include="..\EdgeGateway.CrashHarness\bin\Debug\net10.0\EdgeGateway.CrashHarness.*" />
+    </ItemGroup>
+    <Copy SourceFiles="@(ReliableQueueCrashHarnessFiles)" DestinationFolder="$(OutDir)" SkipUnchangedFiles="true" />
+  </Target>
 </Project>

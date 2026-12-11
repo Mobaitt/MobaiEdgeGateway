@@ -1,13 +1,15 @@
+// 业务说明：采集设备轮询、通道投递、可靠队列和关闭过程的低基数指标，帮助运维识别积压与故障。
 using System.Diagnostics;
 using System.Diagnostics.Metrics;
 using EdgeGateway.Application.Collection.Models;
+using EdgeGateway.Application.Diagnostics;
 
 namespace EdgeGateway.Runtime.Diagnostics;
 
-/// <summary>Low-cardinality runtime metrics that can be consumed by dotnet-counters or an OpenTelemetry listener.</summary>
+/// <summary>记录低基数的采集、发送、队列和生命周期指标，供运维工具分析网关运行状态和积压趋势。</summary>
 public static class GatewayMetrics
 {
-    public const string MeterName = "MobaiEdgeGateway.Runtime";
+    public const string MeterName = GatewayInstrumentation.MeterName;
     public const string ActivitySourceName = "MobaiEdgeGateway.Runtime";
     private static readonly Meter Meter = new(MeterName, "1.0.0");
     public static ActivitySource ActivitySource { get; } = new(ActivitySourceName, "1.0.0");
@@ -20,18 +22,27 @@ public static class GatewayMetrics
     private static readonly Histogram<double> ReadDuration =
         Meter.CreateHistogram<double>("edgegateway.collection.duration", "s");
 
+    /// <summary>
+    /// 记录指定协议设备启动采集的运行指标。
+    /// </summary>
     public static void DeviceStarted(string protocol)
     {
         var tags = new TagList { { "protocol", protocol } };
         ActiveDevices.Add(1, tags);
     }
 
+    /// <summary>
+    /// 记录指定协议设备停止采集的运行指标。
+    /// </summary>
     public static void DeviceStopped(string protocol)
     {
         var tags = new TagList { { "protocol", protocol } };
         ActiveDevices.Add(-1, tags);
     }
 
+    /// <summary>
+    /// 记录设备点位读取耗时和成功结果指标。
+    /// </summary>
     public static void RecordRead(string protocol, CollectionResult result, TimeSpan elapsed)
     {
         var outcome = !result.ConnectionHealthy
@@ -50,6 +61,9 @@ public static class GatewayMetrics
         ReadDuration.Record(Math.Max(0, duration.TotalSeconds), batchTags);
     }
 
+    /// <summary>
+    /// 记录设备点位读取失败及其协议标签指标。
+    /// </summary>
     public static void RecordReadFailure(string protocol, int requestedPoints, TimeSpan elapsed, bool timedOut)
     {
         var outcome = timedOut ? "timeout" : "error";

@@ -242,6 +242,7 @@
 </template>
 
 <script setup lang="ts">
+// 业务说明：本模块负责设备登记、通信配置和运行状态管理，保持前端交互与网关业务契约一致。
 import { ref, computed, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import { MagicStick, QuestionFilled } from '@element-plus/icons-vue'

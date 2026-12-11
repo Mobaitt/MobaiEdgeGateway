@@ -1,3 +1,4 @@
+// 业务说明：本宿主模块组合应用服务、基础设施和运行时，按托管生命周期启动及停止网关后台任务。
 using EdgeGateway.Application.Abstractions.Collection;
 using EdgeGateway.Application.Sending;
 using Microsoft.Extensions.Hosting;
@@ -54,8 +55,18 @@ public class GatewayWorker : BackgroundService
 
         try
         {
-            // 等待设备任务完成最终读取、断开连接和资源释放，再停止聚合及发送端。
-            await _collectionService.StopAllAsync(CancellationToken.None);
+            // 先停止周期触发器，防止关闭过程再生成重复聚合批次。
+            await _collectionService.StopAggregatorAsync(flushFinalSnapshot: false);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "停止数据聚合触发器时发生错误");
+        }
+
+        try
+        {
+            // 网关关闭保留最后有效值；设备禁用、删除和重载仍沿用清空快照语义。
+            await _collectionService.StopAllAsync(CancellationToken.None, preserveSnapshotsForShutdown: true);
         }
         catch (Exception ex)
         {
@@ -64,20 +75,21 @@ public class GatewayWorker : BackgroundService
 
         try
         {
-            await _collectionService.StopAggregatorAsync();
+            await _collectionService.StopAggregatorAsync(flushFinalSnapshot: true);
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "停止数据聚合器时发生错误");
+            _logger.LogError(ex, "网关最终快照未能完成发送通道接受");
         }
 
         try
         {
+            // 最终快照已由每条可靠通道持久化接受，LatestOnly 通道已排入各自最新值 Worker。
             await _sendService.DisposeAllAsync();
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "释放发送通道时发生错误");
+            _logger.LogError(ex, "发送通道在有界关闭时间内未能完全排空；已持久化可靠数据会在下次启动恢复");
         }
 
         _logger.LogInformation("网关已安全退出");

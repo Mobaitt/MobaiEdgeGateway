@@ -1,3 +1,4 @@
+<!-- 业务说明：运行设备采集、数据处理、运行态和指标等网关后台流程。 -->
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <TargetFramework>net10.0</TargetFramework>
@@ -6,12 +7,20 @@
     <Authors>mobai</Authors>
   </PropertyGroup>
 
+  <!-- 外部组件依赖，供本项目实现协议、存储、托管或测试能力。 -->
   <ItemGroup>
+    <!-- 管理后台服务启动、停止和依赖注入生命周期。 -->
     <PackageReference Include="Microsoft.Extensions.Hosting.Abstractions" Version="10.0.16" />
   </ItemGroup>
 
+  <!-- 项目依赖声明，明确当前层可以调用的网关项目边界。 -->
   <ItemGroup>
     <ProjectReference Include="..\EdgeGateway.Application\EdgeGateway.Application.csproj" />
     <ProjectReference Include="..\EdgeGateway.Domain\EdgeGateway.Domain.csproj" />
+  </ItemGroup>
+
+  <!-- 允许集成测试直接验证运行时内部有界队列和采样处理边界，不扩大生产 API。 -->
+  <ItemGroup>
+    <InternalsVisibleTo Include="EdgeGateway.Tests" />
   </ItemGroup>
 </Project>

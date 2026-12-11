@@ -1,3 +1,4 @@
+// 业务说明：本通信适配模块负责WebSocket 实时数据连接与发送的协议交互，把设备或目标端的数据格式转换为网关统一契约。
 using System.Collections.Concurrent;
 using System.Net.WebSockets;
 using System.Text;
@@ -13,6 +14,7 @@ public class WebSocketConnectionManager
 {
     private readonly ConcurrentDictionary<string, WebSocketClient> _clients = new();
     private readonly ILogger<WebSocketConnectionManager> _logger;
+    private readonly object _admissionLock = new();
 
     public WebSocketConnectionManager(ILogger<WebSocketConnectionManager> logger)
     {
@@ -22,10 +24,16 @@ public class WebSocketConnectionManager
     /// <summary>
     /// 添加新的客户端连接
     /// </summary>
-    public void AddClient(string clientId, WebSocketClient client)
+    public bool TryAddClient(string clientId, WebSocketClient client, int maximumClients)
     {
-        _clients.TryAdd(clientId, client);
+        lock (_admissionLock)
+        {
+            if (_clients.Count >= maximumClients || !_clients.TryAdd(clientId, client))
+                return false;
+        }
+
         _logger.LogInformation("客户端已连接：{ClientId}，当前在线：{Count}", clientId, _clients.Count);
+        return true;
     }
 
     /// <summary>

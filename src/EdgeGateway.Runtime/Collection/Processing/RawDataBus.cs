@@ -1,17 +1,26 @@
+// 业务说明：本运行时模块负责设备采集、数据处理与实时快照的调度和状态维护，协调异步任务并保证配置变更与设备生命周期一致。
 using System.Runtime.ExceptionServices;
 using System.Threading.Channels;
+using EdgeGateway.Runtime.Collection;
 using EdgeGateway.Application.Collection.Models;
+using EdgeGateway.Application.Diagnostics;
 
 namespace EdgeGateway.Runtime.Collection.Processing;
 
-/// <summary>Creates bounded, ordered raw-sample queues isolated by device runtime.</summary>
+/// <summary>为每个设备运行实例提供有界且有序的原始采样入口，避免慢规则处理阻塞其他设备采集。</summary>
 internal sealed class RawDataBus
 {
     public const int DefaultCapacity = 256;
 
+    /// <summary>
+    /// 为设备创建隔离的原始采集样本通道。
+    /// </summary>
     public RawDataChannel CreateDeviceChannel(int deviceId, Func<RawSampleEnvelope, Task> consumer) =>
         new(deviceId, DefaultCapacity, consumer);
 }
+/// <summary>
+/// 为原始采集样本附加设备标识与采集上下文，便于后续处理和路由。
+/// </summary>
 
 internal sealed record RawSampleEnvelope(
     int DeviceId,
@@ -19,11 +28,15 @@ internal sealed record RawSampleEnvelope(
     long ConfigurationVersion,
     CollectedData Data,
     CancellationToken CancellationToken);
+/// <summary>
+/// 按设备隔离原始样本队列，缓冲采集结果并交给数据处理流水线。
+/// </summary>
 
 internal sealed class RawDataChannel
 {
     private readonly Channel<PendingRawSample> _channel;
     private readonly Func<RawSampleEnvelope, Task> _consumer;
+    private readonly CancellationTokenSource _processingCancellation = new();
     private readonly Task _worker;
 
     public RawDataChannel(int deviceId, int capacity, Func<RawSampleEnvelope, Task> consumer)
@@ -42,6 +55,9 @@ internal sealed class RawDataChannel
 
     public int DeviceId { get; }
 
+    /// <summary>
+    /// 将单条原始采集样本排入设备处理通道。
+    /// </summary>
     public async Task PublishAsync(
         CollectedData data,
         long sessionVersion,
@@ -51,6 +67,9 @@ internal sealed class RawDataChannel
         await PublishBatchAsync([data], sessionVersion, configurationVersion, cancellationToken);
     }
 
+    /// <summary>
+    /// 将一批原始采集样本按顺序排入设备处理通道。
+    /// </summary>
     public async Task PublishBatchAsync(
         IReadOnlyList<CollectedData> values,
         long sessionVersion,
@@ -67,7 +86,7 @@ internal sealed class RawDataChannel
             {
                 await _channel.Writer.WriteAsync(
                     new PendingRawSample(
-                        new RawSampleEnvelope(DeviceId, sessionVersion, configurationVersion, value, cancellationToken),
+                        new RawSampleEnvelope(DeviceId, sessionVersion, configurationVersion, value, _processingCancellation.Token),
                         completion),
                     cancellationToken);
                 completions.Add(completion.Task);
@@ -92,10 +111,48 @@ internal sealed class RawDataChannel
             ExceptionDispatchInfo.Capture(publishException).Throw();
     }
 
-    public async Task CompleteAsync()
+    /// <summary>只等待有限时间将样本交给设备处理队列，不等待规则执行完成。</summary>
+    public async Task<int> EnqueueBatchAsync(
+        IReadOnlyList<CollectedData> values,
+        long sessionVersion,
+        long configurationVersion,
+        CancellationToken admissionToken,
+        TimeSpan admissionTimeout)
     {
+        var accepted = 0;
+        using var timeout = new CancellationTokenSource(admissionTimeout);
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(admissionToken, timeout.Token);
+        try
+        {
+            foreach (var value in values)
+            {
+                await _channel.Writer.WriteAsync(
+                    new PendingRawSample(
+                        new RawSampleEnvelope(DeviceId, sessionVersion, configurationVersion, value, _processingCancellation.Token),
+                        null),
+                    linked.Token);
+                accepted++;
+            }
+        }
+        catch (OperationCanceledException) when (timeout.IsCancellationRequested && !admissionToken.IsCancellationRequested)
+        {
+            GatewayInstrumentation.RecordRawIngressRejected(values.Count - accepted);
+            throw new RawDataAdmissionTimeoutException(DeviceId, accepted, values.Count, admissionTimeout);
+        }
+
+        return accepted;
+    }
+
+    /// <summary>
+    /// 结束设备原始样本通道并让消费者完成剩余处理。
+    /// </summary>
+    public async Task CompleteAsync(bool cancelPendingProcessing = false)
+    {
+        if (cancelPendingProcessing)
+            await _processingCancellation.CancelAsync();
         _channel.Writer.TryComplete();
         await _worker.ConfigureAwait(false);
+        _processingCancellation.Dispose();
     }
 
     private async Task ProcessQueueAsync()
@@ -106,18 +163,33 @@ internal sealed class RawDataChannel
             {
                 pending.Envelope.CancellationToken.ThrowIfCancellationRequested();
                 await _consumer(pending.Envelope).ConfigureAwait(false);
-                pending.Completion.TrySetResult();
+                pending.Completion?.TrySetResult();
             }
             catch (OperationCanceledException exception)
             {
-                pending.Completion.TrySetCanceled(exception.CancellationToken);
+                pending.Completion?.TrySetCanceled(exception.CancellationToken);
             }
             catch (Exception exception)
             {
-                pending.Completion.TrySetException(exception);
+                if (pending.Completion is not null)
+                    pending.Completion.TrySetException(exception);
+                else
+                    System.Diagnostics.Trace.TraceError("设备 {0} 的已接收原始样本处理失败：{1}", DeviceId, exception);
             }
         }
     }
+/// <summary>
+/// 标记尚未被数据处理流水线消费的原始样本及其排队状态。
+/// </summary>
 
-    private sealed record PendingRawSample(RawSampleEnvelope Envelope, TaskCompletionSource Completion);
+    private sealed record PendingRawSample(RawSampleEnvelope Envelope, TaskCompletionSource? Completion);
+}
+
+/// <summary>设备原始样本处理队列在限定等待时间内未能接受本批数据。</summary>
+internal sealed class RawDataAdmissionTimeoutException(int deviceId, int acceptedCount, int requestedCount, TimeSpan timeout)
+    : TimeoutException($"设备 {deviceId} 原始数据队列在 {timeout.TotalMilliseconds:F0}ms 内仅接受 {acceptedCount}/{requestedCount} 条样本。")
+{
+    public int DeviceId { get; } = deviceId;
+    public int AcceptedCount { get; } = acceptedCount;
+    public int RequestedCount { get; } = requestedCount;
 }

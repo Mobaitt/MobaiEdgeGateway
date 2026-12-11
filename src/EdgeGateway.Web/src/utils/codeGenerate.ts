@@ -1,3 +1,4 @@
+// 业务说明：本模块负责设备和点位编码的生成规则，保持前端交互与网关业务契约一致。
 import { pinyin } from 'pinyin-pro'
 
 /**
@@ -5,6 +6,7 @@ import { pinyin } from 'pinyin-pro'
  * @param name 名称（设备名、通道名、数据点名等）
  * @param defaultPrefix 当结果为空时返回的默认前缀（如 'DEV'、'CH'）
  */
+/** 根据用户填写的业务名称生成可读编码，作为创建或编辑表单的默认值。 */
 export function nameToCode(name: string, defaultPrefix = 'DEV'): string {
   if (!name || !name.trim()) return defaultPrefix
   const trimmed = name.trim()
@@ -22,6 +24,7 @@ export function nameToCode(name: string, defaultPrefix = 'DEV'): string {
 /**
  * 根据名称生成带时间戳的唯一编码（用于设备编码、通道编码等）
  */
+/** 根据用户填写的业务名称生成可读编码，作为创建或编辑表单的默认值。 */
 export function generateCodeWithTimestamp(name: string, defaultPrefix = 'DEV'): string {
   const base = nameToCode(name, defaultPrefix)
   const timestamp = Date.now().toString(36).toUpperCase()

@@ -1,3 +1,4 @@
+// 业务说明：本模块负责设备登记、通信配置和运行状态管理，保持前端交互与网关业务契约一致。
 import request from './request'
 
 /** 获取所有设备列表 */
@@ -60,16 +61,18 @@ export const toggleDataPoint = (deviceId, dataPointId, isEnabled) =>
 export const getDeviceRealtimeData = (deviceId) =>
   request.get(`/devices/${deviceId}/datapoints/realtime`)
 
-/** 鎺у埗鏁版嵁鐐?*/
+/** 对具备控制权限的点位提交目标值；是否允许写入由后端结合设备和点位状态判定。 */
 export const controlDataPoint = (tag, value) =>
   request.post('/devices/datapoints/control', { tag, value })
 
 
+/** 描述点位单次 Modbus 读取诊断结果，包含原始寄存器、解析值、质量和耗时。 */
 export interface DataPointDiagnostic {
   dataPointId: number; tag: string; address: string; dataType: string; byteOrder: string | null;
   functionCode: number | null; registerOffset: number | null; bitIndex: number | null; slaveId: number | null;
   registers: number[] | null; registersHex: string[] | null; rawValue: unknown; value: unknown;
   scale: number; offset: number; quality: string; errorMessage: string | null; timestamp: string; durationMs: number;
 }
+/** 对指定设备点位执行一次受控读取并返回寄存器与解析诊断信息；signal 用于关闭弹窗时取消请求。 */
 export const readDataPointDiagnostic = (deviceId: number, pointId: number, signal?: AbortSignal) =>
   request.post<any, { data: DataPointDiagnostic }>(`/devices/${deviceId}/datapoints/${pointId}/read`, undefined, { signal, timeout: 65000 })

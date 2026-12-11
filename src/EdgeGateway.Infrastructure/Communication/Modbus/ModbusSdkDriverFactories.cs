@@ -1,3 +1,4 @@
+// 业务说明：本通信适配模块负责Modbus 点位地址、寄存器读写与设备连接的协议交互，把设备或目标端的数据格式转换为网关统一契约。
 using System.Globalization;
 using System.Text.Json;
 using EdgeGateway.Application.Collection.Models;
@@ -13,7 +14,7 @@ using Microsoft.Extensions.Options;
 
 namespace EdgeGateway.Infrastructure.Communication.Modbus;
 
-/// <summary>Compatibility bridge that exposes the existing managed Modbus implementation through DriverSdk.</summary>
+/// <summary>负责Modbus 设备连接、点位读写和地址映射相关能力，并保持网关内部接口和领域语义一致。 原有设计说明：Compatibility bridge that exposes the existing managed Modbus implementation through DriverSdk.</summary>
 public abstract class ModbusDriverFactoryBase(
     string driverId,
     ModbusConnectionMode expectedMode,
@@ -110,18 +111,27 @@ public abstract class ModbusDriverFactoryBase(
             ? parsed
             : fallback;
 }
+/// <summary>
+/// 根据设备连接配置创建 Modbus TCP 驱动会话。
+/// </summary>
 
 public sealed class ModbusTcpDriverFactory(
     ILoggerFactory loggerFactory,
     IOptions<GatewayOptions> options,
     ModbusConnectionRuntime connectionRuntime)
     : ModbusDriverFactoryBase("modbus.tcp", ModbusConnectionMode.Tcp, loggerFactory, options, connectionRuntime);
+/// <summary>
+/// 根据串口参数创建 Modbus RTU 驱动会话。
+/// </summary>
 
 public sealed class ModbusRtuDriverFactory(
     ILoggerFactory loggerFactory,
     IOptions<GatewayOptions> options,
     ModbusConnectionRuntime connectionRuntime)
     : ModbusDriverFactoryBase("modbus.rtu", ModbusConnectionMode.Rtu, loggerFactory, options, connectionRuntime);
+/// <summary>
+/// 在统一驱动 SDK 会话中组合 Modbus 连接、点位读取、订阅和写入能力。
+/// </summary>
 
 internal sealed class ModbusSdkDriverSession(Device device, ModbusCollectionStrategy strategy)
     : IDriverSession, IPollingReader, IDataPointWriter
@@ -224,6 +234,9 @@ internal sealed class ModbusSdkDriverSession(Device device, ModbusCollectionStra
         DataQuality.Uncertain => DriverDataQuality.Uncertain,
         _ => DriverDataQuality.Bad
     };
+/// <summary>
+/// 保存单个 Modbus 点位的站号、功能码和地址解析结果，供驱动执行读写。
+/// </summary>
 
     private sealed record ModbusPointSettings(
         byte? SlaveId = 1,

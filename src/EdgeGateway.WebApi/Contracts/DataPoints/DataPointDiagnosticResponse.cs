@@ -1,4 +1,8 @@
+// 业务说明：本 Web API 模块处理点位配置、实时值、诊断与控制的 HTTP 边界，校验请求和访问权限后调用应用业务并返回稳定契约。
 namespace EdgeGateway.WebApi.Contracts.DataPoints;
+/// <summary>
+/// 定义点位配置、实时值、诊断与控制操作的响应数据契约，向调用方呈现稳定且与内部实体解耦的结果。
+/// </summary>
 
 public sealed class DataPointDiagnosticResponse
 {

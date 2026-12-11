@@ -1,10 +1,14 @@
+// 业务说明：校验备份数据库完整性后再恢复目标数据，并保留失败时可回退的原始文件。
 using Microsoft.Data.Sqlite;
 
 namespace EdgeGateway.WebApi.Operations;
 
-/// <summary>Restores a verified SQLite snapshot to a new destination without overwriting existing files.</summary>
+/// <summary>负责网关配置和遥测队列持久化相关能力，并保持网关内部接口和领域语义一致。 原有设计说明：Restores a verified SQLite snapshot to a new destination without overwriting existing files.</summary>
 internal static class SqliteRestoreCommand
 {
+    /// <summary>
+    /// 校验备份文件并在保护现有数据库后执行 SQLite 恢复。
+    /// </summary>
     public static async Task<int> ExecuteAsync(string[] args)
     {
         if (args.Length != 3)
@@ -37,13 +41,15 @@ internal static class SqliteRestoreCommand
             {
                 DataSource = backupPath,
                 Mode = SqliteOpenMode.ReadOnly,
-                DefaultTimeout = 30
+                DefaultTimeout = 30,
+                Pooling = false
             }.ToString();
             var destinationConnectionString = new SqliteConnectionStringBuilder
             {
                 DataSource = temporaryPath,
                 Mode = SqliteOpenMode.ReadWriteCreate,
-                DefaultTimeout = 30
+                DefaultTimeout = 30,
+                Pooling = false
             }.ToString();
 
             await using (var source = new SqliteConnection(sourceConnectionString))

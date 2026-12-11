@@ -1,10 +1,11 @@
+// 业务说明：本通信适配模块负责Modbus 点位地址、寄存器读写与设备连接的协议交互，把设备或目标端的数据格式转换为网关统一契约。
 using EdgeGateway.Domain.Connections;
 using EdgeGateway.Domain.Modbus;
 using NModbus;
 
 namespace EdgeGateway.Infrastructure.Communication.Modbus;
 
-/// <summary>Owns one Modbus physical connection and its NModbus master.</summary>
+/// <summary>持有一个 Modbus 物理连接及其协议主站，供同一连接上的设备采集和控制请求共享。</summary>
 internal sealed class ModbusSession : IDisposable
 {
     private ModbusConnectionResources? _resources;

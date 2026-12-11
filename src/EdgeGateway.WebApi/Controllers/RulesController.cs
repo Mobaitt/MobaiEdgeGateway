@@ -1,3 +1,4 @@
+// 业务说明：本控制器负责数据点规则的查询、配置、启停和删除接口。
 using EdgeGateway.Application.Rules;
 using EdgeGateway.Domain.Rules;
 using EdgeGateway.WebApi.Contracts.Common;
@@ -9,6 +10,7 @@ using Microsoft.AspNetCore.Mvc;
 namespace EdgeGateway.WebApi.Controllers;
 
 /// <summary>
+/// 本控制器负责数据点规则的查询、配置、启停和删除接口。
 /// 规则管理控制器
 /// </summary>
 [ApiController]

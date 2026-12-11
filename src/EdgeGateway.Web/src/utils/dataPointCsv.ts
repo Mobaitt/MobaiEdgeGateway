@@ -1,11 +1,14 @@
+// 业务说明：本模块负责点位配置、Modbus 地址解析、诊断和控制，保持前端交互与网关业务契约一致。
 import type { DataPointItem } from '@/types'
 import { isModbusBitTable, modbusByteOrders } from '@/utils/modbusFormat'
 
+/** 定义点位表格导入导出所需的 DataPointCsvTypeOption 数据结构，保持表单字段与后端接口契约一致。 */
 export interface DataPointCsvTypeOption {
   value: number
   label: string
 }
 
+/** 定义点位表格导入导出所需的 DataPointImportItem 数据结构，保持表单字段与后端接口契约一致。 */
 export interface DataPointImportItem {
   name: string
   tag: string
@@ -89,6 +92,7 @@ function serializeRows(rows: unknown[][]): string {
   return `\uFEFF${rows.map(row => row.map(encodeCell).join(',')).join('\r\n')}\r\n`
 }
 
+/** 创建点位表格导入导出配置，并将页面表单提交到对应管理接口。 */
 export function createDataPointImportTemplate(): string {
   return serializeRows([
     ['#说明：Tag后缀会自动加上当前设备编码；Modbus 位地址可填写 40001.4；倍率和偏移留空时分别按 1 和 0 处理'],
@@ -96,6 +100,7 @@ export function createDataPointImportTemplate(): string {
   ])
 }
 
+/** 按当前点位配置生成可交付的导出文件，保留名称、编码和协议映射字段。 */
 export function exportDataPointsCsv(
   points: DataPointItem[],
   deviceCode: string,
@@ -130,6 +135,7 @@ export function exportDataPointsCsv(
   return serializeRows([headers, ...rows])
 }
 
+/** 解析点位表格导入导出输入并校验列值，避免无效数据进入设备配置。 */
 export function parseDataPointsCsv(
   text: string,
   deviceCode: string,
@@ -262,6 +268,7 @@ export function parseDataPointsCsv(
   return { items, errors, errorCount }
 }
 
+/** 把生成内容交给浏览器下载，不在页面逻辑中维护临时文件。 */
 export function downloadCsv(filename: string, content: string): void {
   const blob = new Blob([content], { type: 'text/csv;charset=utf-8' })
   const url = URL.createObjectURL(blob)

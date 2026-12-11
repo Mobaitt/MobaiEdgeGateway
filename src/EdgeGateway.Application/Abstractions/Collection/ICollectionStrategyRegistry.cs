@@ -1,6 +1,10 @@
+// 业务说明：本契约模块声明设备采集、数据处理与实时快照所依赖的接口边界，使应用业务不直接依赖具体协议或存储实现。
 using EdgeGateway.Domain.Devices;
 
 namespace EdgeGateway.Application.Abstractions.Collection;
+/// <summary>
+/// 维护设备采集、数据处理与实时快照实现的注册和解析，确保运行时按设备或通道配置选用匹配能力。
+/// </summary>
 
 public interface ICollectionStrategyRegistry
 {

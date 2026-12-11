@@ -1,3 +1,4 @@
+// 业务说明：本通信适配模块负责设备采集、数据处理与实时快照的协议交互，把设备或目标端的数据格式转换为网关统一契约。
 using EdgeGateway.Application.Abstractions.Collection;
 using EdgeGateway.Application.Collection.Models;
 using EdgeGateway.Domain.DataPoints;

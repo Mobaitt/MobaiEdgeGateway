@@ -1,3 +1,4 @@
+// 业务说明：本测试模块围绕发送通道的数据路由、排队与协议投递验证正常流程、异常处理和生命周期边界，确保问题能以自动化场景稳定复现。
 using EdgeGateway.Application.Abstractions.Sending;
 using EdgeGateway.Application.Collection.Models;
 using EdgeGateway.Application.Sending.Models;
@@ -10,6 +11,9 @@ using Microsoft.Extensions.DependencyInjection;
 using Xunit;
 
 namespace EdgeGateway.Tests;
+/// <summary>
+/// 验证发送通道的数据路由、排队与协议投递的关键业务行为，重点覆盖输入边界、失败恢复和并发时的结果一致性。
+/// </summary>
 
 public sealed class ChannelWorkerTests
 {
@@ -56,16 +60,25 @@ public sealed class ChannelWorkerTests
             await WaitUntilAsync(() => recorder.Count("Fast") == 1);
 
             // These dispatches occur while the slow channel's first send is still blocked.
-            await context.Sender.DispatchAsync(CreateSnapshot(slowPoint, fastPoint, 2));
-            await context.Sender.DispatchAsync(CreateSnapshot(slowPoint, fastPoint, 3));
-            await WaitUntilAsync(() => recorder.Count("Fast") == 3);
+            var secondDispatch = await context.Sender.DispatchWithResultAsync(CreateSnapshot(slowPoint, fastPoint, 2));
+            Assert.Equal(IngressStatus.Accepted, Assert.Single(secondDispatch, result => result.ChannelId == slowChannel.Id).Status);
+
+            var thirdDispatch = await context.Sender.DispatchWithResultAsync(CreateSnapshot(slowPoint, fastPoint, 3));
+            Assert.Equal(IngressStatus.Coalesced, Assert.Single(thirdDispatch, result => result.ChannelId == slowChannel.Id).Status);
+            await WaitUntilAsync(() => recorder.ValuesFor("Fast").LastOrDefault() == 3);
             Assert.False(recorder.SlowRelease.Task.IsCompleted);
 
             recorder.SlowRelease.TrySetResult();
             await WaitUntilAsync(() => recorder.Count("Slow") == 2);
 
-            Assert.Equal(new[] { 1, 3 }, recorder.ValuesFor("Slow"));
-            Assert.Equal(new[] { 1, 2, 3 }, recorder.ValuesFor("Fast"));
+            var afterCoalescing = await context.Sender.DispatchWithResultAsync(CreateSnapshot(slowPoint, fastPoint, 4));
+            Assert.Equal(IngressStatus.Accepted, Assert.Single(afterCoalescing, result => result.ChannelId == slowChannel.Id).Status);
+            await WaitUntilAsync(() => recorder.Count("Slow") == 3);
+
+            Assert.Equal(new[] { 1, 3, 4 }, recorder.ValuesFor("Slow"));
+            Assert.Equal(1, recorder.ValuesFor("Fast")[0]);
+            Assert.Equal(4, recorder.ValuesFor("Fast")[^1]);
+            Assert.InRange(recorder.Count("Fast"), 2, 4);
         }
         finally
         {
@@ -89,6 +102,9 @@ public sealed class ChannelWorkerTests
         }
         Assert.True(predicate(), "Timed out waiting for channel worker sends.");
     }
+/// <summary>
+/// 为发送通道的数据路由、排队与协议投递场景提供测试夹具或替身，帮助验证边界行为而不依赖真实设备。
+/// </summary>
 
     public sealed class QueueSendRecorder
     {
@@ -111,6 +127,9 @@ public sealed class ChannelWorkerTests
             _values.Enqueue((package.Channel.Name, value));
         }
     }
+/// <summary>
+/// 按配置协议完成发送通道的数据路由、排队与协议投递交互，并将外部通信结果转换为网关统一业务结果。
+/// </summary>
 
     public sealed class IndependentWorkerStrategy(QueueSendRecorder recorder) : ISendStrategy
     {

@@ -1,3 +1,4 @@
+// 业务说明：只在新建空库时填充演示设备和点位，已有现场配置不会被默认种子数据覆盖。
 using EdgeGateway.Domain.Channels;
 using EdgeGateway.Domain.DataPoints;
 using EdgeGateway.Domain.Devices;

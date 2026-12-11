@@ -1,3 +1,4 @@
+// 业务说明：本通信适配模块负责设备驱动能力、会话与宿主交互契约的协议交互，把设备或目标端的数据格式转换为网关统一契约。
 using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -15,7 +16,7 @@ using ApplicationSubscriptionReader = EdgeGateway.Application.Abstractions.Colle
 
 namespace EdgeGateway.Infrastructure.Communication.Drivers;
 
-/// <summary>Bridges the protocol-neutral driver SDK into the existing application collection contract.</summary>
+/// <summary>负责驱动能力、会话和宿主交互相关能力，并保持网关内部接口和领域语义一致。 原有设计说明：Bridges the protocol-neutral driver SDK into the existing application collection contract.</summary>
 internal class DriverSdkCollectionStrategyAdapter : ICollectionStrategy
 {
     protected readonly DriverDefinition Definition;
@@ -249,9 +250,15 @@ internal class DriverSdkCollectionStrategyAdapter : ICollectionStrategy
         _ => DataQuality.Bad
     };
 }
+/// <summary>
+/// 将驱动 SDK 的轮询读取接口适配为网关统一的设备采集策略。
+/// </summary>
 
 internal sealed class DriverSdkPollingCollectionStrategyAdapter(DriverDefinition definition, IDriverFactory factory)
     : DriverSdkCollectionStrategyAdapter(definition, factory), ApplicationPollingReader;
+/// <summary>
+/// 将驱动 SDK 的订阅接口适配为网关统一的设备采集策略。
+/// </summary>
 
 internal sealed class DriverSdkSubscriptionCollectionStrategyAdapter(DriverDefinition definition, IDriverFactory factory)
     : DriverSdkCollectionStrategyAdapter(definition, factory), ApplicationSubscriptionReader

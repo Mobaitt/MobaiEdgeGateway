@@ -1,3 +1,4 @@
+// 业务说明：本应用模块编排点位数据规则的配置、校验与执行的业务流程，集中执行规则校验并通过抽象接口调用运行能力。
 using EdgeGateway.Application.Collection.Models;
 
 namespace EdgeGateway.Application.Rules.Models;

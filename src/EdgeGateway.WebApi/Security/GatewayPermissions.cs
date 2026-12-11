@@ -1,4 +1,8 @@
+// 业务说明：本 Web API 模块处理管理端身份认证、权限校验与凭据保护的 HTTP 边界，校验请求和访问权限后调用应用业务并返回稳定契约。
 namespace EdgeGateway.WebApi.Security;
+/// <summary>
+/// 集中定义网关管理 API 使用的权限名称及其校验规则。
+/// </summary>
 
 public static class GatewayPermissions
 {

@@ -1,3 +1,4 @@
+// 业务说明：本通信适配模块负责WebSocket 实时数据连接与发送的协议交互，把设备或目标端的数据格式转换为网关统一契约。
 using EdgeGateway.Domain.Channels;
 using EdgeGateway.Infrastructure.Persistence.Sqlite;
 using System.Net.WebSockets;
@@ -22,6 +23,7 @@ public class WebSocketServerMiddleware
     private readonly string _path;
     private readonly HashSet<string> _allowedOrigins;
     private const int MaxClientMessageBytes = 64 * 1024;
+    private const int MaxActiveClients = 128;
 
     public WebSocketServerMiddleware(
         RequestDelegate next,
@@ -49,6 +51,19 @@ public class WebSocketServerMiddleware
             if (context.User.Identity?.IsAuthenticated != true)
             {
                 context.Response.StatusCode = StatusCodes.Status401Unauthorized;
+                return;
+            }
+
+            // 订阅实时设备数据需要只读权限；仅登录但没有数据读取授权的用户不能建立数据通道。
+            if (!HasDataReadPermission(context))
+            {
+                context.Response.StatusCode = StatusCodes.Status403Forbidden;
+                return;
+            }
+
+            if (connectionManager.Count >= MaxActiveClients)
+            {
+                context.Response.StatusCode = StatusCodes.Status503ServiceUnavailable;
                 return;
             }
 
@@ -98,6 +113,11 @@ public class WebSocketServerMiddleware
 
         await _next(context);
     }
+
+    private static bool HasDataReadPermission(HttpContext context) =>
+        context.User.HasClaim("permission", "device:read") ||
+        context.User.HasClaim("permission", "datapoint:read") ||
+        context.User.HasClaim("permission", "system:admin");
 
     private bool IsAllowedBrowserOrigin(HttpContext context)
     {
@@ -179,7 +199,15 @@ public class WebSocketServerMiddleware
             }
 
             // 添加到连接管理器
-            connectionManager.AddClient(clientId, client);
+            if (!connectionManager.TryAddClient(clientId, client, MaxActiveClients))
+            {
+                client = null;
+                await webSocket.CloseOutputAsync(
+                    WebSocketCloseStatus.EndpointUnavailable,
+                    "WebSocket server is at capacity.",
+                    context.RequestAborted);
+                return;
+            }
 
             // 启动接收循环，处理客户端消息
             await ReceiveLoopAsync(client, connectionManager, _logger, context);
@@ -262,6 +290,16 @@ public class WebSocketServerMiddleware
                     logger.LogInformation("客户端 {ClientId} 发送关闭请求", client.ClientId);
                     break;
                 }
+                if (result.MessageType != WebSocketMessageType.Text)
+                {
+                    await client.WebSocket.CloseOutputAsync(WebSocketCloseStatus.InvalidMessageType, "Text frames are required.", context.RequestAborted);
+                    break;
+                }
+                if (messageBuffer.Length + result.Count > MaxClientMessageBytes)
+                {
+                    await client.WebSocket.CloseOutputAsync(WebSocketCloseStatus.MessageTooBig, "Client message exceeds the configured limit.", context.RequestAborted);
+                    break;
+                }
                 if (result.Count > 0)
                     await messageBuffer.WriteAsync(buffer.AsMemory(0, result.Count), context.RequestAborted);
                 if (result.EndOfMessage)
@@ -293,7 +331,7 @@ public class WebSocketServerMiddleware
     {
         try
         {
-            logger.LogDebug("客户端 {ClientId} 消息：{Message}", client.ClientId, message);
+            logger.LogDebug("收到 WebSocket 客户端 {ClientId} 的订阅控制消息", client.ClientId);
 
             using var doc = JsonDocument.Parse(message);
             var root = doc.RootElement;
@@ -350,7 +388,7 @@ public class WebSocketServerMiddleware
         }
         catch (JsonException ex)
         {
-            logger.LogError(ex, "解析客户端 {ClientId} 消息失败：{Message}", client.ClientId, message);
+            logger.LogWarning(ex, "解析 WebSocket 客户端 {ClientId} 消息失败", client.ClientId);
         }
     }
 }

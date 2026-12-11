@@ -1,9 +1,11 @@
+// 业务说明：本应用模块编排发送通道的数据路由、排队与协议投递的业务流程，集中执行规则校验并通过抽象接口调用运行能力。
 using EdgeGateway.Application.Abstractions.Persistence;
 using EdgeGateway.Application.Abstractions.Sending;
 using EdgeGateway.Application.Common.Concurrency;
 using EdgeGateway.Application.Collection.Models;
 using EdgeGateway.Application.Configuration;
 using EdgeGateway.Application.Sending.Models;
+using EdgeGateway.Application.Diagnostics;
 using EdgeGateway.Domain.Channels;
 using EdgeGateway.Domain.DataPoints;
 using EdgeGateway.Domain.Devices;
@@ -16,6 +18,7 @@ using System.Text.Json;
 namespace EdgeGateway.Application.Sending;
 
 /// <summary>
+/// 编排发送通道路由、排队和协议投递业务流程，保证状态校验、数据变更和外部调用按规则执行。
 /// Routes the latest collected snapshot to independent per-channel workers.
 /// A slow destination can fill only its own one-item queue; newer snapshots replace older queued snapshots.
 /// </summary>
@@ -25,6 +28,7 @@ public sealed class DataSendService
     private readonly ISendStrategyRegistry _strategyRegistry;
     private readonly ILogger<DataSendService> _logger;
     private readonly AsyncKeyedLock<int> _channelLocks = new();
+    private readonly AsyncKeyedLock<int> _channelIngressLocks = new();
     private readonly ConcurrentDictionary<int, ChannelSendRuntime> _runtimes = new();
     private readonly ConcurrentDictionary<int, DateTimeOffset> _channelInitializationRetryAfter = new();
     private readonly ConcurrentDictionary<int, byte> _scheduledChannelInitializations = new();
@@ -40,10 +44,10 @@ public sealed class DataSendService
     private readonly IReliableMessageStore _reliableMessageStore;
     private readonly ReliableQueueOptions _reliableQueueOptions;
     private readonly CancellationTokenSource _serviceLifetimeCancellation = new();
-    private readonly ProcessedDataBus _processedDataBus;
-    private readonly DataRouter _dataRouter;
     private ChannelCacheSnapshot _channelCache = new([], DateTime.MinValue, 0);
     private int _disposed;
+    private int _activeIngress;
+    private TaskCompletionSource _ingressDrained = CompletedSignal();
 
     public DataSendService(
         IServiceProvider serviceProvider,
@@ -61,12 +65,8 @@ public sealed class DataSendService
         _timeProvider = timeProvider ?? TimeProvider.System;
         _reliableMessageStore = reliableMessageStore;
         _reliableQueueOptions = options.Value.ReliableQueue;
-        _processedDataBus = new ProcessedDataBus();
-        _dataRouter = new DataRouter(_processedDataBus, RouteSnapshotAsync, logger);
         _queueMaintenanceTask = Task.Run(MaintainReliableQueueAsync);
     }
-
-    public long DroppedProcessedSnapshotCount => _processedDataBus.DroppedSnapshotCount;
 
     /// <summary>Loads and starts each enabled channel independently.</summary>
     public async Task InitializeChannelsAsync(CancellationToken cancellationToken = default)
@@ -139,41 +139,47 @@ public sealed class DataSendService
     /// <summary>Refreshes channel configuration and mappings without blocking sends on other channels.</summary>
     public Task RefreshChannelsCacheForceAsync() => RefreshChannelsCacheAsync(force: true);
 
+    /// <summary>查询指定启用发送通道是否已建立独立运行时，供服务就绪检查识别通道降级。</summary>
+    public bool IsChannelRuntimeRunning(int channelId) => _runtimes.ContainsKey(channelId);
+
     /// <summary>
     /// Publishes a bounded processed snapshot and returns without waiting for routing or network delivery.
     /// The router fans it out to independent bounded per-channel queues.
     /// </summary>
-    public Task DispatchAsync(IEnumerable<CollectedData> collectedData, CancellationToken cancellationToken = default)
+    public async Task DispatchAsync(IEnumerable<CollectedData> collectedData, CancellationToken cancellationToken = default)
     {
-        if (IsDisposed)
-            return Task.CompletedTask;
-
-        cancellationToken.ThrowIfCancellationRequested();
-        if (!_processedDataBus.TryPublish(collectedData.ToArray(), cancellationToken, out var droppedCount))
-            return Task.CompletedTask;
-        if (droppedCount > 0 && (droppedCount == 1 || droppedCount % 1000 == 0))
-            _logger.LogWarning("Processed data queue is full; replaced {DroppedCount} older snapshots", droppedCount);
-
-        return Task.CompletedTask;
+        var results = await DispatchWithResultAsync(collectedData, cancellationToken).ConfigureAwait(false);
+        var rejected = results.FirstOrDefault(result => result.Status is IngressStatus.Rejected or IngressStatus.NotRunning);
+        if (rejected is not null)
+            throw new InvalidOperationException(rejected.Reason ?? $"通道 {rejected.ChannelId} 未接受本次遥测快照");
     }
 
-    private async Task RouteSnapshotAsync(
-        IReadOnlyList<CollectedData> collectedData,
-        CancellationToken cancellationToken)
+    /// <summary>把周期快照直接交给各通道入口；可靠通道仅在 SQLite 提交后返回已接受。</summary>
+    public async Task<IReadOnlyList<IngressResult>> DispatchWithResultAsync(
+        IEnumerable<CollectedData> collectedData,
+        CancellationToken cancellationToken = default)
     {
-        if (IsDisposed)
-            return;
-
         cancellationToken.ThrowIfCancellationRequested();
-        var snapshot = await GetCachedChannelsAsync(cancellationToken);
-        var dataIndex = collectedData.ToDictionary(data => data.DataPointId);
-        await Task.WhenAll(snapshot.Channels.Select(channel =>
+        if (!TryEnterIngress())
+            return [new IngressResult(0, IngressStatus.NotRunning, string.Empty, "发送服务正在排空或已停止")];
+
+        try
         {
-            return QueueChannelSnapshotAsync(snapshot, channel, dataIndex, cancellationToken);
-        }));
+            var snapshot = await GetCachedChannelsAsync(cancellationToken).ConfigureAwait(false);
+            var dataIndex = collectedData.ToDictionary(data => data.DataPointId);
+            var routes = await Task.WhenAll(snapshot.Channels.Select(channel =>
+                QueueChannelSnapshotAsync(snapshot, channel, dataIndex, cancellationToken))).ConfigureAwait(false);
+            foreach (var route in routes)
+                GatewayInstrumentation.RecordIngress(route.Status);
+            return routes;
+        }
+        finally
+        {
+            ExitIngress();
+        }
     }
 
-    private async Task QueueChannelSnapshotAsync(
+    private async Task<IngressResult> QueueChannelSnapshotAsync(
         ChannelCacheSnapshot snapshot,
         Channel channel,
         IReadOnlyDictionary<int, CollectedData> dataIndex,
@@ -183,7 +189,7 @@ public sealed class DataSendService
             .Where(mapping => mapping.IsEnabled && mapping.DataPointId.HasValue)
             .ToList();
         if (enabledMappings.Count == 0)
-            return;
+            return new IngressResult(channel.Id, IngressStatus.Skipped, string.Empty, "通道没有启用的数据点映射");
 
         var channelData = enabledMappings
             .Select(mapping => dataIndex.TryGetValue(mapping.DataPointId!.Value, out var data)
@@ -198,14 +204,13 @@ public sealed class DataSendService
             Mappings = enabledMappings
         };
 
-        using var channelLock = await _channelLocks.LockAsync(channel.Id, cancellationToken);
-        if (IsDisposed || cancellationToken.IsCancellationRequested)
-            return;
+        using var channelLock = await _channelIngressLocks.LockAsync(channel.Id, cancellationToken);
+        cancellationToken.ThrowIfCancellationRequested();
 
         // A refresh or channel change may have replaced this cached configuration while this dispatch waited.
         var currentSnapshot = Volatile.Read(ref _channelCache);
         if (!ReferenceEquals(currentSnapshot.Find(channel.Id), channel))
-            return;
+            return new IngressResult(channel.Id, IngressStatus.Rejected, package.MessageId, "通道配置已变更，快照未进入新配置");
 
         if (channel.EnableOfflineStorage)
         {
@@ -223,14 +228,17 @@ public sealed class DataSendService
 
             try
             {
-                var maxBytes = Math.Max(1, _reliableQueueOptions.MaxPayloadBytes);
+                var maxBytes = Math.Max(1, _reliableQueueOptions.MaxStorageBytes);
                 var retention = TimeSpan.FromDays(Math.Clamp(_reliableQueueOptions.TerminalRetentionDays, 1, 365));
                 var queued = await _reliableMessageStore.EnqueueAsync(queuedMessage, maxBytes, retention, cancellationToken);
                 if (!queued)
                 {
                     _logger.LogError("通道 [{ChannelName}] 可靠队列已达到磁盘配额，消息 {MessageId} 未发送", channel.Name, package.MessageId);
-                    return;
+                    return new IngressResult(channel.Id, IngressStatus.Rejected, package.MessageId, "可靠队列磁盘配额已满");
                 }
+                if (!_runtimes.ContainsKey(channel.Id))
+                    ScheduleChannelInitialization(channel.Id);
+                return new IngressResult(channel.Id, IngressStatus.Accepted, package.MessageId);
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
@@ -239,27 +247,55 @@ public sealed class DataSendService
             catch (Exception exception)
             {
                 _logger.LogError(exception, "通道 [{ChannelName}] 持久化可靠消息失败；为避免未持久化发送，本条数据不会下发", channel.Name);
-                return;
+                return new IngressResult(channel.Id, IngressStatus.Rejected, package.MessageId, "可靠消息持久化失败：" + exception.Message);
             }
         }
 
         if (!_runtimes.TryGetValue(channel.Id, out var runtime))
         {
             ScheduleChannelInitialization(channel.Id);
-            return;
+            return new IngressResult(channel.Id, IngressStatus.Rejected, package.MessageId, "通道发送运行时未就绪");
         }
 
-        if (channel.EnableOfflineStorage)
-            return;
-
-        if (!runtime.TryEnqueue(package, out var droppedCount))
+        if (!runtime.TryEnqueue(package, out var droppedCount, out var coalesced))
         {
             _logger.LogDebug("通道 [{ChannelName}] 已停止，跳过本次数据快照", channel.Name);
-            return;
+            return new IngressResult(channel.Id, IngressStatus.Rejected, package.MessageId, "通道正在停止，未接受本次快照");
         }
 
         if (droppedCount > 0 && (droppedCount == 1 || droppedCount % 1000 == 0))
             _logger.LogWarning("通道 [{ChannelName}] 最新值队列已满，累计替换 {DroppedCount} 个待发送快照", channel.Name, droppedCount);
+        return new IngressResult(channel.Id, coalesced ? IngressStatus.Coalesced : IngressStatus.Accepted, package.MessageId);
+    }
+
+    private bool TryEnterIngress()
+    {
+        lock (_disposeSync)
+        {
+            if (_disposed != 0)
+                return false;
+            if (_activeIngress++ == 0)
+                _ingressDrained = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            return true;
+        }
+    }
+
+    private void ExitIngress()
+    {
+        TaskCompletionSource? drained = null;
+        lock (_disposeSync)
+        {
+            if (--_activeIngress == 0)
+                drained = _ingressDrained;
+        }
+        drained?.TrySetResult();
+    }
+
+    private static TaskCompletionSource CompletedSignal()
+    {
+        var signal = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        signal.TrySetResult();
+        return signal;
     }
 
     private async Task InitializeChannelRuntimeAsync(
@@ -315,7 +351,7 @@ public sealed class DataSendService
             var runtime = CreateChannelSendRuntime(channel, strategy);
             if (!TryRegisterRuntime(channel.Id, runtime))
             {
-                await runtime.StopAsync();
+                await runtime.StopAsync(TimeSpan.FromSeconds(30));
                 ObjectDisposedException.ThrowIf(IsDisposed, this);
             }
 
@@ -376,11 +412,31 @@ public sealed class DataSendService
             _sendConcurrencyLimiter, _timeProvider, channel, channel.EnableOfflineStorage,
             ChannelConfigurationVersion.Compute(channel), _reliableMessageStore, _reliableQueueOptions);
 
+    /// <summary>
+    /// 清理指定通道中不再有效的可靠发送消息。
+    /// </summary>
     public Task ExpireReliableQueueForChannelAsync(int channelId, CancellationToken cancellationToken = default) =>
         _reliableMessageStore.ExpireChannelAsync(channelId, "Channel was deleted", cancellationToken);
 
-    public Task<ReliableQueueStatistics> GetReliableQueueStatisticsAsync(CancellationToken cancellationToken = default) =>
-        _reliableMessageStore.GetStatisticsAsync(cancellationToken);
+    /// <summary>
+    /// 读取可靠发送队列的积压和终态消息统计。
+    /// </summary>
+    public async Task<ReliableQueueStatistics> GetReliableQueueStatisticsAsync(CancellationToken cancellationToken = default)
+    {
+        var statistics = await _reliableMessageStore.GetStatisticsAsync(cancellationToken).ConfigureAwait(false);
+        return UpdateReliableQueueMetrics(statistics);
+    }
+
+    private ReliableQueueStatistics UpdateReliableQueueMetrics(ReliableQueueStatistics statistics)
+    {
+        statistics = statistics with { StorageQuotaBytes = Math.Max(0, _reliableQueueOptions.MaxStorageBytes) };
+        GatewayInstrumentation.UpdateQueue(
+            statistics.PendingCount + statistics.SendingCount + statistics.RetryCount,
+            statistics.OldestPendingAgeSeconds,
+            statistics.StorageBytes,
+            statistics.StorageQuotaBytes);
+        return statistics;
+    }
 
     private async Task MaintainReliableQueueAsync()
     {
@@ -398,6 +454,7 @@ public sealed class DataSendService
                     var now = _timeProvider.GetUtcNow();
                     var retention = TimeSpan.FromDays(Math.Clamp(_reliableQueueOptions.TerminalRetentionDays, 1, 365));
                     await _reliableMessageStore.CleanupAsync(now, retention, _serviceLifetimeCancellation.Token);
+                    UpdateReliableQueueMetrics(await _reliableMessageStore.GetStatisticsAsync(_serviceLifetimeCancellation.Token));
                     if (now >= nextCheckpointAt)
                     {
                         await _reliableMessageStore.CheckpointAsync(_serviceLifetimeCancellation.Token);
@@ -489,15 +546,13 @@ public sealed class DataSendService
         try
         {
             // Keep the runtime registered until its queue is drained and its strategy is disposed.
-            await runtime.StopAsync();
+            await runtime.StopAsync(TimeSpan.FromSeconds(30));
+            _runtimes.TryRemove(new KeyValuePair<int, ChannelSendRuntime>(channelId, runtime));
         }
         catch (Exception ex)
         {
             _logger.LogError(ex, "停止通道 [{ChannelId}] 发送 Worker 时发生错误", channelId);
-        }
-        finally
-        {
-            _runtimes.TryRemove(channelId, out _);
+            throw;
         }
     }
 
@@ -571,8 +626,13 @@ public sealed class DataSendService
         Timestamp = DateTime.UtcNow
     };
 
+    /// <summary>
+    /// 停止并释放所有发送通道运行时及其网络资源。
+    /// </summary>
     public async Task DisposeAllAsync()
     {
+        var shutdownStartedAt = _timeProvider.GetTimestamp();
+        var shutdownIncomplete = false;
         var ownsDisposal = false;
         int[] channelIds;
         lock (_disposeSync)
@@ -600,8 +660,11 @@ public sealed class DataSendService
 
         try
         {
+            Task producersDrained;
+            lock (_disposeSync)
+                producersDrained = _activeIngress == 0 ? Task.CompletedTask : _ingressDrained.Task;
+            await producersDrained.WaitAsync(TimeSpan.FromSeconds(30)).ConfigureAwait(false);
             _serviceLifetimeCancellation.Cancel();
-            await _dataRouter.StopAsync();
             await Task.WhenAll(channelIds.Select(StopChannelRuntimeAsync));
             await _queueMaintenanceTask;
             var retention = TimeSpan.FromDays(Math.Clamp(_reliableQueueOptions.TerminalRetentionDays, 1, 365));
@@ -609,10 +672,17 @@ public sealed class DataSendService
             await _reliableMessageStore.CheckpointAsync();
             _sendConcurrencyLimiter.Dispose();
         }
+        catch (Exception exception)
+        {
+            shutdownIncomplete = true;
+            _disposeCompletion.TrySetException(exception);
+            throw;
+        }
         finally
         {
-            _disposeCompletion.TrySetResult();
+            GatewayInstrumentation.RecordShutdown(_timeProvider.GetElapsedTime(shutdownStartedAt), shutdownIncomplete);
         }
+        _disposeCompletion.TrySetResult();
     }
 
     private async Task StopChannelRuntimeAsync(int channelId)
@@ -622,9 +692,15 @@ public sealed class DataSendService
     }
 
     private bool IsDisposed => Volatile.Read(ref _disposed) != 0;
+/// <summary>
+/// 保存发送通道配置缓存及其版本信息，便于发送过程检测配置更新。
+/// </summary>
 
     private sealed record ChannelCacheSnapshot(Channel[] Channels, DateTime UpdatedAtUtc, long Version)
     {
+        /// <summary>
+        /// 从配置快照中查找指定发送通道。
+        /// </summary>
         public Channel? Find(int channelId) => Channels.FirstOrDefault(channel => channel.Id == channelId);
     }
 }

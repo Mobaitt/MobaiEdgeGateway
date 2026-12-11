@@ -1,3 +1,4 @@
+// 业务说明：本模块负责创建 Vue 管理端应用并装配路由、状态和 UI 组件，保持前端交互与网关业务契约一致。
 import { createApp } from 'vue'
 import { createPinia } from 'pinia'
 import ElementPlus from 'element-plus'

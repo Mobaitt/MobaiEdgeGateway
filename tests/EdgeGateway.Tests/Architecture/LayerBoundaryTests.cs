@@ -1,3 +1,4 @@
+// 业务说明：本测试模块围绕网关业务规则、异常处理与运行生命周期验证正常流程、异常处理和生命周期边界，确保问题能以自动化场景稳定复现。
 using System.Reflection;
 using EdgeGateway.Application.Abstractions.Collection;
 using EdgeGateway.Application.Collection;
@@ -10,6 +11,9 @@ using EdgeGateway.WebApi.Controllers;
 using Xunit;
 
 namespace EdgeGateway.Tests.Architecture;
+/// <summary>
+/// 验证网关业务规则、异常处理与运行生命周期的关键业务行为，重点覆盖输入边界、失败恢复和并发时的结果一致性。
+/// </summary>
 
 public class LayerBoundaryTests
 {

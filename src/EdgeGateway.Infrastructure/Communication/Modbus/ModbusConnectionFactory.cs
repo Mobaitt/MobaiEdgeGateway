@@ -1,3 +1,4 @@
+// 业务说明：本通信适配模块负责Modbus 点位地址、寄存器读写与设备连接的协议交互，把设备或目标端的数据格式转换为网关统一契约。
 using System.IO.Ports;
 using System.Net.Sockets;
 using EdgeGateway.Domain.Connections;
@@ -7,7 +8,7 @@ using NModbus.Serial;
 
 namespace EdgeGateway.Infrastructure.Communication.Modbus;
 
-/// <summary>Creates the physical TCP or RTU transport and its NModbus master.</summary>
+/// <summary>根据连接模式创建 Modbus TCP 或 RTU 物理传输和协议主站，并将资源统一交由会话管理。</summary>
 internal static class ConnectionSessionFactory
 {
     private static readonly ModbusFactory ModbusFactory = new();
@@ -94,6 +95,9 @@ internal static class ConnectionSessionFactory
         _ => throw new ArgumentOutOfRangeException(nameof(stopBits), stopBits, "Unsupported Modbus RTU stop bits")
     };
 }
+/// <summary>
+/// 封装建立 Modbus TCP 或 RTU 连接所需的客户端、传输层和释放操作。
+/// </summary>
 
 internal sealed class ModbusConnectionResources(
     TcpClient? tcpClient,

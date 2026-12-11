@@ -1,3 +1,4 @@
+// 业务说明：本应用模块编排发送通道的数据路由、排队与协议投递的业务流程，集中执行规则校验并通过抽象接口调用运行能力。
 using EdgeGateway.Application.Collection.Models;
 using EdgeGateway.Domain.DataPoints;
 
@@ -14,6 +15,9 @@ public sealed class ReliableTelemetrySample
     public DataQuality Quality { get; set; }
     public DateTime Timestamp { get; set; }
 
+    /// <summary>
+    /// 将采集点值转换为可持久化的可靠发送样本。
+    /// </summary>
     public static ReliableTelemetrySample From(CollectedData data) => new()
     {
         Tag = data.Tag,
@@ -25,6 +29,9 @@ public sealed class ReliableTelemetrySample
         Timestamp = data.Timestamp
     };
 
+    /// <summary>
+    /// 将可靠发送样本还原为发送流程使用的采集数据。
+    /// </summary>
     public CollectedData ToCollectedData() => new()
     {
         Tag = Tag,

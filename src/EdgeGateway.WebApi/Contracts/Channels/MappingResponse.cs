@@ -1,3 +1,4 @@
+// 业务说明：本 Web API 模块处理发送通道与点位之间的映射关系的 HTTP 边界，校验请求和访问权限后调用应用业务并返回稳定契约。
 namespace EdgeGateway.WebApi.Contracts.Channels;
 
 /// <summary>通道 - 数据点映射关系详情响应</summary>

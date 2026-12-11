@@ -5,6 +5,7 @@
 </template>
 
 <script setup lang="ts">
+// 业务说明：本模块负责管理端设备接入、点位维护和数据通道配置，保持前端交互与网关业务契约一致。
 import { onMounted, onUnmounted, ref } from 'vue'
 import LoginView from '@/views/LoginView.vue'
 import { getCurrentUser } from '@/api/auth'

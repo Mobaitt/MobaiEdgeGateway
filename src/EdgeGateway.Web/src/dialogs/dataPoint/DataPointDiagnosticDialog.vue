@@ -27,6 +27,7 @@
 </template>
 
 <script setup lang="ts">
+// 业务说明：本模块负责点位配置、Modbus 地址解析、诊断和控制，保持前端交互与网关业务契约一致。
 import { ref, watch, onBeforeUnmount } from 'vue'
 import { readDataPointDiagnostic, type DataPointDiagnostic } from '@/api/device'
 import { formatDateTime } from '@/api/constants'

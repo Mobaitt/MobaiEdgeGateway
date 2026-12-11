@@ -1,3 +1,4 @@
+// 业务说明：本控制器负责发送通道和点位映射的管理接口。
 using EdgeGateway.Application.Devices;
 using EdgeGateway.Application.Sending;
 using EdgeGateway.Domain.Channels;
@@ -12,6 +13,7 @@ using Microsoft.AspNetCore.Mvc;
 namespace EdgeGateway.WebApi.Controllers;
 
 /// <summary>
+/// 本控制器负责发送通道和点位映射的管理接口。
 /// 发送通道管理接口
 /// 提供通道的增删改查，以及数据点绑定操作
 /// </summary>
@@ -103,6 +105,9 @@ public class ChannelsController : ControllerBase
         return Ok(ApiResponse.Ok($"成功绑定 {req.DataPointIds.Count} 个数据点"));
     }
 
+    /// <summary>
+    /// 按页查询发送通道的点位映射，并支持搜索和启用状态筛选。
+    /// </summary>
     [HttpGet("{channelId:int}/mappings/paged")]
     [ProducesResponseType(typeof(ApiResponse<PagedResponse<MappingResponse>>), 200)]
     public async Task<IActionResult> GetMappingsPaged(int channelId, [FromQuery] int page = 1, [FromQuery] int pageSize = 50, [FromQuery] string? search = null, [FromQuery] bool? isEnabled = null)

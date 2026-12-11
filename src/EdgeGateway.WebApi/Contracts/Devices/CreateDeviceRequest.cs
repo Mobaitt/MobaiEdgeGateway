@@ -1,3 +1,4 @@
+// 业务说明：本 Web API 模块处理设备配置、运行状态与生命周期的 HTTP 边界，校验请求和访问权限后调用应用业务并返回稳定契约。
 using EdgeGateway.Domain.Devices;
 using System.ComponentModel.DataAnnotations;
 

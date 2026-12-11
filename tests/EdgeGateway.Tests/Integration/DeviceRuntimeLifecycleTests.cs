@@ -1,3 +1,4 @@
+// 业务说明：本测试模块围绕设备配置、运行状态与生命周期验证正常流程、异常处理和生命周期边界，确保问题能以自动化场景稳定复现。
 using EdgeGateway.Application.Abstractions.Collection;
 using EdgeGateway.Application.Abstractions.Rules;
 using EdgeGateway.Application.Collection;
@@ -11,6 +12,9 @@ using Microsoft.Extensions.DependencyInjection.Extensions;
 using Xunit;
 
 namespace EdgeGateway.Tests;
+/// <summary>
+/// 验证设备配置、运行状态与生命周期的关键业务行为，重点覆盖输入边界、失败恢复和并发时的结果一致性。
+/// </summary>
 
 public class DeviceRuntimeLifecycleTests
 {
@@ -115,6 +119,9 @@ public class DeviceRuntimeLifecycleTests
         Assert.Null(sendable.Value);
         Assert.Equal(DataQuality.Bad, sendable.Quality);
     }
+/// <summary>
+/// 按配置协议完成设备配置、运行状态与生命周期交互，并将外部通信结果转换为网关统一业务结果。
+/// </summary>
 
     private sealed class BlockingCollectionStrategy : ICollectionStrategy
     {
@@ -175,6 +182,9 @@ public class DeviceRuntimeLifecycleTests
             }
         }
     }
+/// <summary>
+/// 按配置协议完成设备配置、运行状态与生命周期交互，并将外部通信结果转换为网关统一业务结果。
+/// </summary>
 
     private sealed class DelayedCallbackStrategy : ICollectionStrategy
     {
@@ -216,6 +226,9 @@ public class DeviceRuntimeLifecycleTests
         public Task<object?> WriteAsync(DataPoint dataPoint, object? value, CancellationToken cancellationToken = default) =>
             Task.FromResult(value);
     }
+/// <summary>
+/// 为设备配置、运行状态与生命周期场景提供测试夹具或替身，帮助验证边界行为而不依赖真实设备。
+/// </summary>
 
     private sealed class ThrowingRuleEngine : IRuleEngine
     {

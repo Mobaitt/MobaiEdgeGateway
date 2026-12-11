@@ -1,3 +1,4 @@
+<!-- 业务说明：定义设备、点位、通道、规则和网关升级等核心领域模型，不依赖外部框架。 -->
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <TargetFramework>net10.0</TargetFramework>

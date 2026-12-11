@@ -1,3 +1,4 @@
+// 业务说明：本应用模块编排发送通道的数据路由、排队与协议投递的业务流程，集中执行规则校验并通过抽象接口调用运行能力。
 using EdgeGateway.Application.Abstractions.Sending;
 using EdgeGateway.Application.Abstractions.Persistence;
 using EdgeGateway.Application.Collection.Models;
@@ -12,6 +13,7 @@ using ChannelEntity = EdgeGateway.Domain.Channels.Channel;
 namespace EdgeGateway.Application.Sending;
 
 /// <summary>
+/// 负责发送通道路由、排队和协议投递相关能力，并保持网关内部接口和领域语义一致。
 /// Owns one channel's bounded queue and sender loop. When the queue is full, the older pending
 /// snapshot is replaced so the worker always sends the freshest available state. A positive
 /// interval periodically sends the latest snapshot even when no new snapshot arrives.
@@ -34,6 +36,7 @@ internal sealed class ChannelSendRuntime
     private readonly System.Threading.Channels.Channel<SendPackage> _queue;
     private readonly Task _worker;
     private long _droppedSnapshots;
+    private int _strategyDisposed;
 
     public ChannelSendRuntime(
         int channelId,
@@ -72,8 +75,12 @@ internal sealed class ChannelSendRuntime
         _worker = Task.Run(enableOfflineStorage ? ProcessReliableQueueAsync : ProcessQueueAsync);
     }
 
-    public bool TryEnqueue(SendPackage package, out long droppedCount)
+    /// <summary>
+    /// 将待发送数据放入通道队列，并返回本次入队造成的丢弃数量。
+    /// </summary>
+    public bool TryEnqueue(SendPackage package, out long droppedCount, out bool coalesced)
     {
+        coalesced = false;
         if (_queue.Writer.TryWrite(package))
         {
             droppedCount = Interlocked.Read(ref _droppedSnapshots);
@@ -82,33 +89,53 @@ internal sealed class ChannelSendRuntime
 
         // The per-channel lifecycle lock serializes producers with stop/reconfigure. The reader
         // may consume concurrently, so a failed TryRead simply means the queue became available.
-        if (_queue.Reader.TryRead(out _))
+        var droppedPendingSnapshot = _queue.Reader.TryRead(out _);
+        if (droppedPendingSnapshot)
             Interlocked.Increment(ref _droppedSnapshots);
 
         var enqueued = _queue.Writer.TryWrite(package);
         droppedCount = Interlocked.Read(ref _droppedSnapshots);
+        coalesced = enqueued && droppedPendingSnapshot;
         return enqueued;
     }
 
-    public async Task StopAsync()
+    /// <summary>
+    /// 停止通道队列消费并等待正在处理的发送任务结束。
+    /// </summary>
+    public async Task StopAsync(TimeSpan timeout)
     {
         _queue.Writer.TryComplete();
         _shutdown.Cancel();
         try
         {
-            await _worker.ConfigureAwait(false);
+            await _worker.WaitAsync(timeout).ConfigureAwait(false);
         }
+        catch (TimeoutException)
+        {
+            // 超时只结束当前等待；底层网络调用可能仍在执行，不能并发释放它正在使用的策略。
+            _ = DisposeAfterWorkerStopsAsync();
+            throw;
+        }
+
+        await DisposeStrategyOnceAsync().ConfigureAwait(false);
+        _shutdown.Dispose();
+    }
+
+    private async Task DisposeAfterWorkerStopsAsync()
+    {
+        try { await _worker.ConfigureAwait(false); }
+        catch (Exception exception) { _logger.LogError(exception, "通道 [{ChannelName}] Worker 异常退出", _channelName); }
         finally
         {
-            try
-            {
-                await _strategy.DisposeAsync().ConfigureAwait(false);
-            }
-            finally
-            {
-                _shutdown.Dispose();
-            }
+            await DisposeStrategyOnceAsync().ConfigureAwait(false);
+            _shutdown.Dispose();
         }
+    }
+
+    private async Task DisposeStrategyOnceAsync()
+    {
+        if (Interlocked.Exchange(ref _strategyDisposed, 1) == 0)
+            await _strategy.DisposeAsync().ConfigureAwait(false);
     }
 
     private async Task ProcessQueueAsync()

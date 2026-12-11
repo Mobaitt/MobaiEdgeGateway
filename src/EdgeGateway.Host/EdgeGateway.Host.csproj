@@ -1,3 +1,4 @@
+<!-- 业务说明：组合应用、基础设施和运行时并启动网关后台服务。 -->
 <Project Sdk="Microsoft.NET.Sdk">
     <PropertyGroup>
         <TargetFramework>net10.0</TargetFramework>
@@ -7,10 +8,13 @@
         <Authors>mobai</Authors>
     </PropertyGroup>
 
+    <!-- 托管设备采集、后台队列等常驻服务的应用生命周期。 -->
     <ItemGroup>
+        <!-- 管理后台服务启动、停止和依赖注入生命周期。 -->
         <PackageReference Include="Microsoft.Extensions.Hosting" Version="10.0.16" />
     </ItemGroup>
 
+    <!-- 项目依赖声明，明确宿主负责组合应用、基础设施和运行时层。 -->
     <ItemGroup>
         <ProjectReference Include="..\EdgeGateway.Application\EdgeGateway.Application.csproj" />
         <ProjectReference Include="..\EdgeGateway.Infrastructure\EdgeGateway.Infrastructure.csproj" />

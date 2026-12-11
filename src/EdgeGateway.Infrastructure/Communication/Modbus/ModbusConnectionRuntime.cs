@@ -1,54 +1,71 @@
+// 业务说明：本通信适配模块负责Modbus 点位地址、寄存器读写与设备连接的协议交互，把设备或目标端的数据格式转换为网关统一契约。
 using EdgeGateway.Domain.Connections;
 using EdgeGateway.Domain.Devices;
 using EdgeGateway.Domain.Modbus;
+using EdgeGateway.Application.Diagnostics;
+using System.Diagnostics;
 
 namespace EdgeGateway.Infrastructure.Communication.Modbus;
 
-/// <summary>Owns physical Modbus sessions and hands logical devices reference-counted leases.</summary>
+/// <summary>管理共享的 Modbus TCP/RTU 物理会话，为逻辑设备发放引用计数租约，避免同一串口被重复打开。</summary>
 public sealed class ModbusConnectionRuntime
 {
     private readonly object _sync = new();
     private readonly Dictionary<string, RuntimeEntry> _entries = new(StringComparer.Ordinal);
 
-    internal async Task<Lease> AcquireAsync(Device device)
+    internal async Task<Lease> AcquireAsync(Device device, CancellationToken cancellationToken)
     {
         var connection = Snapshot(device.Connection ?? FromLegacyDevice(device, device.Id));
         var key = BuildRuntimeKey(connection, device.Id);
+        long? waitStartedAt = null;
 
-        while (true)
+        try
         {
-            Task? closingTask = null;
-            lock (_sync)
+            while (true)
             {
-                if (_entries.TryGetValue(key, out var existing))
+                Task? closingTask = null;
+                lock (_sync)
                 {
-                    if (existing.IsClosing)
-                        closingTask = existing.Closed.Task;
+                    if (_entries.TryGetValue(key, out var existing))
+                    {
+                        if (existing.IsFaulted)
+                            throw new IOException($"Modbus 物理连接 {connection.Address} 关闭失败，已隔离以防同一串口重复打开。");
+                        if (existing.IsClosing)
+                            closingTask = existing.Closed.Task;
+                        else
+                        {
+                            if (!SamePhysicalConfiguration(existing.Connection, connection))
+                            {
+                                var resource = connection.ModbusMode == ModbusConnectionMode.Rtu
+                                    ? $"RTU 串口 {connection.Address}"
+                                    : $"TCP connection ID={connection.Id}";
+                                throw new InvalidOperationException(
+                                    $"{resource} 已由连接“{existing.Connection.Name}”以不同参数占用；请检查连接配置。");
+                            }
+
+                            existing.ReferenceCount++;
+                            return new Lease(this, existing);
+                        }
+                    }
                     else
                     {
-                        if (!SamePhysicalConfiguration(existing.Connection, connection))
-                        {
-                            var resource = connection.ModbusMode == ModbusConnectionMode.Rtu
-                                ? $"RTU 串口 {connection.Address}"
-                                : $"TCP connection ID={connection.Id}";
-                            throw new InvalidOperationException(
-                                $"{resource} 已由连接“{existing.Connection.Name}”以不同参数占用；请检查连接配置。");
-                        }
-
-                        existing.ReferenceCount++;
-                        return new Lease(this, existing);
+                        var entry = new RuntimeEntry(key, connection);
+                        _entries.Add(key, entry);
+                        return new Lease(this, entry);
                     }
                 }
-                else
+
+                if (closingTask is not null)
                 {
-                    var entry = new RuntimeEntry(key, connection);
-                    _entries.Add(key, entry);
-                    return new Lease(this, entry);
+                    waitStartedAt ??= Stopwatch.GetTimestamp();
+                    await closingTask.WaitAsync(cancellationToken).ConfigureAwait(false);
                 }
             }
-
-            if (closingTask is not null)
-                await closingTask.ConfigureAwait(false);
+        }
+        finally
+        {
+            if (waitStartedAt.HasValue)
+                GatewayInstrumentation.RecordConnectionWait(Stopwatch.GetElapsedTime(waitStartedAt.Value));
         }
     }
 
@@ -66,23 +83,60 @@ public sealed class ModbusConnectionRuntime
             entry.IsClosing = true;
         }
 
+        var closeTask = entry.Scheduler.ExecuteAsync(() =>
+        {
+            entry.Session.Disconnect();
+            return Task.FromResult(true);
+        }, CancellationToken.None);
+
         try
         {
-            await entry.Scheduler.ExecuteAsync(() =>
-            {
-                entry.Session.Disconnect();
-                return Task.FromResult(true);
-            }, CancellationToken.None).ConfigureAwait(false);
+            // 关闭占用物理总线的最终任务不接收调用者令牌，但调用者等待最长五秒。
+            await closeTask.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+            CompletePhysicalClose(entry);
         }
-        finally
+        catch (TimeoutException)
         {
-            lock (_sync)
-            {
-                if (_entries.TryGetValue(entry.Key, out var current) && ReferenceEquals(current, entry))
-                    _entries.Remove(entry.Key);
-                entry.Closed.TrySetResult();
-            }
+            MarkPhysicalCloseFaulted(entry);
+            _ = CompleteCloseAfterPhysicalOperationAsync(entry, closeTask);
+            throw;
         }
+        catch
+        {
+            // 关闭失败时保留隔离记录，禁止同一串口被新会话抢占。
+            MarkPhysicalCloseFaulted(entry);
+            throw;
+        }
+    }
+
+    private async Task CompleteCloseAfterPhysicalOperationAsync(RuntimeEntry entry, Task operation)
+    {
+        try
+        {
+            await operation.ConfigureAwait(false);
+            CompletePhysicalClose(entry);
+        }
+        catch
+        {
+            MarkPhysicalCloseFaulted(entry);
+        }
+    }
+
+    private void CompletePhysicalClose(RuntimeEntry entry)
+    {
+        lock (_sync)
+        {
+            if (_entries.TryGetValue(entry.Key, out var current) && ReferenceEquals(current, entry))
+                _entries.Remove(entry.Key);
+            entry.IsFaulted = false;
+            entry.Closed.TrySetResult();
+        }
+    }
+
+    private void MarkPhysicalCloseFaulted(RuntimeEntry entry)
+    {
+        lock (_sync)
+            entry.IsFaulted = true;
     }
 
     private static string BuildRuntimeKey(Connection connection, int deviceId) =>
@@ -136,6 +190,9 @@ public sealed class ModbusConnectionRuntime
         ModbusParity = connection.ModbusParity,
         ModbusStopBits = connection.ModbusStopBits
     };
+/// <summary>
+/// 代表调用方持有的一次 Modbus 连接租约，并在释放时归还运行时引用。
+/// </summary>
 
     internal sealed class Lease : IAsyncDisposable
     {
@@ -198,6 +255,9 @@ public sealed class ModbusConnectionRuntime
             await _owner.ReleaseAsync(_entry).ConfigureAwait(false);
         }
     }
+/// <summary>
+/// 维护同一设备共享的 Modbus 客户端、连接任务和活跃租约计数。
+/// </summary>
 
     internal sealed class RuntimeEntry(string key, Connection connection)
     {
@@ -208,10 +268,11 @@ public sealed class ModbusConnectionRuntime
         public TaskCompletionSource Closed { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public int ReferenceCount { get; set; } = 1;
         public bool IsClosing { get; set; }
+        public bool IsFaulted { get; set; }
     }
 }
 
-/// <summary>FIFO scheduler serializing requests that share one Modbus physical session.</summary>
+/// <summary>按先进先出顺序调度共享物理 Modbus 会话上的读写请求，避免总线并发访问造成报文交错。</summary>
 internal sealed class ConnectionRequestScheduler
 {
     private readonly object _sync = new();
@@ -233,9 +294,9 @@ internal sealed class ConnectionRequestScheduler
         }
         catch (OperationCanceledException)
         {
-            // Keep the queue ordered even if a waiting caller is canceled.
-            await previous.ConfigureAwait(false);
-            turn.TrySetResult();
+            // Keep the canceled request's FIFO turn reserved until earlier physical I/O finishes,
+            // without forcing the canceled caller to wait for that I/O.
+            _ = ReleaseTurnAfterPreviousAsync(previous, turn);
             throw;
         }
 
@@ -248,5 +309,11 @@ internal sealed class ConnectionRequestScheduler
         {
             turn.TrySetResult();
         }
+    }
+
+    private static async Task ReleaseTurnAfterPreviousAsync(Task previous, TaskCompletionSource turn)
+    {
+        try { await previous.ConfigureAwait(false); }
+        finally { turn.TrySetResult(); }
     }
 }

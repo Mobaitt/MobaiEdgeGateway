@@ -1,3 +1,4 @@
+// 业务说明：集中绑定网关身份、采集、发送、可靠队列、规则、数据库和演示模式参数，供宿主启动时校验并注入业务服务。
 namespace EdgeGateway.Application.Configuration;
 
 /// <summary>
@@ -127,8 +128,13 @@ public class SendOptions
 /// <summary>独立 SQLite 可靠消息队列配置。</summary>
 public class ReliableQueueOptions
 {
-    /// <summary>所有状态消息的最大 Payload 总量，默认 512 MiB。</summary>
-    public long MaxPayloadBytes { get; set; } = 512L * 1024 * 1024;
+    private long _maxStorageBytes = 512L * 1024 * 1024;
+
+    /// <summary>SQLite 队列数据库、WAL、索引和消息负载的磁盘占用上限。</summary>
+    public long MaxStorageBytes { get => _maxStorageBytes; set => _maxStorageBytes = value; }
+
+    /// <summary>兼容旧配置名；新配置请使用 MaxStorageBytes。</summary>
+    public long MaxPayloadBytes { get => _maxStorageBytes; set => _maxStorageBytes = value; }
 
     /// <summary>待发送消息有效期。</summary>
     public int MessageTtlHours { get; set; } = 24;

@@ -1,3 +1,4 @@
+// 业务说明：本测试模块围绕管理端浏览器来源的跨域访问策略验证正常流程、异常处理和生命周期边界，确保问题能以自动化场景稳定复现。
 using EdgeGateway.WebApi.Configuration;
 using Microsoft.AspNetCore.Cors.Infrastructure;
 using Microsoft.AspNetCore.Http;
@@ -6,6 +7,9 @@ using Microsoft.Extensions.DependencyInjection;
 using Xunit;
 
 namespace EdgeGateway.Tests;
+/// <summary>
+/// 验证管理端浏览器来源的跨域访问策略的关键业务行为，重点覆盖输入边界、失败恢复和并发时的结果一致性。
+/// </summary>
 
 public class CorsPolicyTests
 {

@@ -1,3 +1,4 @@
+<!-- 业务说明：实现协议通信、数据库访问和驱动适配等外部技术能力。 -->
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <TargetFramework>net10.0</TargetFramework>
@@ -6,32 +7,46 @@
     <Authors>mobai</Authors>
   </PropertyGroup>
 
+  <!-- 共享 .NET Web 托管框架能力，不额外复制框架程序集。 -->
   <ItemGroup>
     <FrameworkReference Include="Microsoft.AspNetCore.App" />
   </ItemGroup>
 
+  <!-- 外部组件依赖，供本项目实现协议、存储、托管或测试能力。 -->
   <ItemGroup>
+    <!-- 提供网关配置实体的映射、查询与事务管理。 -->
     <PackageReference Include="Microsoft.EntityFrameworkCore" Version="10.0.16" />
+    <!-- 提供数据库迁移和设计时工具，不作为运行时公开依赖。 -->
     <PackageReference Include="Microsoft.EntityFrameworkCore.Design" Version="10.0.16">
       <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
       <PrivateAssets>all</PrivateAssets>
     </PackageReference>
+    <!-- 提供 EF Core 到本地 SQLite 配置数据库的存储实现。 -->
     <PackageReference Include="Microsoft.EntityFrameworkCore.Sqlite" Version="10.0.16" />
+    <!-- 实现 MQTT Broker 连接、主题订阅和数据发布。 -->
     <PackageReference Include="MQTTnet" Version="4.3.7.1207" />
+    <!-- 实现 OPC UA 服务端连接和订阅采集。 -->
     <PackageReference Include="OPCFoundation.NetStandard.Opc.Ua.Client" Version="1.5.378.196" />
+    <!-- 实现 Modbus TCP/RTU 协议报文读写。 -->
     <PackageReference Include="NModbus" Version="3.0.83" />
+    <!-- 实现 Modbus TCP/RTU 协议报文读写。 -->
     <PackageReference Include="NModbus.Serial" Version="3.0.83" />
+    <!-- 提供 Modbus RTU 使用的串口访问能力。 -->
     <PackageReference Include="System.IO.Ports" Version="10.0.16" />
+    <!-- 按已配置规则计算点位派生值。 -->
     <PackageReference Include="NCalcSync" Version="6.4.0" />
+    <!-- 解析驱动配置和兼容格式的 JSON 数据。 -->
     <PackageReference Include="Newtonsoft.Json" Version="13.0.4" />
   </ItemGroup>
 
+  <!-- 项目依赖声明，明确当前层可以调用的网关项目边界。 -->
   <ItemGroup>
     <ProjectReference Include="..\EdgeGateway.Domain\EdgeGateway.Domain.csproj" />
     <ProjectReference Include="..\EdgeGateway.Application\EdgeGateway.Application.csproj" />
     <ProjectReference Include="..\EdgeGateway.DriverSdk\EdgeGateway.DriverSdk.csproj" />
   </ItemGroup>
 
+  <!-- 仅向自动化测试程序集开放内部实现，供关键运行行为验证。 -->
   <ItemGroup>
     <InternalsVisibleTo Include="EdgeGateway.Tests" />
   </ItemGroup>

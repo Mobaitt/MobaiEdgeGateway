@@ -1,3 +1,4 @@
+// 业务说明：本控制器负责查询宿主已注册驱动及其协议能力。
 using EdgeGateway.Application.Abstractions.Drivers;
 using EdgeGateway.Domain.Devices;
 using EdgeGateway.DriverSdk;
@@ -8,13 +9,19 @@ using Microsoft.AspNetCore.Mvc;
 
 namespace EdgeGateway.WebApi.Controllers;
 
-/// <summary>Publishes registered southbound driver IDs, capabilities, and versioned configuration schemas.</summary>
+/// <summary>
+/// 本控制器负责查询宿主已注册驱动及其协议能力。
+/// Publishes registered southbound driver IDs, capabilities, and versioned configuration schemas.
+/// </summary>
 [ApiController]
 [Authorize(Policy = GatewayPermissions.DeviceRead)]
 [Route("api/[controller]")]
 [Produces("application/json")]
 public sealed class DriversController(IDriverRegistry drivers) : ControllerBase
 {
+    /// <summary>
+    /// 列出当前宿主注册的协议驱动、连接方式和采集能力。
+    /// </summary>
     [HttpGet]
     [ProducesResponseType(typeof(ApiResponse<IReadOnlyList<DriverDefinitionResponse>>), StatusCodes.Status200OK)]
     public IActionResult GetAll()

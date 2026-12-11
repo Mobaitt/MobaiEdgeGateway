@@ -1,3 +1,4 @@
+// 业务说明：本契约模块声明发送通道的数据路由、排队与协议投递所依赖的接口边界，使应用业务不直接依赖具体协议或存储实现。
 using EdgeGateway.Domain.Channels;
 
 namespace EdgeGateway.Application.Abstractions.Sending;

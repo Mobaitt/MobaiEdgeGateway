@@ -1,3 +1,4 @@
+// 业务说明：本通信适配模块负责驱动插件的发现、隔离加载与运行的协议交互，把设备或目标端的数据格式转换为网关统一契约。
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
@@ -8,6 +9,9 @@ using EdgeGateway.DriverSdk;
 using EdgeGateway.DriverSdk.Models;
 
 namespace EdgeGateway.Infrastructure.Communication.Drivers.Plugins;
+/// <summary>
+/// 启动隔离插件工作进程，并把远程驱动能力包装成宿主可用的驱动会话。
+/// </summary>
 
 internal sealed class IsolatedPluginDriverFactory(
     string driverId,
@@ -30,6 +34,9 @@ internal sealed class IsolatedPluginDriverFactory(
         return IsolatedDriverSession.Create(client, capabilities);
     }
 }
+/// <summary>
+/// 通过标准输入输出协议向隔离插件工作进程发送请求并接收响应。
+/// </summary>
 
 internal sealed class PluginWorkerClient : IAsyncDisposable
 {
@@ -320,6 +327,9 @@ internal sealed class PluginWorkerClient : IAsyncDisposable
         _writeLock.Dispose();
     }
 }
+/// <summary>
+/// 封装隔离插件会话共用的工作进程通信、连接状态和资源释放逻辑。
+/// </summary>
 
 internal abstract class IsolatedDriverSessionBase(PluginWorkerClient client) : IDriverSession
 {
@@ -344,10 +354,22 @@ internal abstract class IsolatedDriverSessionBase(PluginWorkerClient client) : I
 
     public ValueTask DisposeAsync() => Client.DisposeAsync();
 }
+/// <summary>
+/// 为隔离驱动会话提供远程轮询读取能力。
+/// </summary>
 
 internal interface IIsolatedPolling : IPollingReader { }
+/// <summary>
+/// 为隔离驱动会话提供远程订阅采集能力。
+/// </summary>
 internal interface IIsolatedSubscription : ISubscriptionReader { }
+/// <summary>
+/// 为隔离驱动会话提供远程点位写入能力。
+/// </summary>
 internal interface IIsolatedWriter : IDataPointWriter { }
+/// <summary>
+/// 组合隔离驱动的浏览、轮询、订阅和写入能力，供驱动注册表统一管理。
+/// </summary>
 
 internal static class IsolatedDriverSession
 {
@@ -370,26 +392,41 @@ internal static class IsolatedDriverSession
         };
     }
 }
+/// <summary>
+/// 包装仅实现基础会话接口的隔离插件驱动。
+/// </summary>
 
 internal sealed class IsolatedDriverSessionOnly(PluginWorkerClient client) : IsolatedDriverSessionBase(client) { }
+/// <summary>
+/// 包装支持轮询采集的隔离插件驱动会话。
+/// </summary>
 
 internal sealed class IsolatedPollingSession(PluginWorkerClient client) : IsolatedDriverSessionBase(client), IIsolatedPolling
 {
     public Task<DriverReadResult> ReadAsync(IReadOnlyList<DriverDataPoint> points, CancellationToken cancellationToken = default) =>
         Client.InvokeAsync<IReadOnlyList<DriverDataPoint>, DriverReadResult>("read", points, cancellationToken);
 }
+/// <summary>
+/// 包装支持订阅采集的隔离插件驱动会话。
+/// </summary>
 
 internal sealed class IsolatedSubscriptionSession(PluginWorkerClient client) : IsolatedDriverSessionBase(client), IIsolatedSubscription
 {
     public IAsyncEnumerable<DriverPointValue> ReadUpdatesAsync(IReadOnlyList<DriverDataPoint> points, CancellationToken cancellationToken = default) =>
         Client.StreamAsync<IReadOnlyList<DriverDataPoint>, DriverPointValue>("read-updates", points, cancellationToken);
 }
+/// <summary>
+/// 包装支持点位写入的隔离插件驱动会话。
+/// </summary>
 
 internal sealed class IsolatedWriterSession(PluginWorkerClient client) : IsolatedDriverSessionBase(client), IIsolatedWriter
 {
     public Task<DriverWriteResult> WriteAsync(DriverDataPoint point, object? targetValue, CancellationToken cancellationToken = default) =>
         Client.InvokeAsync<WriteRequest, DriverWriteResult>("write", new WriteRequest(point, targetValue), cancellationToken);
 }
+/// <summary>
+/// 包装同时支持轮询和订阅采集的隔离插件驱动会话。
+/// </summary>
 
 internal sealed class IsolatedPollingSubscriptionSession(PluginWorkerClient client) : IsolatedDriverSessionBase(client), IIsolatedPolling, IIsolatedSubscription
 {
@@ -398,6 +435,9 @@ internal sealed class IsolatedPollingSubscriptionSession(PluginWorkerClient clie
     public IAsyncEnumerable<DriverPointValue> ReadUpdatesAsync(IReadOnlyList<DriverDataPoint> points, CancellationToken cancellationToken = default) =>
         Client.StreamAsync<IReadOnlyList<DriverDataPoint>, DriverPointValue>("read-updates", points, cancellationToken);
 }
+/// <summary>
+/// 包装同时支持轮询采集和点位写入的隔离插件驱动会话。
+/// </summary>
 
 internal sealed class IsolatedPollingWriterSession(PluginWorkerClient client) : IsolatedDriverSessionBase(client), IIsolatedPolling, IIsolatedWriter
 {
@@ -406,6 +446,9 @@ internal sealed class IsolatedPollingWriterSession(PluginWorkerClient client) : 
     public Task<DriverWriteResult> WriteAsync(DriverDataPoint point, object? targetValue, CancellationToken cancellationToken = default) =>
         Client.InvokeAsync<WriteRequest, DriverWriteResult>("write", new WriteRequest(point, targetValue), cancellationToken);
 }
+/// <summary>
+/// 包装同时支持订阅采集和点位写入的隔离插件驱动会话。
+/// </summary>
 
 internal sealed class IsolatedSubscriptionWriterSession(PluginWorkerClient client) : IsolatedDriverSessionBase(client), IIsolatedSubscription, IIsolatedWriter
 {
@@ -414,6 +457,9 @@ internal sealed class IsolatedSubscriptionWriterSession(PluginWorkerClient clien
     public Task<DriverWriteResult> WriteAsync(DriverDataPoint point, object? targetValue, CancellationToken cancellationToken = default) =>
         Client.InvokeAsync<WriteRequest, DriverWriteResult>("write", new WriteRequest(point, targetValue), cancellationToken);
 }
+/// <summary>
+/// 包装支持轮询、订阅和写入的完整隔离插件驱动会话。
+/// </summary>
 
 internal sealed class IsolatedPollingSubscriptionWriterSession(PluginWorkerClient client) : IsolatedDriverSessionBase(client), IIsolatedPolling, IIsolatedSubscription, IIsolatedWriter
 {
@@ -424,5 +470,8 @@ internal sealed class IsolatedPollingSubscriptionWriterSession(PluginWorkerClien
     public Task<DriverWriteResult> WriteAsync(DriverDataPoint point, object? targetValue, CancellationToken cancellationToken = default) =>
         Client.InvokeAsync<WriteRequest, DriverWriteResult>("write", new WriteRequest(point, targetValue), cancellationToken);
 }
+/// <summary>
+/// 定义驱动插件的发现、隔离加载与运行操作的请求数据契约，承载业务所需输入并作为接口校验边界。
+/// </summary>
 
 internal sealed record WriteRequest(DriverDataPoint Point, object? TargetValue);

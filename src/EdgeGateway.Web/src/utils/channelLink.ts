@@ -1,7 +1,9 @@
+// 业务说明：本模块负责发送通道连接信息和订阅地址，保持前端交互与网关业务契约一致。
 /**
  * 根据当前浏览器访问地址生成服务端通道的可访问链接。
  * 后端 HTTP 服务端和 WebSocket 服务端都复用网关的 Web 端口。
  */
+/** 定义发送通道连接地址所需的 ChannelLinkSource 数据结构，保持表单字段与后端接口契约一致。 */
 export interface ChannelLinkSource {
   protocol?: number | string | null
   protocolValue?: number | null

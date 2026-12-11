@@ -1,3 +1,4 @@
+// 业务说明：本 Web API 模块处理管理端身份认证、权限校验与凭据保护的 HTTP 边界，校验请求和访问权限后调用应用业务并返回稳定契约。
 using System.Threading.RateLimiting;
 using Microsoft.AspNetCore.Authentication.Cookies;
 using Microsoft.AspNetCore.Authorization;
@@ -5,9 +6,15 @@ using Microsoft.AspNetCore.Identity;
 using Microsoft.AspNetCore.RateLimiting;
 
 namespace EdgeGateway.WebApi.Security;
+/// <summary>
+/// 注册网关用户认证、权限策略及相关依赖服务。
+/// </summary>
 
 public static class GatewayAuthenticationRegistration
 {
+    /// <summary>
+    /// 根据网关认证配置注册登录会话、用户校验和授权策略。
+    /// </summary>
     public static IServiceCollection AddGatewayAuthentication(
         this IServiceCollection services,
         IConfiguration configuration,
@@ -75,6 +82,17 @@ public static class GatewayAuthenticationRegistration
         services.AddRateLimiter(options =>
         {
             options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
+            // 保护 HTTP 主动读取/上报入口及认证前置链路，按来源 IP 限速避免单一客户端占满处理能力。
+            options.GlobalLimiter = PartitionedRateLimiter.Create<HttpContext, string>(context =>
+                RateLimitPartition.GetFixedWindowLimiter(
+                    context.Connection.RemoteIpAddress?.ToString() ?? "unknown",
+                    _ => new FixedWindowRateLimiterOptions
+                    {
+                        PermitLimit = 600,
+                        Window = TimeSpan.FromMinutes(1),
+                        QueueLimit = 0,
+                        AutoReplenishment = true
+                    }));
             options.AddPolicy("auth-login", context => RateLimitPartition.GetFixedWindowLimiter(
                 context.Connection.RemoteIpAddress?.ToString() ?? "unknown",
                 _ => new FixedWindowRateLimiterOptions

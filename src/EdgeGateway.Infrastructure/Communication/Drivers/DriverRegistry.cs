@@ -1,3 +1,4 @@
+// 业务说明：本通信适配模块负责设备驱动能力、会话与宿主交互契约的协议交互，把设备或目标端的数据格式转换为网关统一契约。
 using System.Text.Json;
 using EdgeGateway.Application.Abstractions.Collection;
 using EdgeGateway.Application.Abstractions.Drivers;
@@ -7,6 +8,9 @@ using EdgeGateway.DriverSdk;
 using Microsoft.Extensions.DependencyInjection;
 
 namespace EdgeGateway.Infrastructure.Communication.Drivers;
+/// <summary>
+/// 关联已注册驱动的协议标识、能力描述和实例创建器。
+/// </summary>
 
 internal sealed record DriverRegistration(
     DriverDefinition Definition,
@@ -15,7 +19,7 @@ internal sealed record DriverRegistration(
     Func<IServiceProvider, IDriverFactory>? SdkFactoryResolver,
     Func<Device, string?>? ValidateConfiguration);
 
-/// <summary>Compile-time driver catalogue. It stores stable IDs, capabilities, schemas, and factories.</summary>
+/// <summary>维护驱动能力、会话和宿主交互实现的注册与解析，供运行时按设备或通道配置选取能力。 原有设计说明：Compile-time driver catalogue. It stores stable IDs, capabilities, schemas, and factories.</summary>
 public sealed class DriverRegistry : IDriverRegistry
 {
     private readonly object _sync = new();

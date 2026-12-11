@@ -1,3 +1,4 @@
+// 业务说明：本 Web API 模块处理发送通道的数据路由、排队与协议投递的 HTTP 边界，校验请求和访问权限后调用应用业务并返回稳定契约。
 using EdgeGateway.Domain.Channels;
 using System.ComponentModel.DataAnnotations;
 
@@ -92,6 +93,9 @@ public class CreateChannelRequest : IValidatableObject
     [Range(0, 100)]
     public int MaxRetries { get; set; } = 10;
 
+    /// <summary>
+    /// 校验发送通道协议、目标地址和运行模式等业务参数。
+    /// </summary>
     public IEnumerable<ValidationResult> Validate(ValidationContext validationContext)
     {
         if (!EnableOfflineStorage)

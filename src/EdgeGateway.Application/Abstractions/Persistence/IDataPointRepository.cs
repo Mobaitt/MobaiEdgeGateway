@@ -1,3 +1,4 @@
+// 业务说明：本契约模块声明点位配置、实时值、诊断与控制所依赖的接口边界，使应用业务不直接依赖具体协议或存储实现。
 using EdgeGateway.Domain.DataPoints;
 
 namespace EdgeGateway.Application.Abstractions.Persistence;

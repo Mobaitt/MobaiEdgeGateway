@@ -1,9 +1,13 @@
+// 业务说明：本持久化模块将网关版本发布、签名校验与远程升级映射到 SQLite 数据，负责查询、事务、迁移或恢复，不改变领域业务语义。
 using EdgeGateway.Application.Abstractions.Persistence;
 using EdgeGateway.Domain.Gateways;
 using EdgeGateway.Infrastructure.Persistence.Sqlite;
 using Microsoft.EntityFrameworkCore;
 
 namespace EdgeGateway.Infrastructure.Persistence.Repositories;
+/// <summary>
+/// 实现网关版本发布、签名校验与远程升级的持久化查询与更新，供应用层按业务边界访问数据。
+/// </summary>
 
 public sealed class GatewayUpdateRepository(GatewayDbContext db) : IGatewayUpdateRepository
 {

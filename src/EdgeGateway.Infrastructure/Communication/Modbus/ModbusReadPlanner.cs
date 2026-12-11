@@ -1,9 +1,10 @@
+// 业务说明：本通信适配模块负责Modbus 点位地址、寄存器读写与设备连接的协议交互，把设备或目标端的数据格式转换为网关统一契约。
 using EdgeGateway.Domain.DataPoints;
 using EdgeGateway.Domain.Modbus;
 
 namespace EdgeGateway.Infrastructure.Communication.Modbus;
 
-/// <summary>Builds cached Modbus device/function groups and protocol-limited contiguous address ranges.</summary>
+/// <summary>按设备、从站和功能码合并可连续读取的点位地址，减少报文数量并遵守协议读取上限。</summary>
 public sealed class ModbusReadPlanner
 {
     public const int MaxRegisterReadCount = 125;
@@ -84,7 +85,13 @@ public sealed class ModbusReadPlanner
 
     private static ushort ParseAddress(string address) => ModbusAddress.Parse(address).Offset;
 }
+/// <summary>
+/// 将可连续读取的 Modbus 点位合并为一组请求，减少设备通信次数。
+/// </summary>
 
 public sealed record ModbusReadGroup(byte SlaveId, int FunctionCode, List<DataPoint> Points);
+/// <summary>
+/// 表示一次 Modbus 连续读取请求覆盖的起始偏移和寄存器数量。
+/// </summary>
 
 public sealed record ModbusAddressRange(ushort StartAddress, int Count, List<DataPoint> Points);

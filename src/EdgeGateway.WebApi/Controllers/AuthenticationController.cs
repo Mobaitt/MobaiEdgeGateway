@@ -1,3 +1,4 @@
+// 业务说明：本控制器负责用户登录、会话查询、注销和防跨站令牌接口。
 using System.Security.Claims;
 using EdgeGateway.WebApi.Contracts.Common;
 using EdgeGateway.WebApi.Security;
@@ -9,11 +10,17 @@ using Microsoft.AspNetCore.RateLimiting;
 
 namespace EdgeGateway.WebApi.Controllers;
 
+/// <summary>
+/// 本控制器负责用户登录、会话查询、注销和防跨站令牌接口。
+/// </summary>
 [ApiController]
 [Route("api/auth")]
 public sealed class AuthenticationController(
     ILogger<AuthenticationController> logger) : ControllerBase
 {
+    /// <summary>
+    /// 为登录及其他受保护请求生成跨站请求伪造校验令牌。
+    /// </summary>
     [AllowAnonymous]
     [HttpGet("csrf")]
     public IActionResult GetCsrfToken([FromServices] Microsoft.AspNetCore.Antiforgery.IAntiforgery antiforgery)
@@ -22,6 +29,9 @@ public sealed class AuthenticationController(
         return Ok(new { requestToken = tokens.RequestToken });
     }
 
+    /// <summary>
+    /// 校验用户名和密码，通过后建立认证会话并返回用户权限。
+    /// </summary>
     [AllowAnonymous]
     [EnableRateLimiting("auth-login")]
     [HttpPost("login")]
@@ -53,12 +63,18 @@ public sealed class AuthenticationController(
         return Ok(new AuthenticatedUserResponse(user.Username, user.Permissions));
     }
 
+    /// <summary>
+    /// 返回当前认证会话对应的用户身份和权限。
+    /// </summary>
     [Authorize]
     [HttpGet("me")]
     public IActionResult GetCurrentUser() => Ok(new AuthenticatedUserResponse(
         User.Identity?.Name ?? string.Empty,
         User.FindAll(GatewayPermissions.PermissionClaim).Select(claim => claim.Value).Distinct().ToArray()));
 
+    /// <summary>
+    /// 注销当前认证会话并清理相关身份凭据。
+    /// </summary>
     [Authorize]
     [HttpPost("logout")]
     public async Task<IActionResult> Logout()

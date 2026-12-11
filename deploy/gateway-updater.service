@@ -1,18 +1,22 @@
 [Unit]
+# 等待网络和 Docker 就绪后再启动网关升级代理。
 Description=Mobai Edge Gateway signed update agent
 After=network-online.target docker.service
 Wants=network-online.target
 Requires=docker.service
 
 [Service]
+# 使用专用低权限账号运行代理，并通过受限目录和内核策略缩小故障影响范围。
 Type=simple
 User=mobai-gateway-updater
 SupplementaryGroups=docker
 WorkingDirectory=/opt/mobai-edge-gateway-updater
 ExecStart=/usr/bin/dotnet /opt/mobai-edge-gateway-updater/EdgeGateway.Updater.dll --config /etc/mobai-edge-gateway/updater.json
 Restart=always
+# 更新失败或服务异常退出后等待一段时间再重启，避免快速重启循环。
 RestartSec=10
 TimeoutStopSec=30
+# 限制代理对宿主文件系统和内核的访问；仅开放部署脚本和 Docker 所需权限。
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
@@ -24,4 +28,5 @@ RestrictSUIDSGID=true
 LockPersonality=true
 
 [Install]
+# 将升级代理纳入服务器默认启动目标，重启后自动恢复轮询。
 WantedBy=multi-user.target

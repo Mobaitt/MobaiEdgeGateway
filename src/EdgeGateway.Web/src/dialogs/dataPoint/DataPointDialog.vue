@@ -78,6 +78,7 @@
 </template>
 
 <script setup lang="ts">
+// 业务说明：本模块负责点位配置、Modbus 地址解析、诊断和控制，保持前端交互与网关业务契约一致。
 import { ref, computed, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import { nameToCode } from '@/utils/codeGenerate'

@@ -1,8 +1,12 @@
+// 业务说明：本测试模块围绕设备采集、数据处理与实时快照验证正常流程、异常处理和生命周期边界，确保问题能以自动化场景稳定复现。
 using EdgeGateway.Application.Abstractions.Collection;
+using EdgeGateway.Application.Abstractions.Persistence;
 using EdgeGateway.Application.Abstractions.Sending;
+using EdgeGateway.Application.Abstractions.Rules;
 using EdgeGateway.Application.Collection;
 using EdgeGateway.Application.Collection.Models;
 using EdgeGateway.Application.Configuration;
+using EdgeGateway.Application.Rules.Models;
 using EdgeGateway.Application.Sending.Models;
 using EdgeGateway.Runtime.Collection;
 using EdgeGateway.Domain.Channels;
@@ -14,14 +18,91 @@ using System.Net;
 using System.Net.Sockets;
 using System.Reflection;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Xunit;
 
 namespace EdgeGateway.Tests;
+/// <summary>
+/// 验证设备采集、数据处理与实时快照的关键业务行为，重点覆盖输入边界、失败恢复和并发时的结果一致性。
+/// </summary>
 
 public class CollectionReliabilityTests
 {
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task GatewayShutdown_FinalSnapshotIsClearedOnlyAfterChannelAcceptance(bool acceptsSnapshot)
+    {
+        var store = new FinalSnapshotReliableStore(acceptsSnapshot);
+        var sender = new RecordingSend();
+        await using var context = await GatewayTestContext.CreateAsync(services =>
+        {
+            services.AddSingleton<IReliableMessageStore>(store);
+            services.AddSingleton(sender);
+        });
+        var point = await context.AddPointAsync();
+        context.Services.GetRequiredService<SendStrategyRegistry>().Register<RecordingSend>(SendProtocol.LocalFile);
+        var channel = new Channel
+        {
+            Code = "final-snapshot",
+            Name = "Final snapshot",
+            Protocol = SendProtocol.LocalFile,
+            Endpoint = "unused",
+            IsEnabled = true,
+            EnableOfflineStorage = true
+        };
+        context.Db.Channels.Add(channel);
+        await context.Db.SaveChangesAsync();
+        context.Db.ChannelDataPointMappings.Add(new ChannelDataPointMapping { ChannelId = channel.Id, DataPointId = point.Id, IsEnabled = true });
+        await context.Db.SaveChangesAsync();
+        await context.Sender.InitializeChannelsAsync();
+        await context.Collection.OverrideDataPointValueAsync(point, (short)23, point.Device!.Code);
+
+        if (acceptsSnapshot)
+            await context.Collection.StopAggregatorAsync(flushFinalSnapshot: true);
+        else
+            await Assert.ThrowsAsync<InvalidOperationException>(() => context.Collection.StopAggregatorAsync(flushFinalSnapshot: true));
+
+        Assert.Equal(acceptsSnapshot, context.Collection.GetDeviceSnapshotData(point.DeviceId).Count == 0);
+        Assert.Equal(acceptsSnapshot ? 1 : 0, store.Messages.Count);
+    }
+
+    [Fact]
+    public async Task SlowRules_DoNotAffectCommunicationSuccess()
+    {
+        var rules = new BlockingFirstRuleEngine();
+        var strategy = new ContinuousCollectionStrategy();
+        await using var context = await GatewayTestContext.CreateAsync(services =>
+        {
+            services.RemoveAll<IRuleEngine>();
+            services.AddSingleton<IRuleEngine>(rules);
+            services.AddSingleton(strategy);
+        });
+        var point = await context.AddPointAsync();
+        point.Device!.PollingIntervalMs = 25;
+        await context.Db.SaveChangesAsync();
+        context.Services.GetRequiredService<CollectionStrategyRegistry>().Register<ContinuousCollectionStrategy>(CollectionProtocol.Simulator);
+
+        await context.Collection.StartDeviceTaskByIdAsync(point.DeviceId);
+        try
+        {
+            await rules.FirstExecutionStarted.Task.WaitAsync(TimeSpan.FromSeconds(3));
+            await strategy.SecondReadCompleted.Task.WaitAsync(TimeSpan.FromSeconds(3));
+
+            var runtime = context.Collection.GetDeviceRuntimeStatus(point.DeviceId);
+            Assert.NotNull(runtime.LastReadAt);
+            Assert.Null(runtime.LastFailureAt);
+            Assert.Equal(0, runtime.ConsecutiveReadFailures);
+        }
+        finally
+        {
+            rules.ReleaseFirstExecution.TrySetResult();
+            await context.Collection.StopDeviceAsync(point.DeviceId);
+        }
+    }
+
     [Theory]
     [InlineData(false, false)]
     [InlineData(false, true)]
@@ -118,12 +199,94 @@ public class CollectionReliabilityTests
         Assert.DoesNotContain(dependencies, name => name.Contains("Infrastructure") || name.Contains("EntityFrameworkCore") || name.Contains("Sqlite") || name.Contains("NModbus") || name.Contains("Newtonsoft"));
     }
 
+    /// <summary>为规则处理背压测试阻塞首条样本，模拟业务规则耗时而不影响驱动读操作。</summary>
+    private sealed class BlockingFirstRuleEngine : IRuleEngine
+    {
+        private int _executionCount;
+        public TaskCompletionSource FirstExecutionStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource ReleaseFirstExecution { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public void SetDataSnapshotGetter(Func<string, object?> getDataSnapshot) { }
+        public Task<int?> GetReadTimeoutMsAsync(int deviceId, IReadOnlyCollection<int> dataPointIds) => Task.FromResult<int?>(null);
+        public async Task<RuleExecutionResult> ExecuteRulesAsync(CollectedData data, CancellationToken cancellationToken = default)
+        {
+            if (Interlocked.Increment(ref _executionCount) == 1)
+            {
+                FirstExecutionStarted.TrySetResult();
+                await ReleaseFirstExecution.Task.WaitAsync(cancellationToken);
+            }
+            return RuleExecutionResult.Ok(data.Value);
+        }
+        public Task<List<RuleExecutionResult>> ExecuteRulesBatchAsync(IEnumerable<CollectedData> dataList, CancellationToken cancellationToken = default) =>
+            Task.FromResult(dataList.Select(data => RuleExecutionResult.Ok(data.Value)).ToList());
+        public Task LoadRulesCacheAsync() => Task.CompletedTask;
+        public Task RefreshRulesCacheAsync() => Task.CompletedTask;
+        public void InvalidateDataPointRulesCache(int dataPointId) { }
+        public void InvalidateDeviceRulesCache(int deviceId) { }
+    }
+
+    /// <summary>持续返回正常设备采样，并以屏障暴露第二轮通信完成时点。</summary>
+    private sealed class ContinuousCollectionStrategy : ICollectionStrategy
+    {
+        private int _readCount;
+        public string ProtocolName => "Simulator";
+        public bool IsConnected => true;
+        public TaskCompletionSource SecondReadCompleted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public Task ConnectAsync(Device device, CancellationToken cancellationToken = default) => Task.CompletedTask;
+        public Task DisconnectAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
+        public Task<object?> WriteAsync(DataPoint point, object? value, CancellationToken cancellationToken = default) => Task.FromResult(value);
+        public async Task ReadAsync(IEnumerable<DataPoint> points, Func<CollectedData, Task> callback, CancellationToken cancellationToken = default)
+        {
+            var read = Interlocked.Increment(ref _readCount);
+            foreach (var point in points)
+                await callback(new CollectedData
+                {
+                    DataPointId = point.Id,
+                    DeviceId = point.DeviceId,
+                    Tag = point.Tag,
+                    Value = (short)read,
+                    Quality = DataQuality.Good,
+                    Timestamp = DateTime.UtcNow
+                });
+            if (read >= 2)
+                SecondReadCompleted.TrySetResult();
+        }
+    }
+
+    /// <summary>控制最终快照持久化是否被接受，并保留已提交消息供停机边界断言。</summary>
+    private sealed class FinalSnapshotReliableStore(bool accepts) : IReliableMessageStore
+    {
+        private readonly List<ReliableQueueMessage> _messages = [];
+        public IReadOnlyList<ReliableQueueMessage> Messages => _messages.ToArray();
+        public Task InitializeAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
+        public Task<bool> EnqueueAsync(ReliableQueueMessage message, long maxStorageBytes, TimeSpan terminalRetention, CancellationToken cancellationToken = default)
+        {
+            if (accepts)
+                _messages.Add(message);
+            return Task.FromResult(accepts);
+        }
+        public Task<ReliableQueueMessage?> ClaimNextAsync(int channelId, DateTimeOffset now, DateTimeOffset leaseUntil, int maxRetries, CancellationToken cancellationToken = default) => Task.FromResult<ReliableQueueMessage?>(null);
+        public Task MarkAcknowledgedAsync(string messageId, DateTimeOffset acknowledgedAt, CancellationToken cancellationToken = default) => Task.CompletedTask;
+        public Task MarkExpiredAsync(string messageId, string reason, CancellationToken cancellationToken = default) => Task.CompletedTask;
+        public Task ScheduleRetryAsync(string messageId, int retryCount, int maxRetries, DateTimeOffset nextRetryAt, string error, CancellationToken cancellationToken = default) => Task.CompletedTask;
+        public Task ExpireChannelAsync(int channelId, string reason, CancellationToken cancellationToken = default) => Task.CompletedTask;
+        public Task CleanupAsync(DateTimeOffset now, TimeSpan terminalRetention, CancellationToken cancellationToken = default) => Task.CompletedTask;
+        public Task<ReliableQueueStatistics> GetStatisticsAsync(CancellationToken cancellationToken = default) =>
+            Task.FromResult(new ReliableQueueStatistics(_messages.Count, 0, 0, 0, 0));
+        public Task CheckpointAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
+    }
+/// <summary>
+/// 为设备采集、数据处理与实时快照场景提供测试夹具或替身，帮助验证边界行为而不依赖真实设备。
+/// </summary>
+
     public sealed class ManualTimeProvider : TimeProvider
     {
         private DateTimeOffset _now = DateTimeOffset.UtcNow;
         public override DateTimeOffset GetUtcNow() => _now;
         public void Advance(TimeSpan duration) => _now += duration;
     }
+/// <summary>
+/// 为设备采集、数据处理与实时快照场景提供测试夹具或替身，帮助验证边界行为而不依赖真实设备。
+/// </summary>
 
     public sealed class RecordingSend : ISendStrategy
     {
@@ -140,6 +303,9 @@ public class CollectionReliabilityTests
         }
         public Task DisposeAsync() => Task.CompletedTask;
     }
+/// <summary>
+/// 为设备采集、数据处理与实时快照场景提供测试夹具或替身，帮助验证边界行为而不依赖真实设备。
+/// </summary>
 
     public sealed class FailingAfterFirstRead : ICollectionStrategy
     {

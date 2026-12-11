@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 
+# 业务说明：部署网关容器并保护本地配置数据库；新版本未通过就绪检查时自动回滚。
 set -Eeuo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
@@ -58,10 +59,12 @@ if ! [[ "$HEALTH_TIMEOUT_SECONDS" =~ ^[0-9]+$ ]] || (( HEALTH_TIMEOUT_SECONDS < 
   exit 2
 fi
 
+# 判断容器是否存在，用于区分首次部署、升级和恢复流程。
 container_exists() {
   docker container inspect "$1" >/dev/null 2>&1
 }
 
+# 等待网关就绪端点通过，避免仅凭容器进程存活就切换正式版本。
 wait_for_healthy() {
   local name="$1"
   local timeout_seconds="$2"
@@ -86,6 +89,7 @@ wait_for_healthy() {
   return 1
 }
 
+# 清理未就绪的新版本并恢复上一容器；恢复后重新验证就绪状态。
 restore_previous() {
   if container_exists "$CONTAINER_NAME"; then
     docker container rm --force "$CONTAINER_NAME" >/dev/null || return 1
@@ -101,12 +105,14 @@ restore_previous() {
   return 0
 }
 
+# 本地构建和签名镜像部署都依赖 Docker Engine 作为容器运行时。
 if ! command -v docker >/dev/null 2>&1; then
   echo "错误：未找到 Docker，请先安装并启动 Docker。" >&2
   exit 1
 fi
 docker version --format '{{.Server.Version}}'
 
+# 显式回滚只恢复已保留容器，不构建或拉取新镜像。
 if [[ "$ROLLBACK" == "true" ]]; then
   container_exists "$PREVIOUS_CONTAINER_NAME" || {
     echo "错误：没有可回滚的容器：$PREVIOUS_CONTAINER_NAME" >&2
@@ -121,6 +127,7 @@ if [[ "$ROLLBACK" == "true" ]]; then
 fi
 
 BUILD_ID="$(date -u +%Y%m%d%H%M%S)"
+# 远程发布必须使用签名清单固定的 digest，避免标签在部署期间指向不同内容。
 if [[ -n "$REMOTE_IMAGE" ]]; then
   IMAGE_TAG="$REMOTE_IMAGE"
   COMMIT="${REMOTE_IMAGE##*@}"
@@ -136,6 +143,7 @@ if [[ -n "$REMOTE_IMAGE" ]]; then
       exit 0
     fi
   fi
+# 本地发布先确认代码无未提交修改，再按提交号构建不可变镜像。
 else
   if ! command -v git >/dev/null 2>&1; then
     echo "错误：未找到 Git，请先安装 Git。" >&2
@@ -164,6 +172,7 @@ else
   docker "${BUILD_ARGS[@]}"
 fi
 
+# 记录容器切换进度，退出陷阱据此判断是否需要自动回滚。
 old_container_stopped=false
 old_container_moved=false
 new_container_started=false

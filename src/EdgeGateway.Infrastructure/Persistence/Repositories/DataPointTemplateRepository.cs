@@ -1,3 +1,4 @@
+// 业务说明：本持久化模块将点位模板的定义、应用与维护映射到 SQLite 数据，负责查询、事务、迁移或恢复，不改变领域业务语义。
 using EdgeGateway.Application.Abstractions.Persistence;
 using EdgeGateway.Domain.DataPoints;
 using EdgeGateway.Domain.Devices;
@@ -5,6 +6,9 @@ using EdgeGateway.Infrastructure.Persistence.Sqlite;
 using Microsoft.EntityFrameworkCore;
 
 namespace EdgeGateway.Infrastructure.Persistence.Repositories;
+/// <summary>
+/// 实现点位模板的定义、应用与维护的持久化查询与更新，供应用层按业务边界访问数据。
+/// </summary>
 
 public sealed class DataPointTemplateRepository(GatewayDbContext db) : IDataPointTemplateRepository
 {

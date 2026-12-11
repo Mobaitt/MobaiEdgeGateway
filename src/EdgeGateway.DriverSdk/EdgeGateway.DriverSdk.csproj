@@ -1,3 +1,4 @@
+<!-- 业务说明：发布驱动插件与网关宿主之间稳定的采集、浏览、写入和能力声明契约。 -->
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <TargetFramework>net10.0</TargetFramework>

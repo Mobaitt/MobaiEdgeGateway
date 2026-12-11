@@ -1,3 +1,4 @@
+// 业务说明：本测试模块围绕发送通道的数据路由、排队与协议投递验证正常流程、异常处理和生命周期边界，确保问题能以自动化场景稳定复现。
 using EdgeGateway.Application.Abstractions.Sending;
 using EdgeGateway.Application.Collection.Models;
 using EdgeGateway.Application.Sending.Models;
@@ -9,6 +10,9 @@ using Microsoft.Extensions.DependencyInjection;
 using Xunit;
 
 namespace EdgeGateway.Tests;
+/// <summary>
+/// 验证发送通道的数据路由、排队与协议投递的关键业务行为，重点覆盖输入边界、失败恢复和并发时的结果一致性。
+/// </summary>
 
 public class ChannelLifecycleTests
 {
@@ -91,6 +95,53 @@ public class ChannelLifecycleTests
         Assert.Equal(1, recording.SendCount);
     }
 
+    [Fact]
+    public async Task SlowHttpInitialization_DoesNotBlockMqttIngress()
+    {
+        var fast = new FastIngressStrategy();
+        var slow = new SlowInitializationStrategy();
+        await using var context = await GatewayTestContext.CreateAsync(services =>
+        {
+            services.AddSingleton(fast);
+            services.AddSingleton(slow);
+        });
+        context.Services.GetRequiredService<SendStrategyRegistry>()
+            .Register<FastIngressStrategy>(SendProtocol.Mqtt)
+            .Register<SlowInitializationStrategy>(SendProtocol.Http);
+
+        var point = await context.AddPointAsync();
+        var fastChannel = new Channel { Code = "fast-ingress", Name = "Fast ingress", Protocol = SendProtocol.Mqtt, IsEnabled = true };
+        var slowChannel = new Channel { Code = "slow-http", Name = "Slow HTTP", Protocol = SendProtocol.Http, IsEnabled = false };
+        context.Db.Channels.AddRange(fastChannel, slowChannel);
+        await context.Db.SaveChangesAsync();
+        context.Db.ChannelDataPointMappings.AddRange(
+            new ChannelDataPointMapping { ChannelId = fastChannel.Id, DataPointId = point.Id, IsEnabled = true },
+            new ChannelDataPointMapping { ChannelId = slowChannel.Id, DataPointId = point.Id, IsEnabled = true });
+        await context.Db.SaveChangesAsync();
+        await context.Sender.InitializeChannelsAsync();
+
+        try
+        {
+            slowChannel.IsEnabled = true;
+            await context.Db.SaveChangesAsync();
+            await context.Sender.RefreshChannelsCacheForceAsync();
+
+            var snapshot = new CollectedData { DataPointId = point.Id, Tag = point.Tag, Value = 8, Quality = DataQuality.Good };
+            var first = await context.Sender.DispatchWithResultAsync([snapshot]).WaitAsync(TimeSpan.FromSeconds(2));
+            Assert.Contains(first, result => result.Status == IngressStatus.Accepted);
+            await slow.InitializeStarted.Task.WaitAsync(TimeSpan.FromSeconds(2));
+            await fast.SendStarted.Task.WaitAsync(TimeSpan.FromSeconds(2));
+
+            var second = await context.Sender.DispatchWithResultAsync([snapshot]).WaitAsync(TimeSpan.FromSeconds(2));
+            Assert.Contains(second, result => result.Status == IngressStatus.Accepted);
+            Assert.False(slow.ReleaseInitialize.Task.IsCompleted);
+        }
+        finally
+        {
+            slow.ReleaseInitialize.TrySetResult();
+        }
+    }
+
     private static async Task<(Channel, CollectedData)> AddChannelAsync(GatewayTestContext context, SendProtocol protocol)
     {
         var point = await context.AddPointAsync();
@@ -141,6 +192,9 @@ public class ChannelLifecycleTests
         }
         Assert.True(predicate(), "Timed out waiting for the channel worker.");
     }
+/// <summary>
+/// 按配置协议完成发送通道的数据路由、排队与协议投递交互，并将外部通信结果转换为网关统一业务结果。
+/// </summary>
 
     public sealed class RecordingStrategy : ISendStrategy
     {
@@ -162,5 +216,35 @@ public class ChannelLifecycleTests
             return SendResult.Success(package.DataList.Count());
         }
         public Task DisposeAsync() { Disposed = true; return Task.CompletedTask; }
+    }
+
+    /// <summary>记录快速 MQTT 通道已启动发送，用于确认 HTTP 初始化期间其他通道仍然接收数据。</summary>
+    public sealed class FastIngressStrategy : ISendStrategy
+    {
+        public TaskCompletionSource SendStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public string ProtocolName => "Mqtt";
+        public Task InitializeAsync(Channel channel, CancellationToken cancellationToken = default) => Task.CompletedTask;
+        public Task<SendResult> SendAsync(SendPackage package, CancellationToken cancellationToken = default)
+        {
+            SendStarted.TrySetResult();
+            return Task.FromResult(SendResult.Success(package.DataList.Count()));
+        }
+        public Task DisposeAsync() => Task.CompletedTask;
+    }
+
+    /// <summary>以可控屏障模拟迟迟未完成的 HTTP 初始化过程。</summary>
+    public sealed class SlowInitializationStrategy : ISendStrategy
+    {
+        public TaskCompletionSource InitializeStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource ReleaseInitialize { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public string ProtocolName => "Http";
+        public async Task InitializeAsync(Channel channel, CancellationToken cancellationToken = default)
+        {
+            InitializeStarted.TrySetResult();
+            await ReleaseInitialize.Task.WaitAsync(cancellationToken);
+        }
+        public Task<SendResult> SendAsync(SendPackage package, CancellationToken cancellationToken = default) =>
+            Task.FromResult(SendResult.Success(package.DataList.Count()));
+        public Task DisposeAsync() => Task.CompletedTask;
     }
 }

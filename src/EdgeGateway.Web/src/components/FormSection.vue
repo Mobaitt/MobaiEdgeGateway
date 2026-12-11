@@ -12,6 +12,7 @@
 </template>
 
 <script setup lang="ts">
+// 业务说明：本模块负责管理页面共用的展示与表单交互，保持前端交互与网关业务契约一致。
 defineProps<{
   title?: string
   icon?: string

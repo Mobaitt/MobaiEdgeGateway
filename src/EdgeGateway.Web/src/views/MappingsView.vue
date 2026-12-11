@@ -116,6 +116,7 @@
 </template>
 
 <script setup lang="ts">
+// 业务说明：本模块负责发送通道与点位的绑定关系，保持前端交互与网关业务契约一致。
 import {computed, onMounted, ref} from 'vue'
 import {useRoute, useRouter} from 'vue-router'
 import {ElMessage, ElMessageBox} from 'element-plus'

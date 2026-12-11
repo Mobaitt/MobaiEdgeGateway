@@ -1,3 +1,4 @@
+// 业务说明：本通信适配模块负责设备采集、数据处理与实时快照的协议交互，把设备或目标端的数据格式转换为网关统一契约。
 using EdgeGateway.Application.Abstractions.Collection;
 using EdgeGateway.Application.Abstractions.Drivers;
 using EdgeGateway.Domain.Devices;
@@ -8,6 +9,7 @@ using Microsoft.Extensions.Logging;
 namespace EdgeGateway.Infrastructure.Communication;
 
 /// <summary>
+/// 维护设备数据采集、处理和快照实现的注册与解析，供运行时按设备或通道配置选取能力。
 /// Holds only short-lived, reference-counted strategy instances. Driver IDs, capabilities,
 /// schemas, and implementation factories belong to <see cref="DriverRegistry"/>.
 /// </summary>
@@ -135,6 +137,9 @@ public sealed class CollectionStrategyRegistry : ICollectionStrategyRegistry
             }
         }
     }
+/// <summary>
+/// 缓存按设备协议和采集模式选出的采集策略，供运行期快速复用。
+/// </summary>
 
     private sealed class StrategyEntry(
         CollectionProtocol protocol,

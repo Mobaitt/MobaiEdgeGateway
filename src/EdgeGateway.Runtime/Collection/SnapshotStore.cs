@@ -1,9 +1,11 @@
+// 业务说明：本运行时模块负责设备采集、数据处理与实时快照的调度和状态维护，协调异步任务并保证配置变更与设备生命周期一致。
 using System.Collections.Concurrent;
 using EdgeGateway.Application.Collection.Models;
 
 namespace EdgeGateway.Runtime.Collection;
 
 /// <summary>
+/// 维护设备数据采集、处理和快照状态的读取、更新和清理，确保数据生命周期与设备运行状态一致。
 /// Stores the last accepted sample for sending and the last observed sample for the UI.
 /// The shared synchronization root also coordinates snapshot publication with configuration versions.
 /// </summary>
@@ -25,6 +27,9 @@ internal sealed class SnapshotStore
         get { lock (SyncRoot) return _sendable.Count; }
     }
 
+    /// <summary>
+    /// 按点位编码读取最近一次发布的实时值。
+    /// </summary>
     public object? GetValueByTag(string tag, TimeSpan expiration, DateTime now)
     {
         lock (SyncRoot)
@@ -40,12 +45,18 @@ internal sealed class SnapshotStore
         }
     }
 
+    /// <summary>
+    /// 筛选当前有效且允许发送的实时点位快照。
+    /// </summary>
     public IReadOnlyList<TimestampedData> GetSendableSnapshots()
     {
         lock (SyncRoot)
             return _sendable.Values.ToArray();
     }
 
+    /// <summary>
+    /// 读取指定设备当前保存的全部实时点位快照。
+    /// </summary>
     public IReadOnlyList<TimestampedData> GetDeviceSnapshots(int deviceId, bool includeRejected = false)
     {
         lock (SyncRoot)
@@ -55,6 +66,9 @@ internal sealed class SnapshotStore
         }
     }
 
+    /// <summary>
+    /// 写入点位最新快照并通知订阅该实时数据的消费者。
+    /// </summary>
     public void Publish(CollectedData data, DateTime lastUpdateTime)
     {
         lock (SyncRoot)
@@ -70,6 +84,9 @@ internal sealed class SnapshotStore
         }
     }
 
+    /// <summary>
+    /// 发布实时点位快照并记录对应的观测信息。
+    /// </summary>
     public void PublishObserved(CollectedData data, DateTime lastUpdateTime)
     {
         lock (SyncRoot)
@@ -82,6 +99,9 @@ internal sealed class SnapshotStore
         }
     }
 
+    /// <summary>
+    /// 清除指定设备的实时快照，避免停用或删除后继续对外提供旧值。
+    /// </summary>
     public int ClearDevice(int deviceId)
     {
         lock (SyncRoot)
@@ -105,6 +125,22 @@ internal sealed class SnapshotStore
         }
     }
 
+    /// <summary>网关完成最终发送后清除所有设备快照，避免关闭期间遗留过期数据。</summary>
+    public int ClearAll()
+    {
+        lock (SyncRoot)
+        {
+            var count = _sendable.Count;
+            _sendable.Clear();
+            _observed.Clear();
+            _tagIndex.Clear();
+            return count;
+        }
+    }
+
+    /// <summary>
+    /// 从实时快照中移除指定点位，响应点位删除或解绑操作。
+    /// </summary>
     public void RemoveDataPoint(int dataPointId)
     {
         lock (SyncRoot)

@@ -1,3 +1,4 @@
+// 业务说明：本升级代理负责向协调服务领取网关升级任务，验证发布签名后调用受控部署流程并回报结果。
 using System.Diagnostics;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
@@ -6,9 +7,11 @@ using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 
+// 支持由 systemd 或 Windows 计划任务指定独立配置文件，避免把代理凭据写入命令行参数。
 if (args is ["--config", var configPath])
     Environment.SetEnvironmentVariable("GatewayUpdater__ConfigPath", configPath);
 
+// 一个网关身份只允许一个升级代理实例运行，避免重复领取任务或并发切换容器。
 var options = UpdaterOptions.Load();
 using var instanceLock = UpdaterInstanceLock.Acquire(options.GatewayId);
 using var cancellation = new CancellationTokenSource();
@@ -18,11 +21,13 @@ Console.CancelKeyPress += (_, eventArgs) =>
     cancellation.Cancel();
 };
 
+// 使用当前网关专属令牌访问协调服务；部署命令使用独立超时，避免网络请求时限与升级时限混淆。
 using var httpClient = new HttpClient { Timeout = TimeSpan.FromSeconds(30) };
 httpClient.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", options.AgentToken);
 var agent = new GatewayUpdateAgent(httpClient, options);
 
 Console.WriteLine($"网关更新代理已启动：{options.GatewayId}，轮询间隔 {options.PollIntervalSeconds} 秒。");
+// 每轮只领取并执行协调服务分配给本网关的任务；失败时保留代理进程并在下一轮重试。
 while (!cancellation.IsCancellationRequested)
 {
     try
@@ -49,18 +54,32 @@ while (!cancellation.IsCancellationRequested)
 }
 
 Console.WriteLine("网关更新代理已停止。");
+/// <summary>
+/// 声明网关版本发布、签名校验与远程升级运行所需的配置项，并集中表达默认值及其业务用途。
+/// </summary>
 
 internal sealed class UpdaterOptions
 {
+    /// <summary>领取本网关升级任务并回报部署结果的协调中心地址。</summary>
     public required Uri CoordinatorUrl { get; init; }
+    /// <summary>中心登记的唯一网关 ID，限制代理只能领取发给本机的任务。</summary>
     public required string GatewayId { get; init; }
+    /// <summary>当前网关专属的代理令牌，用于向中心证明设备身份。</summary>
     public required string AgentToken { get; init; }
+    /// <summary>按 KeyId 索引的可信发布公钥，代理使用这些密钥验证清单签名。</summary>
     public required IReadOnlyDictionary<string, string> SigningPublicKeys { get; init; }
+    /// <summary>允许拉取升级镜像的容器注册表域名白名单。</summary>
     public required HashSet<string> AllowedRegistries { get; init; }
+    /// <summary>本机执行镜像备份、切换、健康检查和回滚的部署脚本。</summary>
     public required string DeploymentScriptPath { get; init; }
+    /// <summary>代理连续轮询中心任务的间隔。</summary>
     public int PollIntervalSeconds { get; init; }
+    /// <summary>单次部署脚本的最长运行时间，超时后按部署失败流程回报。</summary>
     public int CommandTimeoutSeconds { get; init; }
 
+    /// <summary>
+    /// 从指定配置来源读取并校验升级代理运行参数。
+    /// </summary>
     public static UpdaterOptions Load()
     {
         var configPath = Environment.GetEnvironmentVariable("GatewayUpdater__ConfigPath");
@@ -169,6 +188,9 @@ internal sealed class UpdaterOptions
     private static string ResolveConfiguredPath(string value, string? configPath) =>
         Path.GetFullPath(value, string.IsNullOrWhiteSpace(configPath) ? Environment.CurrentDirectory : Path.GetDirectoryName(Path.GetFullPath(configPath))!);
 }
+/// <summary>
+/// 作为独立更新进程轮询网关更新任务，并协调下载、校验与安装流程。
+/// </summary>
 
 internal sealed class GatewayUpdateAgent(HttpClient httpClient, UpdaterOptions options)
 {
@@ -177,6 +199,9 @@ internal sealed class GatewayUpdateAgent(HttpClient httpClient, UpdaterOptions o
         "^(?<registry>[a-z0-9][a-z0-9.-]*(?::[0-9]+)?)/[a-z0-9][a-z0-9._/-]*@sha256:(?<digest>[a-f0-9]{64})$",
         RegexOptions.CultureInvariant | RegexOptions.Compiled);
 
+    /// <summary>
+    /// 执行一轮升级任务轮询、下载校验和部署状态上报。
+    /// </summary>
     public async Task RunOnceAsync(CancellationToken cancellationToken)
     {
         var endpoint = new Uri(options.CoordinatorUrl.ToString().TrimEnd('/') + "/" + Uri.EscapeDataString(options.GatewayId));
@@ -409,23 +434,45 @@ internal sealed class GatewayUpdateAgent(HttpClient httpClient, UpdaterOptions o
     private static string Truncate(string value) =>
         value.Length <= 500 ? value.Trim() : value[..500].Trim();
 }
+/// <summary>
+/// 声明网关版本发布、签名校验与远程升级运行所需的配置项，并集中表达默认值及其业务用途。
+/// </summary>
 
 internal sealed class UpdaterFileConfiguration
 {
+    /// <summary>协调中心任务 API 地址；正式部署使用 HTTPS。</summary>
     public string? CoordinatorUrl { get; set; }
+    /// <summary>中心登记的网关身份标识。</summary>
     public string? GatewayId { get; set; }
+    /// <summary>该网关专属的代理认证令牌。</summary>
     public string? AgentToken { get; set; }
+    /// <summary>兼容单公钥配置时使用的密钥标识。</summary>
     public string? SigningKeyId { get; set; }
+    /// <summary>兼容单公钥配置时的 PEM 公钥文件路径。</summary>
     public string? SigningPublicKeyPath { get; set; }
+    /// <summary>多个发布密钥映射表，键为清单 KeyId，值为对应公钥文件路径。</summary>
     public Dictionary<string, string>? SigningKeys { get; set; }
+    /// <summary>可拉取升级镜像的注册表域名白名单。</summary>
     public string[]? AllowedRegistries { get; set; }
+    /// <summary>本机受控部署脚本路径。</summary>
     public string? DeploymentScriptPath { get; set; }
+    /// <summary>代理检查中心更新任务的周期秒数。</summary>
     public int? PollIntervalSeconds { get; set; }
+    /// <summary>单次部署命令允许执行的最长秒数。</summary>
     public int? CommandTimeoutSeconds { get; set; }
 }
+/// <summary>
+/// 定义网关版本发布、签名校验与远程升级操作的响应数据契约，向调用方呈现稳定且与内部实体解耦的结果。
+/// </summary>
 
 internal sealed record ApiResponse<T>(bool Success, string Message, T? Data);
+/// <summary>
+/// 封装控制面分配给网关的一次更新任务及其目标版本信息。
+/// </summary>
 internal sealed record GatewayUpdateEnvelope(string ReleaseId, string SignedPayloadBase64, string SignatureBase64, string Status);
+/// <summary>
+/// 定义参与签名校验的更新清单字段，确保下载内容与发布信息一致。
+/// </summary>
 internal sealed record GatewayUpdateManifestPayload(
     string SchemaVersion,
     string KeyId,
@@ -436,11 +483,23 @@ internal sealed record GatewayUpdateManifestPayload(
     string Digest,
     DateTimeOffset IssuedAtUtc,
     string ReleaseNotes);
+/// <summary>
+/// 定义网关版本发布、签名校验与远程升级操作的请求数据契约，承载业务所需输入并作为接口校验边界。
+/// </summary>
 internal sealed record GatewayUpdateStatusRequest(string Status, string? Message);
+/// <summary>
+/// 承载网关版本发布、签名校验与远程升级操作的结果及状态，使调用方能够区分成功、拒绝和可恢复失败。
+/// </summary>
 internal sealed record ProcessResult(int ExitCode, string Output);
+/// <summary>
+/// 通过进程级锁保证同一台网关只运行一个更新代理实例。
+/// </summary>
 
 internal static class UpdaterInstanceLock
 {
+    /// <summary>
+    /// 为当前网关获取独占升级代理锁，阻止并发执行部署任务。
+    /// </summary>
     public static FileStream Acquire(string gatewayId)
     {
         var gatewayHash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(gatewayId)));

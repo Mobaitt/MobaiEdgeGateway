@@ -1,3 +1,4 @@
+# 业务说明：pnpm 生成的依赖锁定清单，用于复现前端安装结果；请通过 pnpm 更新，不手工改动依赖版本。
 lockfileVersion: '9.0'
 
 settings:

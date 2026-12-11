@@ -1,3 +1,4 @@
+// 业务说明：本通信适配模块负责WebSocket 实时数据连接与发送的协议交互，把设备或目标端的数据格式转换为网关统一契约。
 using EdgeGateway.Application.Abstractions.Sending;
 using EdgeGateway.Application.Sending.Models;
 using EdgeGateway.Domain.Channels;

@@ -88,6 +88,7 @@
 </template>
 
 <script setup lang="ts">
+// 业务说明：本模块负责管理端主框架、导航和页面容器，保持前端交互与网关业务契约一致。
 import { ref, computed, onMounted, onUnmounted } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { getGatewayStatus } from '@/api/gateway'

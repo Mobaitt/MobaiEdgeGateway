@@ -1,3 +1,4 @@
+// 业务说明：本通信适配模块负责驱动插件的发现、隔离加载与运行的协议交互，把设备或目标端的数据格式转换为网关统一契约。
 using System.Collections.Concurrent;
 using System.Reflection;
 using System.Security.Cryptography;
@@ -10,7 +11,7 @@ using Microsoft.Extensions.Logging;
 
 namespace EdgeGateway.Infrastructure.Communication.Drivers.Plugins;
 
-/// <summary>Entry point for the isolated plugin worker process. Standard output is reserved for its JSON-lines protocol.</summary>
+/// <summary>负责驱动插件发现、隔离加载和运行相关能力，并保持网关内部接口和领域语义一致。 原有设计说明：Entry point for the isolated plugin worker process. Standard output is reserved for its JSON-lines protocol.</summary>
 public static class DriverPluginWorkerCommand
 {
     public static async Task<int> ExecuteAsync(string[] args)
@@ -65,6 +66,9 @@ public static class DriverPluginWorkerCommand
         await using var worker = new WorkerSession(factory, stdout);
         return await worker.RunAsync(Console.In).ConfigureAwait(false);
     }
+/// <summary>
+/// 维护与隔离插件工作进程的会话生命周期及其请求通信通道。
+/// </summary>
 
     private sealed class WorkerSession(IDriverFactory factory, StreamWriter output) : IAsyncDisposable
     {

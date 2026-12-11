@@ -1,3 +1,4 @@
+// 业务说明：定义管理列表的分页响应格式，让前端统一显示当前页、总页数和记录总量。
 namespace EdgeGateway.WebApi.Contracts.Common;
 
 /// <summary>

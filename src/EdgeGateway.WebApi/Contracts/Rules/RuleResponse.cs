@@ -1,3 +1,4 @@
+// 业务说明：本 Web API 模块处理点位数据规则的配置、校验与执行的 HTTP 边界，校验请求和访问权限后调用应用业务并返回稳定契约。
 using EdgeGateway.Application.Collection.Models;
 using EdgeGateway.Domain.Devices;
 using EdgeGateway.Domain.Rules;
@@ -54,6 +55,9 @@ public class RuleResponse
     /// <summary>最后更新时间</summary>
     public DateTime UpdatedAt { get; set; }
 
+    /// <summary>
+    /// 将数据处理规则领域对象映射为管理 API 返回模型。
+    /// </summary>
     public static RuleResponse FromEntity(DataPointRule rule)
     {
         return new RuleResponse

@@ -1,3 +1,4 @@
+// 业务说明：本通信适配模块负责驱动插件的发现、隔离加载与运行的协议交互，把设备或目标端的数据格式转换为网关统一契约。
 using System.IO.Compression;
 using System.Security.Cryptography;
 using System.Text;
@@ -5,10 +6,13 @@ using System.Text.Json;
 using System.Text.RegularExpressions;
 
 namespace EdgeGateway.Infrastructure.Communication.Drivers.Plugins;
+/// <summary>
+/// 承载驱动插件的发现、隔离加载与运行操作的结果及状态，使调用方能够区分成功、拒绝和可恢复失败。
+/// </summary>
 
 public sealed record DriverPluginInstallResult(string PluginDirectory, string ArchiveSha256, string DirectorySha256);
 
-/// <summary>Verifies a trusted archive hash and safely extracts a plugin package into its own directory.</summary>
+/// <summary>负责驱动插件发现、隔离加载和运行相关能力，并保持网关内部接口和领域语义一致。 原有设计说明：Verifies a trusted archive hash and safely extracts a plugin package into its own directory.</summary>
 public static partial class DriverPluginInstaller
 {
     private const int MaximumEntryCount = 2048;

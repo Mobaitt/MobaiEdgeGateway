@@ -1,3 +1,4 @@
+// 业务说明：本通信适配模块负责Modbus 点位地址、寄存器读写与设备连接的协议交互，把设备或目标端的数据格式转换为网关统一契约。
 using EdgeGateway.Application.Abstractions.Collection;
 using EdgeGateway.Application.Collection.Models;
 using EdgeGateway.Application.Configuration;
@@ -11,8 +12,8 @@ using Microsoft.Extensions.Options;
 
 namespace EdgeGateway.Infrastructure.Communication.Modbus;
 
-/// <summary>Modbus TCP/RTU collection and write operations over managed physical sessions.</summary>
-public class ModbusCollectionStrategy : ICollectionStrategy, IPollingReader
+/// <summary>依据配置协议处理Modbus 设备连接、点位读写和地址映射请求，并把外部结果转换为网关统一的业务结果。 原有设计说明：Modbus TCP/RTU collection and write operations over managed physical sessions.</summary>
+public class ModbusCollectionStrategy : ICollectionStrategy, IPollingReader, IVersionedControlStrategy
 {
     private readonly ILogger<ModbusCollectionStrategy> _logger;
     private readonly int _communicationTimeoutMs;
@@ -61,7 +62,7 @@ public class ModbusCollectionStrategy : ICollectionStrategy, IPollingReader
             ModbusConnectionRuntime.Lease? next = null;
             try
             {
-                next = await _connectionRuntime.AcquireAsync(device);
+                next = await _connectionRuntime.AcquireAsync(device, deadline.Token);
                 await next.EnsureConnectedAsync(_communicationTimeoutMs, deadline.Token);
 
                 _lease = next;
@@ -164,11 +165,18 @@ public class ModbusCollectionStrategy : ICollectionStrategy, IPollingReader
 
     private async Task<T> ExecuteConnectedAsync<T>(
         Func<global::NModbus.IModbusMaster, CancellationToken, Task<T>> operation,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        int? expectedConnectionVersion = null)
     {
         var lease = Volatile.Read(ref _lease) ?? throw new IOException("Modbus device is not connected.");
         return await lease.ExecuteAsync(async session =>
         {
+            if (expectedConnectionVersion.HasValue &&
+                (Volatile.Read(ref _lease) is not { } activeLease ||
+                 !ReferenceEquals(activeLease, lease) ||
+                 lease.Connection.ConfigurationVersion != expectedConnectionVersion.Value))
+                throw new InvalidOperationException("控制请求使用的 Modbus 会话配置已过期，已阻止写入。");
+
             if (session.Master is not { } master)
                 throw new IOException("Modbus device is not connected.");
 
@@ -206,6 +214,9 @@ public class ModbusCollectionStrategy : ICollectionStrategy, IPollingReader
 
     public Task<object?> WriteAsync(DataPoint dataPoint, object? value, CancellationToken cancellationToken = default) =>
         ExecuteConnectedAsync((master, _) => _writer.WriteAsync(master, dataPoint, value), cancellationToken);
+
+    public Task<object?> WriteAsync(DataPoint dataPoint, object? value, int expectedConnectionVersion, CancellationToken cancellationToken = default) =>
+        ExecuteConnectedAsync((master, _) => _writer.WriteAsync(master, dataPoint, value), cancellationToken, expectedConnectionVersion);
 
     private static Connection CreateLegacyConnection(Device device) => new()
     {

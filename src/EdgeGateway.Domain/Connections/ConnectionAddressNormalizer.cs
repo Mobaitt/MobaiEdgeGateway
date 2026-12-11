@@ -1,6 +1,10 @@
+// 业务说明：本领域模块定义设备通信连接的配置、共享与生命周期所需的实体、值对象和状态约束，为上层业务判断提供统一语义。
 using System.Text.RegularExpressions;
 
 namespace EdgeGateway.Domain.Connections;
+/// <summary>
+/// 描述设备通信连接的配置、共享与生命周期中的业务实体或状态，并集中表达其领域约束。
+/// </summary>
 
 public static partial class ConnectionAddressNormalizer
 {

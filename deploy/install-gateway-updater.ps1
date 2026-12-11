@@ -1,3 +1,4 @@
+# 业务说明：校验升级代理运行环境并注册为系统启动任务，使网关重启后能继续领取更新任务。
 param(
     [Parameter(Mandatory = $true)][string]$UpdaterDllPath,
     [Parameter(Mandatory = $true)][string]$ConfigPath,
@@ -6,6 +7,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
+# 先解析并固定程序、配置的绝对路径，避免计划任务受当前工作目录变化影响。
 $UpdaterDllPath = (Resolve-Path -LiteralPath $UpdaterDllPath).Path
 $ConfigPath = (Resolve-Path -LiteralPath $ConfigPath).Path
 $RunnerScriptPath = Join-Path $PSScriptRoot 'run-gateway-updater.ps1'

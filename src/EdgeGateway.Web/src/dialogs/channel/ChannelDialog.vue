@@ -114,6 +114,7 @@
 </template>
 
 <script setup lang="ts">
+// 业务说明：本模块负责发送通道配置、数据发送和点位映射，保持前端交互与网关业务契约一致。
 import { computed, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import { CopyDocument, MagicStick } from '@element-plus/icons-vue'

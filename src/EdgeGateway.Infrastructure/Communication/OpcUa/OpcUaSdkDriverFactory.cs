@@ -1,3 +1,4 @@
+// 业务说明：本通信适配模块负责OPC UA 设备连接与订阅采集的协议交互，把设备或目标端的数据格式转换为网关统一契约。
 using System.Globalization;
 using System.Runtime.CompilerServices;
 using EdgeGateway.Domain.Connections;
@@ -10,7 +11,7 @@ using Opc.Ua;
 
 namespace EdgeGateway.Infrastructure.Communication.OpcUa;
 
-/// <summary>Creates SDK sessions over the managed OPC UA subscription implementation.</summary>
+/// <summary>负责OPC UA 设备连接和订阅采集相关能力，并保持网关内部接口和领域语义一致。 原有设计说明：Creates SDK sessions over the managed OPC UA subscription implementation.</summary>
 public sealed class OpcUaSdkDriverFactory(ILoggerFactory loggerFactory, ITelemetryContext telemetry) : IDriverFactory
 {
     public string DriverId => "opcua.client";
@@ -50,6 +51,9 @@ public sealed class OpcUaSdkDriverFactory(ILoggerFactory loggerFactory, ITelemet
         return ValueTask.FromResult<IDriverSession>(new OpcUaSdkDriverSession(device, strategy));
     }
 }
+/// <summary>
+/// 维护 OPC UA 驱动会话，并提供节点读取、订阅和写入能力。
+/// </summary>
 
 internal sealed class OpcUaSdkDriverSession(Device device, OpcUaSubscriptionCollectionStrategy strategy)
     : IDriverSession, ISubscriptionReader

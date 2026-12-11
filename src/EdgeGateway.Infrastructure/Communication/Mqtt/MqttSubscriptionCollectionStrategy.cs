@@ -1,3 +1,4 @@
+// 业务说明：本通信适配模块负责MQTT 连接、订阅采集与遥测发送的协议交互，把设备或目标端的数据格式转换为网关统一契约。
 using System.Text.Json;
 using System.Threading.Channels;
 using EdgeGateway.Application.Abstractions.Collection;
@@ -12,7 +13,7 @@ using MQTTnet.Protocol;
 
 namespace EdgeGateway.Infrastructure.Communication.Mqtt;
 
-/// <summary>Receives tagged telemetry from one MQTT topic per logical device.</summary>
+/// <summary>依据配置协议处理MQTT 连接、订阅和遥测发布请求，并把外部结果转换为网关统一的业务结果。 原有设计说明：Receives tagged telemetry from one MQTT topic per logical device.</summary>
 public sealed class MqttSubscriptionCollectionStrategy : ICollectionStrategy, ISubscriptionReader
 {
     private readonly ILogger<MqttSubscriptionCollectionStrategy> _logger;

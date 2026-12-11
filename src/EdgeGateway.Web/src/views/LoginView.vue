@@ -28,6 +28,7 @@
 </template>
 
 <script setup lang="ts">
+// 业务说明：本模块负责管理用户身份验证和登录状态，保持前端交互与网关业务契约一致。
 import { ref } from 'vue'
 import { ElMessage } from 'element-plus'
 import { login } from '@/api/auth'

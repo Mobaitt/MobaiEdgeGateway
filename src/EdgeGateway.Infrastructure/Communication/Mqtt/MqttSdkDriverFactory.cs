@@ -1,3 +1,4 @@
+// 业务说明：本通信适配模块负责MQTT 连接、订阅采集与遥测发送的协议交互，把设备或目标端的数据格式转换为网关统一契约。
 using System.Globalization;
 using System.Runtime.CompilerServices;
 using EdgeGateway.Application.Collection.Models;
@@ -10,7 +11,7 @@ using Microsoft.Extensions.Logging;
 
 namespace EdgeGateway.Infrastructure.Communication.Mqtt;
 
-/// <summary>Creates SDK sessions over the existing MQTT subscriber implementation.</summary>
+/// <summary>负责MQTT 连接、订阅和遥测发布相关能力，并保持网关内部接口和领域语义一致。 原有设计说明：Creates SDK sessions over the existing MQTT subscriber implementation.</summary>
 public sealed class MqttSdkDriverFactory(ILoggerFactory loggerFactory) : IDriverFactory
 {
     public string DriverId => "mqtt.client";
@@ -49,6 +50,9 @@ public sealed class MqttSdkDriverFactory(ILoggerFactory loggerFactory) : IDriver
         return ValueTask.FromResult<IDriverSession>(new MqttSdkDriverSession(device, strategy));
     }
 }
+/// <summary>
+/// 维护 MQTT 驱动会话，并通过订阅消息向采集流程提供点位数据。
+/// </summary>
 
 internal sealed class MqttSdkDriverSession(Device device, MqttSubscriptionCollectionStrategy strategy)
     : IDriverSession, ISubscriptionReader

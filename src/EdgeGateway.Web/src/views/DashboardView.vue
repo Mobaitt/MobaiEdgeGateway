@@ -150,6 +150,7 @@
 </template>
 
 <script setup lang="ts">
+// 业务说明：本模块负责网关运行概览与关键采集指标，保持前端交互与网关业务契约一致。
 import {computed, onMounted, ref} from 'vue'
 import {DataLine, Monitor, Refresh, Share} from '@element-plus/icons-vue'
 import PageHeader from '@/components/PageHeader.vue'

@@ -1,3 +1,4 @@
+// 业务说明：本控制器提供前端表单使用的协议、数据类型和配置枚举。
 using EdgeGateway.Domain.Channels;
 using EdgeGateway.Domain.DataPoints;
 using EdgeGateway.Domain.Devices;
@@ -9,6 +10,7 @@ using Microsoft.AspNetCore.Mvc;
 namespace EdgeGateway.WebApi.Controllers;
 
 /// <summary>
+/// 本控制器提供前端表单使用的协议、数据类型和配置枚举。
 /// 枚举选项接口 - 提供前端下拉选择所需的数据
 /// </summary>
 [ApiController]

@@ -1,3 +1,4 @@
+// 业务说明：定义当前网关运行状态和设备、通道、点位统计的管理端响应格式。
 namespace EdgeGateway.WebApi.Contracts.Gateway;
 
 /// <summary>网关整体运行状态响应</summary>

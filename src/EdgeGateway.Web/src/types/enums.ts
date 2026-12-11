@@ -1,6 +1,8 @@
-﻿/**
+﻿// 业务说明：本模块负责前后端共享的业务数据契约和枚举，保持前端交互与网关业务契约一致。
+/**
  * 采集协议类型
  */
+/** 列举网关设备接入和采集管理使用的业务类别或状态，供页面选项与接口值保持一致。 */
 export enum CollectionProtocol {
   Simulator = 0,
   Modbus = 1,
@@ -12,6 +14,7 @@ export enum CollectionProtocol {
 /**
  * 发送协议类型
  */
+/** 列举网关设备接入和采集管理使用的业务类别或状态，供页面选项与接口值保持一致。 */
 export enum SendProtocol {
   LocalFile = 0,
   Mqtt = 1,
@@ -22,6 +25,7 @@ export enum SendProtocol {
 /**
  * 数据类型
  */
+/** 列举网关设备接入和采集管理使用的业务类别或状态，供页面选项与接口值保持一致。 */
 export enum DataValueType {
   Bool = 1,
   Int16 = 2,
@@ -40,6 +44,7 @@ export enum DataValueType {
 /**
  * 计算类型
  */
+/** 列举网关设备接入和采集管理使用的业务类别或状态，供页面选项与接口值保持一致。 */
 export enum CalculationType {
   Custom = 0,
   Sum = 1,

@@ -1,3 +1,4 @@
+// 业务说明：在演示模式下拦截所有修改请求，只允许查询和必要的健康检查操作。
 using EdgeGateway.Application.Configuration;
 using Microsoft.Extensions.Options;
 
@@ -28,6 +29,9 @@ public class DemoModeMiddleware
         _logger = logger;
     }
 
+    /// <summary>
+    /// 在演示模式下限制会修改设备和配置的请求。
+    /// </summary>
     public async Task InvokeAsync(HttpContext context)
     {
         // 记录当前演示模式状态

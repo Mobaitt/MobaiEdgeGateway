@@ -1,3 +1,4 @@
+// 业务说明：本通信适配模块负责设备驱动能力、会话与宿主交互契约的协议交互，把设备或目标端的数据格式转换为网关统一契约。
 using EdgeGateway.Application.Abstractions.Drivers;
 using EdgeGateway.Domain.Devices;
 using EdgeGateway.Domain.Modbus;
@@ -8,6 +9,9 @@ using EdgeGateway.Infrastructure.Communication.OpcUa;
 using EdgeGateway.Infrastructure.Communication.Simulator;
 
 namespace EdgeGateway.Infrastructure.Communication.Drivers;
+/// <summary>
+/// 注册网关内置协议驱动的元数据、能力与创建入口。
+/// </summary>
 
 internal static class BuiltInDriverDefinitions
 {

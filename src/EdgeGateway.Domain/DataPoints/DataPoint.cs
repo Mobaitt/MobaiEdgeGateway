@@ -1,3 +1,4 @@
+// 业务说明：本领域模块定义点位配置、实时值、诊断与控制所需的实体、值对象和状态约束，为上层业务判断提供统一语义。
 using EdgeGateway.Domain.Channels;
 using EdgeGateway.Domain.Devices;
 using EdgeGateway.Domain.Modbus;

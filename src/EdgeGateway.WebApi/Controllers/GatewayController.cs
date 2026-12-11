@@ -1,3 +1,4 @@
+// 业务说明：本控制器承接边缘网关代理的注册、状态和运行信息接口。
 using EdgeGateway.Application.Abstractions.Collection;
 using EdgeGateway.Application.Abstractions.Persistence;
 using EdgeGateway.Application.Sending;
@@ -12,6 +13,7 @@ using Microsoft.Extensions.Options;
 namespace EdgeGateway.WebApi.Controllers;
 
 /// <summary>
+/// 本控制器承接边缘网关代理的注册、状态和运行信息接口。
 /// 网关状态与运行管理接口
 /// 提供网关运行状态查询、设备采集任务的动态启停控制
 /// </summary>

@@ -1,6 +1,10 @@
+// 业务说明：本运行时模块负责设备配置、运行状态与生命周期的调度和状态维护，协调异步任务并保证配置变更与设备生命周期一致。
 using EdgeGateway.Application.Devices.Runtime;
 
 namespace EdgeGateway.Runtime.Devices;
+/// <summary>
+/// 保存设备运行时的连接、采集和最近错误等状态快照。
+/// </summary>
 
 public sealed class RuntimeDeviceState
 {
@@ -28,8 +32,14 @@ public sealed class RuntimeDeviceState
         DeviceName = deviceName;
     }
 
+    /// <summary>
+    /// 根据设备配置创建初始运行状态。
+    /// </summary>
     public static RuntimeDeviceState Create(int deviceId, string deviceName) => new(deviceId, deviceName);
 
+    /// <summary>
+    /// 更新设备运行状态并同步状态变更时间。
+    /// </summary>
     public void SetStatus(string status, string message)
     {
         lock (_syncRoot)
@@ -40,6 +50,9 @@ public sealed class RuntimeDeviceState
         }
     }
 
+    /// <summary>
+    /// 记录设备连接成功并清除连接失败状态。
+    /// </summary>
     public void MarkConnected()
     {
         lock (_syncRoot)
@@ -56,6 +69,9 @@ public sealed class RuntimeDeviceState
         }
     }
 
+    /// <summary>
+    /// 记录设备主动断开或停止采集的状态。
+    /// </summary>
     public void MarkDisconnected()
     {
         lock (_syncRoot)
@@ -64,6 +80,9 @@ public sealed class RuntimeDeviceState
         }
     }
 
+    /// <summary>
+    /// 记录设备连接失败及其原因，供重连策略判断。
+    /// </summary>
     public void MarkConnectFailure(string error)
     {
         lock (_syncRoot)
@@ -77,6 +96,9 @@ public sealed class RuntimeDeviceState
         }
     }
 
+    /// <summary>
+    /// 记录点位读取成功和最近采集时间，并更新成功率统计。
+    /// </summary>
     public void MarkReadSuccess()
     {
         lock (_syncRoot)
@@ -92,6 +114,9 @@ public sealed class RuntimeDeviceState
         }
     }
 
+    /// <summary>
+    /// 根据批量读取结果更新设备的成功、失败计数和最近采集信息。
+    /// </summary>
     public void MarkReadBatchResult(int successCount, int failureCount, string? error, bool connectionHealthy)
     {
         successCount = Math.Max(0, successCount);
@@ -126,6 +151,9 @@ public sealed class RuntimeDeviceState
         }
     }
 
+    /// <summary>
+    /// 记录点位读取失败及其错误原因，供诊断和重连策略使用。
+    /// </summary>
     public void MarkReadFailure(string error, int consecutiveFailures)
     {
         lock (_syncRoot)
@@ -140,6 +168,9 @@ public sealed class RuntimeDeviceState
         }
     }
 
+    /// <summary>
+    /// 重置用于计算近期采集失败率的统计窗口。
+    /// </summary>
     public void ResetReadFailureWindow()
     {
         lock (_syncRoot)
@@ -150,6 +181,9 @@ public sealed class RuntimeDeviceState
         }
     }
 
+    /// <summary>
+    /// 根据失败率窗口和配置阈值判断设备是否需要触发重连。
+    /// </summary>
     public bool ShouldReconnectByFailureRate(int windowSize, double thresholdPercent)
     {
         lock (_syncRoot)
@@ -161,6 +195,9 @@ public sealed class RuntimeDeviceState
         }
     }
 
+    /// <summary>
+    /// 将可变运行状态转换为供查询和展示使用的只读快照。
+    /// </summary>
     public RuntimeDeviceSnapshot ToSnapshot()
     {
         lock (_syncRoot)

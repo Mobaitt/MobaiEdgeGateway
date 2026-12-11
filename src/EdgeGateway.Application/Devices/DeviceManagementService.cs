@@ -1,3 +1,4 @@
+// 业务说明：本应用模块编排设备配置、运行状态与生命周期的业务流程，集中执行规则校验并通过抽象接口调用运行能力。
 using EdgeGateway.Application.Abstractions.Collection;
 using EdgeGateway.Application.Abstractions.Persistence;
 using EdgeGateway.Application.Exceptions;
@@ -136,7 +137,8 @@ public class DeviceManagementService
             DriverId = device.DriverId,
             IsEnabled = true,
             TimeoutMs = 5000,
-            ConfigurationVersion = 1,
+            ConfigurationVersion = Math.Max(1,
+                (existingDevices.FirstOrDefault(existing => existing.Id == device.Id)?.Connection?.ConfigurationVersion ?? 0) + 1),
             ConfigurationJson = configurationJson,
             ModbusMode = device.ModbusMode,
             Address = device.ModbusMode == ModbusConnectionMode.Rtu
@@ -578,5 +580,8 @@ public class DeviceManagementService
         return _collectionService.StopDeviceAsync(deviceId, cancellationToken);
     }
 }
+/// <summary>
+/// 承载设备配置、运行状态与生命周期操作的结果及状态，使调用方能够区分成功、拒绝和可恢复失败。
+/// </summary>
 
 public sealed record DataPointImportResult(int Created, int Skipped);

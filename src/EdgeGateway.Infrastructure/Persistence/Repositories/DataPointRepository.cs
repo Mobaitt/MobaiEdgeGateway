@@ -1,3 +1,4 @@
+// 业务说明：本持久化模块将点位配置、实时值、诊断与控制映射到 SQLite 数据，负责查询、事务、迁移或恢复，不改变领域业务语义。
 using EdgeGateway.Application.Abstractions.Persistence;
 using EdgeGateway.Domain.DataPoints;
 using EdgeGateway.Infrastructure.Persistence.Sqlite;

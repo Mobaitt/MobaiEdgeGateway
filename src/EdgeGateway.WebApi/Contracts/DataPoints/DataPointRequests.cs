@@ -1,15 +1,22 @@
+// 业务说明：本 Web API 模块处理点位配置、实时值、诊断与控制的 HTTP 边界，校验请求和访问权限后调用应用业务并返回稳定契约。
 using EdgeGateway.Domain.DataPoints;
 using EdgeGateway.Domain.Modbus;
 using System.ComponentModel.DataAnnotations;
 using System.Text.Json;
 
 namespace EdgeGateway.WebApi.Contracts.DataPoints;
+/// <summary>
+/// 定义点位配置、实时值、诊断与控制操作的请求数据契约，承载业务所需输入并作为接口校验边界。
+/// </summary>
 
 public class PagedRequest
 {
     public int Page { get; set; } = 1;
     public int PageSize { get; set; } = 20;
 }
+/// <summary>
+/// 定义点位配置、实时值、诊断与控制操作的请求数据契约，承载业务所需输入并作为接口校验边界。
+/// </summary>
 
 public class ControlDataPointRequest
 {
@@ -20,6 +27,9 @@ public class ControlDataPointRequest
     [Required(ErrorMessage = "Target value is required")]
     public JsonElement Value { get; set; }
 }
+/// <summary>
+/// 定义点位配置、实时值、诊断与控制操作的请求数据契约，承载业务所需输入并作为接口校验边界。
+/// </summary>
 
 public class QueryDataPointsRequest : PagedRequest
 {
@@ -27,12 +37,18 @@ public class QueryDataPointsRequest : PagedRequest
     public DataValueType? DataType { get; set; }
     public bool? IsEnabled { get; set; }
 }
+/// <summary>
+/// 定义点位配置、实时值、诊断与控制操作的请求数据契约，承载业务所需输入并作为接口校验边界。
+/// </summary>
 
 public class QueryChannelMappingsRequest : PagedRequest
 {
     public string? Search { get; set; }
     public bool? IsEnabled { get; set; }
 }
+/// <summary>
+/// 定义点位配置、实时值、诊断与控制操作的请求数据契约，承载业务所需输入并作为接口校验边界。
+/// </summary>
 
 public class CreateDataPointRequest
 {
@@ -65,6 +81,9 @@ public class CreateDataPointRequest
     public bool IsEnabled { get; set; } = true;
     public bool IsControllable { get; set; }
 }
+/// <summary>
+/// 定义点位配置、实时值、诊断与控制操作的请求数据契约，承载业务所需输入并作为接口校验边界。
+/// </summary>
 
 public class ImportDataPointsRequest
 {
@@ -72,6 +91,9 @@ public class ImportDataPointsRequest
     [MaxLength(2000, ErrorMessage = "单次最多导入 2000 个点位")]
     public List<CreateDataPointRequest> Items { get; set; } = [];
 }
+/// <summary>
+/// 定义点位配置、实时值、诊断与控制操作的请求数据契约，承载业务所需输入并作为接口校验边界。
+/// </summary>
 
 public class UpdateDataPointRequest
 {

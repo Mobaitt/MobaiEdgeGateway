@@ -1,3 +1,4 @@
+# 业务说明：部署网关容器并保护本地配置数据；新版本未通过就绪检查时自动恢复到上一容器。
 param(
     [string]$Image,
     [switch]$NoCache,
@@ -33,6 +34,7 @@ if ($HealthTimeoutSeconds -lt 30 -or $HealthTimeoutSeconds -gt 3600) {
     throw 'EDGE_GATEWAY_HEALTH_TIMEOUT 必须在 30 到 3600 秒之间。'
 }
 
+# 统一执行 Docker 命令并将失败转换为部署异常，避免后续步骤在不完整状态下继续。
 function Invoke-Docker {
     param([Parameter(Mandatory = $true)][string[]]$Arguments)
     & docker @Arguments
@@ -41,12 +43,14 @@ function Invoke-Docker {
     }
 }
 
+# 检查目标容器是否存在，用于决定首次安装、升级和回滚路径。
 function Test-ContainerExists {
     param([Parameter(Mandatory = $true)][string]$Name)
     & docker container inspect $Name *> $null
     return $LASTEXITCODE -eq 0
 }
 
+# 等待容器通过网关就绪检查，确保数据库和必要服务已可用后再切换版本。
 function Wait-ForHealthy {
     param(
         [Parameter(Mandatory = $true)][string]$Name,
@@ -79,6 +83,7 @@ function Wait-ForHealthy {
     return $false
 }
 
+# 删除未通过验证的新容器并恢复上一版本；只有旧容器重新就绪才报告回滚成功。
 function Restore-PreviousContainer {
     if (Test-ContainerExists -Name $ContainerName) {
         Invoke-Docker -Arguments @('container', 'rm', '--force', $ContainerName)
@@ -100,11 +105,13 @@ function Restore-PreviousContainer {
     return $true
 }
 
+# 所有部署模式都必须先确认 Docker Engine 可用；远程更新和本机构建共用后续切换流程。
 if (-not (Get-Command docker -ErrorAction SilentlyContinue)) {
     throw '未找到 Docker，请先安装 Docker。'
 }
 Invoke-Docker -Arguments @('version', '--format', '{{.Server.Version}}')
 
+# 用户请求回滚时只切回已保留的上一容器，不执行拉取或构建。
 if ($Rollback) {
     if (-not (Test-ContainerExists -Name $PreviousContainerName)) {
         throw "没有可回滚的容器：$PreviousContainerName"
@@ -117,6 +124,7 @@ if ($Rollback) {
 }
 
 $BuildId = [DateTime]::UtcNow.ToString('yyyyMMddHHmmss')
+# 远程更新只运行已通过代理签名验证且以 digest 固定的镜像。
 if ($RemoteImage) {
     $ImageTag = $RemoteImage
     $Commit = $RemoteImage.Substring($RemoteImage.LastIndexOf('@') + 1)
@@ -135,6 +143,7 @@ if ($RemoteImage) {
         }
     }
 }
+# 本地部署要求干净工作区，并从指定分支构建不可变提交镜像。
 else {
     if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
         throw '未找到 Git，请先安装 Git。'
@@ -172,6 +181,7 @@ else {
     Invoke-Docker -Arguments $BuildArguments
 }
 
+# 切换前记录每一步状态，以便异常路径判断应启动旧容器、恢复旧容器名或清理新容器。
 $OldContainerMoved = $false
 $OldContainerStopped = $false
 $NewContainerStarted = $false

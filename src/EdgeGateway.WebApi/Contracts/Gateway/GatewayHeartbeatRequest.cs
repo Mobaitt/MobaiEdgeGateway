@@ -1,6 +1,10 @@
+// 业务说明：定义边缘网关向中心上报身份、版本、心跳时间和设备通道容量的请求字段。
 using System.ComponentModel.DataAnnotations;
 
 namespace EdgeGateway.WebApi.Contracts.Gateway;
+/// <summary>
+/// 定义网关设备接入、运行管理与数据服务操作的请求数据契约，承载业务所需输入并作为接口校验边界。
+/// </summary>
 
 public sealed class GatewayHeartbeatRequest
 {

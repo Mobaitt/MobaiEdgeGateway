@@ -1,4 +1,5 @@
-﻿<Project Sdk="Microsoft.NET.Sdk.Web">
+﻿<!-- 业务说明：承载管理端 HTTP API、认证授权、健康检查及静态前端资源。 -->
+<Project Sdk="Microsoft.NET.Sdk.Web">
   <PropertyGroup>
     <TargetFramework>net10.0</TargetFramework>
     <Nullable>enable</Nullable>
@@ -9,16 +10,25 @@
     <UserSecretsId>f8683d23-41f6-4505-ba2c-13becbd57732</UserSecretsId>
   </PropertyGroup>
 
+  <!-- API 文档与可观测性依赖，供管理端展示接口并导出运行指标。 -->
   <ItemGroup>
+    <!-- 为管理 API 生成 OpenAPI 描述文档。 -->
     <PackageReference Include="Microsoft.AspNetCore.OpenApi" Version="10.0.16" />
+    <!-- 提供 Swagger UI，便于查看和调试管理 API。 -->
     <PackageReference Include="Swashbuckle.AspNetCore" Version="10.3.1" />
+    <!-- 将 OpenTelemetry 收集器接入 Web 主机的启动和停止生命周期。 -->
     <PackageReference Include="OpenTelemetry.Extensions.Hosting" Version="1.21.0" />
+    <!-- 通过 OTLP 协议向外部观测平台导出指标和链路数据。 -->
     <PackageReference Include="OpenTelemetry.Exporter.OpenTelemetryProtocol" Version="1.21.0" />
+    <!-- 采集管理 API 的请求和响应遥测数据。 -->
     <PackageReference Include="OpenTelemetry.Instrumentation.AspNetCore" Version="1.21.0" />
+    <!-- 采集网关主动发起的 HTTP 通信遥测数据。 -->
     <PackageReference Include="OpenTelemetry.Instrumentation.Http" Version="1.21.0" />
+    <!-- 采集垃圾回收、线程池和运行时等 .NET 进程指标。 -->
     <PackageReference Include="OpenTelemetry.Instrumentation.Runtime" Version="1.21.0" />
   </ItemGroup>
 
+  <!-- 项目依赖声明，明确当前层可以调用的网关项目边界。 -->
   <ItemGroup>
     <ProjectReference Include="..\EdgeGateway.Application\EdgeGateway.Application.csproj" />
     <ProjectReference Include="..\EdgeGateway.Infrastructure\EdgeGateway.Infrastructure.csproj" />
@@ -28,5 +38,10 @@
   <ItemGroup>
     <Folder Include="output\" />
     <Folder Include="wwwroot\" />
+  </ItemGroup>
+
+  <!-- 允许集成测试验证命令行备份恢复及健康探针内部行为，不扩大生产 API。 -->
+  <ItemGroup>
+    <InternalsVisibleTo Include="EdgeGateway.Tests" />
   </ItemGroup>
 </Project>

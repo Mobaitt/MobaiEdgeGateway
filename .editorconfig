@@ -1,13 +1,17 @@
+; 业务说明：统一后端、前端和文档的编码、换行与空白格式，减少跨 IDE 提交产生的无关差异。
 root = true
 
+; 所有文件的默认格式。
 [*]
 charset = utf-8
 end_of_line = crlf
 insert_final_newline = true
 trim_trailing_whitespace = true
 
+; Markdown 保留正文尾部空格，因为两个空格可表示软换行。
 [*.md]
 trim_trailing_whitespace = false
 
+; 源码和配置统一使用 UTF-8，保证中文业务说明跨平台正确显示。
 [*.{cs,csproj,sln,json,js,ts,tsx,vue,scss,css,html,xml,yml,yaml}]
 charset = utf-8

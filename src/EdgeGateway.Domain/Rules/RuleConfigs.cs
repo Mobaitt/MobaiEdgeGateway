@@ -1,3 +1,4 @@
+// 业务说明：本领域模块定义点位数据规则的配置、校验与执行所需的实体、值对象和状态约束，为上层业务判断提供统一语义。
 using EdgeGateway.Domain.DataPoints;
 namespace EdgeGateway.Domain.Rules;
 

@@ -1,4 +1,6 @@
+// 业务说明：将可靠遥测消息以事务写入独立 SQLite 队列，并维护发送租约、重试、确认和终态。
 using EdgeGateway.Application.Abstractions.Persistence;
+using EdgeGateway.Application.Diagnostics;
 using EdgeGateway.Application.Sending.Models;
 using Microsoft.Data.Sqlite;
 using System.Globalization;
@@ -9,11 +11,13 @@ namespace EdgeGateway.Infrastructure.Persistence.Sqlite;
 public sealed class SqliteReliableMessageStore : IReliableMessageStore
 {
     private readonly string _connectionString;
+    private readonly string _databasePath;
     private readonly SemaphoreSlim _writeLock = new(1, 1);
 
     public SqliteReliableMessageStore(string databasePath)
     {
         var fullPath = Path.GetFullPath(databasePath);
+        _databasePath = fullPath;
         Directory.CreateDirectory(Path.GetDirectoryName(fullPath)!);
         _connectionString = new SqliteConnectionStringBuilder
         {
@@ -57,7 +61,7 @@ public sealed class SqliteReliableMessageStore : IReliableMessageStore
 
     public async Task<bool> EnqueueAsync(
         ReliableQueueMessage message,
-        long maxPayloadBytes,
+        long maxStorageBytes,
         TimeSpan terminalRetention,
         CancellationToken cancellationToken = default)
     {
@@ -69,12 +73,35 @@ public sealed class SqliteReliableMessageStore : IReliableMessageStore
             await CleanupWithinTransactionAsync(connection, transaction, message.CreatedAt, terminalRetention, cancellationToken);
 
             var payloadBytes = System.Text.Encoding.UTF8.GetByteCount(message.Payload);
+            // 同一逻辑消息重试时复用原记录；先检查幂等键，避免重复消息被配额判断误拒绝。
+            await using (var existingCommand = connection.CreateCommand())
+            {
+                existingCommand.Transaction = transaction;
+                existingCommand.CommandText = "SELECT \"ChannelId\", \"ChannelVersion\", \"Payload\" FROM \"ReliableMessages\" WHERE \"MessageId\" = $messageId";
+                existingCommand.Parameters.AddWithValue("$messageId", message.MessageId);
+                await using var existingReader = await existingCommand.ExecuteReaderAsync(cancellationToken);
+                if (await existingReader.ReadAsync(cancellationToken))
+                {
+                    var matches = existingReader.GetInt32(0) == message.ChannelId &&
+                                  string.Equals(existingReader.GetString(1), message.ChannelVersion, StringComparison.Ordinal) &&
+                                  string.Equals(existingReader.GetString(2), message.Payload, StringComparison.Ordinal);
+                    await existingReader.DisposeAsync();
+                    if (!matches)
+                        throw new InvalidOperationException($"可靠消息 ID {message.MessageId} 已被不同通道配置或负载占用。");
+                    await transaction.CommitAsync(cancellationToken);
+                    return true;
+                }
+            }
+
             await using (var quotaCommand = connection.CreateCommand())
             {
                 quotaCommand.Transaction = transaction;
                 quotaCommand.CommandText = "SELECT COALESCE(SUM(\"PayloadBytes\"), 0) FROM \"ReliableMessages\"";
                 var currentBytes = Convert.ToInt64(await quotaCommand.ExecuteScalarAsync(cancellationToken), CultureInfo.InvariantCulture);
-                if (maxPayloadBytes > 0 && currentBytes + payloadBytes > maxPayloadBytes)
+                var databaseBytes = GetDatabaseStorageBytes();
+                // 配额覆盖数据库、WAL 和索引实际占用，并预留本次负载及索引增长空间。
+                var projectedStorageBytes = databaseBytes + payloadBytes + 4096;
+                if (maxStorageBytes > 0 && (currentBytes + payloadBytes > maxStorageBytes || projectedStorageBytes > maxStorageBytes))
                 {
                     await transaction.CommitAsync(cancellationToken);
                     return false;
@@ -197,15 +224,17 @@ public sealed class SqliteReliableMessageStore : IReliableMessageStore
     }
 
     public Task MarkAcknowledgedAsync(string messageId, DateTimeOffset acknowledgedAt, CancellationToken cancellationToken = default) =>
-        ExecuteWriteAsync(
+        ExecuteWriteAndRecordAsync(
             "UPDATE \"ReliableMessages\" SET \"Status\" = 'Acknowledged', \"AcknowledgedAt\" = $now, \"LeaseUntil\" = NULL, \"LastError\" = NULL WHERE \"MessageId\" = $messageId AND \"Status\" = 'Sending'",
             command => { command.Parameters.AddWithValue("$now", Format(acknowledgedAt)); command.Parameters.AddWithValue("$messageId", messageId); },
+            _ => GatewayInstrumentation.RecordDeliveryAcknowledged(),
             cancellationToken);
 
     public Task MarkExpiredAsync(string messageId, string reason, CancellationToken cancellationToken = default) =>
-        ExecuteWriteAsync(
+        ExecuteWriteAndRecordAsync(
             "UPDATE \"ReliableMessages\" SET \"Status\" = 'Expired', \"LeaseUntil\" = NULL, \"NextRetryAt\" = NULL, \"LastError\" = $reason WHERE \"MessageId\" = $messageId AND \"Status\" NOT IN ('Acknowledged', 'DeadLetter', 'Expired')",
             command => { command.Parameters.AddWithValue("$reason", LimitError(reason)); command.Parameters.AddWithValue("$messageId", messageId); },
+            count => GatewayInstrumentation.RecordDeliveryTerminal(count),
             cancellationToken);
 
     public Task ScheduleRetryAsync(
@@ -215,7 +244,7 @@ public sealed class SqliteReliableMessageStore : IReliableMessageStore
         DateTimeOffset nextRetryAt,
         string error,
         CancellationToken cancellationToken = default) =>
-        ExecuteWriteAsync(
+        ExecuteWriteAndRecordAsync(
             """
             UPDATE "ReliableMessages"
             SET "RetryCount" = $retryCount,
@@ -233,12 +262,16 @@ public sealed class SqliteReliableMessageStore : IReliableMessageStore
                 command.Parameters.AddWithValue("$error", LimitError(error));
                 command.Parameters.AddWithValue("$messageId", messageId);
             },
+            retryCount > maxRetries
+                ? count => GatewayInstrumentation.RecordDeliveryTerminal(count)
+                : _ => GatewayInstrumentation.RecordDeliveryRetry(),
             cancellationToken);
 
     public Task ExpireChannelAsync(int channelId, string reason, CancellationToken cancellationToken = default) =>
-        ExecuteWriteAsync(
+        ExecuteWriteAndRecordAsync(
             "UPDATE \"ReliableMessages\" SET \"Status\" = 'Expired', \"LeaseUntil\" = NULL, \"NextRetryAt\" = NULL, \"LastError\" = $reason WHERE \"ChannelId\" = $channelId AND \"Status\" NOT IN ('Acknowledged', 'DeadLetter', 'Expired')",
             command => { command.Parameters.AddWithValue("$reason", LimitError(reason)); command.Parameters.AddWithValue("$channelId", channelId); },
+            count => GatewayInstrumentation.RecordDeliveryTerminal(count),
             cancellationToken);
 
     public async Task CleanupAsync(DateTimeOffset now, TimeSpan terminalRetention, CancellationToken cancellationToken = default)
@@ -266,12 +299,37 @@ public sealed class SqliteReliableMessageStore : IReliableMessageStore
                 COALESCE(SUM(CASE WHEN "Status" = 'Sending' THEN 1 ELSE 0 END), 0),
                 COALESCE(SUM(CASE WHEN "Status" = 'Retry' THEN 1 ELSE 0 END), 0),
                 COALESCE(SUM(CASE WHEN "Status" = 'DeadLetter' THEN 1 ELSE 0 END), 0),
-                COALESCE(SUM("PayloadBytes"), 0)
+                COALESCE(SUM("PayloadBytes"), 0),
+                MIN(CASE WHEN "Status" IN ('Pending', 'Sending', 'Retry') THEN "CreatedAt" END)
             FROM "ReliableMessages";
             """;
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         await reader.ReadAsync(cancellationToken);
-        return new ReliableQueueStatistics(reader.GetInt64(0), reader.GetInt64(1), reader.GetInt64(2), reader.GetInt64(3), reader.GetInt64(4));
+        var pendingCount = reader.GetInt64(0);
+        var sendingCount = reader.GetInt64(1);
+        var retryCount = reader.GetInt64(2);
+        var deadLetterCount = reader.GetInt64(3);
+        var payloadBytes = reader.GetInt64(4);
+        var oldestCreatedAt = reader.IsDBNull(5) ? (DateTimeOffset?)null : Parse(reader.GetString(5));
+        var oldestAgeSeconds = oldestCreatedAt.HasValue
+            ? Math.Max(0, (DateTimeOffset.UtcNow - oldestCreatedAt.Value).TotalSeconds)
+            : 0;
+        await reader.DisposeAsync();
+
+        var statistics = new ReliableQueueStatistics(
+            pendingCount,
+            sendingCount,
+            retryCount,
+            deadLetterCount,
+            payloadBytes,
+            GetDatabaseStorageBytes(),
+            oldestAgeSeconds);
+        GatewayInstrumentation.UpdateQueue(
+            statistics.PendingCount + statistics.SendingCount + statistics.RetryCount,
+            statistics.OldestPendingAgeSeconds,
+            statistics.StorageBytes,
+            statistics.StorageQuotaBytes);
+        return statistics;
     }
 
     public async Task CheckpointAsync(CancellationToken cancellationToken = default)
@@ -285,7 +343,7 @@ public sealed class SqliteReliableMessageStore : IReliableMessageStore
         finally { _writeLock.Release(); }
     }
 
-    private async Task ExecuteWriteAsync(string sql, Action<SqliteCommand> configure, CancellationToken cancellationToken)
+    private async Task<int> ExecuteWriteAsync(string sql, Action<SqliteCommand> configure, CancellationToken cancellationToken)
     {
         await _writeLock.WaitAsync(cancellationToken);
         try
@@ -294,9 +352,20 @@ public sealed class SqliteReliableMessageStore : IReliableMessageStore
             await using var command = connection.CreateCommand();
             command.CommandText = sql;
             configure(command);
-            await command.ExecuteNonQueryAsync(cancellationToken);
+            return await command.ExecuteNonQueryAsync(cancellationToken);
         }
         finally { _writeLock.Release(); }
+    }
+
+    private async Task ExecuteWriteAndRecordAsync(
+        string sql,
+        Action<SqliteCommand> configure,
+        Action<int> recordTransition,
+        CancellationToken cancellationToken)
+    {
+        var changed = await ExecuteWriteAsync(sql, configure, cancellationToken).ConfigureAwait(false);
+        if (changed > 0)
+            recordTransition(changed);
     }
 
     private static async Task RecoverExpiredLeasesAsync(
@@ -377,6 +446,18 @@ public sealed class SqliteReliableMessageStore : IReliableMessageStore
         await ExecuteAsync(connection, null, "PRAGMA busy_timeout=5000;", cancellationToken);
         await ExecuteAsync(connection, null, "PRAGMA synchronous=FULL;", cancellationToken);
         return connection;
+    }
+
+    private long GetDatabaseStorageBytes()
+    {
+        var total = 0L;
+        foreach (var suffix in new[] { string.Empty, "-wal", "-shm" })
+        {
+            try { total += new FileInfo(_databasePath + suffix).Length; }
+            catch (FileNotFoundException) { }
+            catch (DirectoryNotFoundException) { }
+        }
+        return total;
     }
 
     private static async Task ExecuteAsync(

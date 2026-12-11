@@ -1,6 +1,10 @@
+// 业务说明：本通信适配模块负责点位配置、实时值、诊断与控制的协议交互，把设备或目标端的数据格式转换为网关统一契约。
 using EdgeGateway.Domain.DataPoints;
 
 namespace EdgeGateway.Infrastructure.Communication.Conversion;
+/// <summary>
+/// 将控制请求中的工程值按点位数据类型转换为驱动可写入的协议值。
+/// </summary>
 
 public static class DataPointWriteValueConverter
 {

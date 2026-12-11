@@ -1,10 +1,11 @@
+// 业务说明：本通信适配模块负责设备驱动能力、会话与宿主交互契约的协议交互，把设备或目标端的数据格式转换为网关统一契约。
 using System.Globalization;
 using EdgeGateway.DriverSdk;
 using EdgeGateway.DriverSdk.Models;
 
 namespace EdgeGateway.Infrastructure.Communication.Simulator;
 
-/// <summary>SDK implementation for deterministic simulator writes and changing sample values.</summary>
+/// <summary>负责驱动能力、会话和宿主交互相关能力，并保持网关内部接口和领域语义一致。 原有设计说明：SDK implementation for deterministic simulator writes and changing sample values.</summary>
 public sealed class SimulatorDriverFactory(SimulatorValueStore values) : IDriverFactory
 {
     public string DriverId => "simulator";
@@ -20,6 +21,9 @@ public sealed class SimulatorDriverFactory(SimulatorValueStore values) : IDriver
         return ValueTask.FromResult<IDriverSession>(new SimulatorDriverSession(deviceId, values));
     }
 }
+/// <summary>
+/// 为模拟设备维护驱动会话，并提供可用于联调的采集和写入行为。
+/// </summary>
 
 internal sealed class SimulatorDriverSession(int deviceId, SimulatorValueStore values) : IDriverSession,
     IPollingReader,

@@ -1,3 +1,4 @@
+// 业务说明：本运行时模块负责设备采集、数据处理与实时快照的调度和状态维护，协调异步任务并保证配置变更与设备生命周期一致。
 using EdgeGateway.Application.Abstractions.Collection;
 using EdgeGateway.Application.Abstractions.Persistence;
 using EdgeGateway.Application.Abstractions.Rules;
@@ -6,6 +7,7 @@ using EdgeGateway.Application.Common.Concurrency;
 using EdgeGateway.Application.Configuration;
 using EdgeGateway.Application.Devices.Runtime;
 using EdgeGateway.Application.Sending;
+using EdgeGateway.Application.Sending.Models;
 using EdgeGateway.Domain.DataPoints;
 using EdgeGateway.Domain.Devices;
 using EdgeGateway.Domain.Modbus;
@@ -78,16 +80,25 @@ public class DataCollectionService : IDataCollectionRuntime
         _ruleEngine.SetDataSnapshotGetter(GetSnapshotValue);
     }
 
+    /// <summary>
+    /// 读取指定设备当前的采集状态快照。
+    /// </summary>
     public RuntimeDeviceSnapshot GetDeviceRuntimeStatus(int deviceId)
     {
         return _runtimeStateStore.GetSnapshot(deviceId);
     }
 
+    /// <summary>
+    /// 汇总所有设备当前的采集运行状态。
+    /// </summary>
     public Dictionary<int, RuntimeDeviceSnapshot> GetAllDeviceRuntimeStatuses()
     {
         return _runtimeStateStore.GetAllSnapshots();
     }
 
+    /// <summary>
+    /// 判断指定设备是否正在执行采集任务。
+    /// </summary>
     public bool IsDeviceCollecting(int deviceId) =>
         _deviceTasks.TryGetValue(deviceId, out var runtime) && !runtime.IsStopping;
 
@@ -111,49 +122,61 @@ public class DataCollectionService : IDataCollectionRuntime
         return _snapshotStore.GetValueByTag(tag, _dataExpiration, UtcNow);
     }
 
+    /// <summary>
+    /// 启动定时聚合任务，将采集样本按配置窗口汇总后送入处理流程。
+    /// </summary>
     public Task StartAggregatorAsync(CancellationToken cancellationToken)
     {
-        _aggregatorCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        var aggregatorCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        _aggregatorCts = aggregatorCancellation;
         _aggregatorTask = Task.Run(async () =>
         {
             try
             {
                 // 聚合器按固定时间窗批量下发最新快照，避免每个采样点都立即触发发送。
-                while (!_aggregatorCts.Token.IsCancellationRequested)
+                while (!aggregatorCancellation.Token.IsCancellationRequested)
                 {
-                    await Task.Delay(_aggregateWindowMs, _aggregatorCts.Token);
-                    await FlushSnapshotAsync(_aggregatorCts.Token);
+                    await Task.Delay(_aggregateWindowMs, aggregatorCancellation.Token);
+                    await FlushSnapshotAsync(aggregatorCancellation.Token);
                 }
             }
             catch (OperationCanceledException)
             {
                 _logger.LogDebug("数据聚合器已停止");
             }
-        }, _aggregatorCts.Token);
+        }, aggregatorCancellation.Token);
 
         _logger.LogInformation("数据聚合器已启动，窗口间隔：{WindowMs}ms", _aggregateWindowMs);
         return Task.CompletedTask;
     }
 
-    private async Task FlushSnapshotAsync(CancellationToken cancellationToken)
+    private async Task<bool> FlushSnapshotAsync(CancellationToken cancellationToken)
     {
         try
         {
             if (_snapshotStore.IsEmpty)
-                return;
+                return true;
 
             // 发送阶段直接读取当前快照，确保一个窗口内每个点只保留最后一次有效值。
             var dataToSend = _snapshotStore.GetSendableSnapshots().Select(ProjectSnapshot).ToList();
 
-            await _sendService.DispatchAsync(dataToSend, cancellationToken);
+            var outcomes = await _sendService.DispatchWithResultAsync(dataToSend, cancellationToken);
+            var rejected = outcomes.FirstOrDefault(result => result.Status is IngressStatus.Rejected or IngressStatus.NotRunning);
+            if (rejected is not null)
+                throw new InvalidOperationException(rejected.Reason ?? "发送通道未接受聚合快照");
             _logger.LogDebug("数据聚合快照已排入发送路由：{Total} 个数据点", _snapshotStore.Count);
+            return true;
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             _logger.LogError(ex, "数据聚合推送失败");
+            return false;
         }
     }
 
+    /// <summary>
+    /// 读取指定设备当前可用于实时展示和发送的数据快照。
+    /// </summary>
     public List<CollectedData> GetDeviceSnapshotData(int deviceId) =>
         _snapshotStore.GetDeviceSnapshots(deviceId).Select(ProjectSnapshot).ToList();
 
@@ -191,6 +214,9 @@ public class DataCollectionService : IDataCollectionRuntime
         }
     }
 
+    /// <summary>
+    /// 按设备和点位标识覆盖运行时值，供受控测试或模拟场景使用。
+    /// </summary>
     public Task OverrideDataPointValueAsync(DataPoint dataPoint, object? value, string deviceCode, DataQuality? quality = null)
     {
         var collectedData = new CollectedData
@@ -209,6 +235,9 @@ public class DataCollectionService : IDataCollectionRuntime
         return SetDataSnapshotAsync(collectedData, replaceExisting: true);
     }
 
+    /// <summary>
+    /// 启动所有已启用设备的采集任务。
+    /// </summary>
     public async Task StartAllAsync(CancellationToken cancellationToken)
     {
         _applicationCancellationToken = cancellationToken;
@@ -514,11 +543,12 @@ public class DataCollectionService : IDataCollectionRuntime
 
                                 foreach (var collectedData in result.Values)
                                     collectedData.ReadBatchSize = result.RequestedCount;
-                                await runtime.RawDataChannel.PublishBatchAsync(
+                                await runtime.RawDataChannel.EnqueueBatchAsync(
                                     result.Values,
                                     runtime.SessionVersion,
                                     readConfiguration.Version,
-                                    readCancellationToken);
+                                    cts.Token,
+                                    TimeSpan.FromSeconds(2));
 
                                 if (!result.ConnectionHealthy)
                                 {
@@ -562,6 +592,13 @@ public class DataCollectionService : IDataCollectionRuntime
                             catch (OperationCanceledException)
                             {
                                 throw;
+                            }
+                            catch (RawDataAdmissionTimeoutException ex)
+                            {
+                                // 规则处理队列背压不计为设备通信故障；队列已明确报告未接受的样本数。
+                                consecutiveReadFailures = 0;
+                                _logger.LogWarning(ex, "设备 [{DeviceName}] 数据处理入口背压，已接受 {AcceptedCount}/{RequestedCount} 条样本",
+                                    device.Name, ex.AcceptedCount, ex.RequestedCount);
                             }
                             catch (Exception ex)
                             {
@@ -629,7 +666,7 @@ public class DataCollectionService : IDataCollectionRuntime
             {
                 try
                 {
-                    await runtime.RawDataChannel.CompleteAsync();
+                    await runtime.RawDataChannel.CompleteAsync(cancelPendingProcessing: !runtime.PreserveAcceptedSamples);
                 }
                 catch (Exception ex)
                 {
@@ -670,15 +707,26 @@ public class DataCollectionService : IDataCollectionRuntime
         runtime.Completion = runTask;
     }
 
-    public async Task StopDeviceAsync(int deviceId, CancellationToken cancellationToken = default)
+    /// <summary>
+    /// 停止指定设备的采集任务并释放其通信资源。
+    /// </summary>
+    public Task StopDeviceAsync(int deviceId, CancellationToken cancellationToken = default) =>
+        StopDeviceCoreAsync(deviceId, cancellationToken, preserveSnapshot: false);
+
+    private async Task StopDeviceCoreAsync(int deviceId, CancellationToken cancellationToken, bool preserveSnapshot)
     {
         using var lifecycleLock = await _deviceLifecycleLocks.LockAsync(deviceId, cancellationToken);
+        if (preserveSnapshot && _deviceTasks.TryGetValue(deviceId, out var stoppingRuntime))
+            stoppingRuntime.PreserveAcceptedSamples = true;
         await StopDeviceRuntimeCoreAsync(deviceId, cancellationToken);
 
-        lock (_snapshotStore.SyncRoot)
+        if (!preserveSnapshot)
         {
-            ClearDeviceSnapshotData(deviceId);
-            _deviceDataPoints.TryRemove(deviceId, out _);
+            lock (_snapshotStore.SyncRoot)
+            {
+                ClearDeviceSnapshotData(deviceId);
+                _deviceDataPoints.TryRemove(deviceId, out _);
+            }
         }
 
         _runtimeStateStore.MarkStopped(deviceId, "Device stopped");
@@ -723,18 +771,24 @@ public class DataCollectionService : IDataCollectionRuntime
             _deviceTasks.TryRemove(deviceId, out _);
     }
 
-    public async Task StopAllAsync(CancellationToken cancellationToken = default)
+    /// <summary>
+    /// 停止所有设备的采集任务并等待后台工作结束。
+    /// </summary>
+    public async Task StopAllAsync(CancellationToken cancellationToken = default, bool preserveSnapshotsForShutdown = false)
     {
         lock (_shutdownSync)
             _isStopping = 1;
 
         var stopTasks = _deviceTasks.Keys
-            .Select(deviceId => StopDeviceAsync(deviceId, cancellationToken))
+            .Select(deviceId => StopDeviceCoreAsync(deviceId, cancellationToken, preserveSnapshotsForShutdown))
             .ToArray();
         await Task.WhenAll(stopTasks);
         _logger.LogInformation("所有采集任务已停止");
     }
 
+    /// <summary>
+    /// 重新加载指定设备配置，并按最新配置恢复采集任务。
+    /// </summary>
     public async Task ReloadDeviceAsync(int deviceId, CancellationToken cancellationToken)
     {
         using var scope = _serviceProvider.CreateScope();
@@ -792,12 +846,15 @@ public class DataCollectionService : IDataCollectionRuntime
             enabledPoints.Count);
     }
 
-    public async Task StopAggregatorAsync()
+    /// <summary>
+    /// 停止数据聚合任务并结束尚未完成的聚合周期。
+    /// </summary>
+    public async Task StopAggregatorAsync(bool flushFinalSnapshot = false)
     {
-        if (_aggregatorCts != null)
+        var aggregatorCts = Interlocked.Exchange(ref _aggregatorCts, null);
+        if (aggregatorCts != null)
         {
-            await _aggregatorCts.CancelAsync();
-            _aggregatorCts.Dispose();
+            await aggregatorCts.CancelAsync();
 
             if (_aggregatorTask != null)
             {
@@ -809,15 +866,27 @@ public class DataCollectionService : IDataCollectionRuntime
                 {
                 }
             }
+            aggregatorCts.Dispose();
+            _aggregatorTask = null;
 
             _logger.LogInformation("数据聚合器已停止");
         }
 
-        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(2));
-        await FlushSnapshotAsync(cts.Token);
-        _logger.LogInformation("快照已刷新");
+        if (!flushFinalSnapshot)
+            return;
+
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        if (!await FlushSnapshotAsync(cts.Token))
+            throw new InvalidOperationException("网关关闭时最终快照未被发送通道接受；快照仍保留在运行时内存中。");
+
+        var removed = _snapshotStore.ClearAll();
+        _deviceDataPoints.Clear();
+        _logger.LogInformation("网关最终快照已完成通道接受，随后清理 {Count} 个缓存点位", removed);
     }
 
+    /// <summary>
+    /// 按设备标识创建并运行独立采集任务。
+    /// </summary>
     public async Task StartDeviceTaskByIdAsync(int deviceId, CancellationToken cancellationToken = default)
     {
         using var scope = _serviceProvider.CreateScope();
@@ -956,7 +1025,7 @@ public class DataCollectionService : IDataCollectionRuntime
         if (runtime == null)
             return true;
 
-        if (runtime.IsStopping ||
+        if ((runtime.IsStopping && !runtime.PreserveAcceptedSamples) ||
             !_deviceTasks.TryGetValue(runtime.DeviceId, out var currentRuntime) ||
             !ReferenceEquals(currentRuntime, runtime))
         {
@@ -1016,8 +1085,14 @@ public class DataCollectionService : IDataCollectionRuntime
             Name = point.Device.Name
         }
     };
+/// <summary>
+/// 声明设备采集、数据处理与实时快照运行所需的配置项，并集中表达默认值及其业务用途。
+/// </summary>
 
     private sealed record DeviceDataPointConfiguration(long Version, IReadOnlyList<DataPoint> Points);
+/// <summary>
+/// 承载单台设备的运行周期，协调采集启动、停止与运行状态更新。
+/// </summary>
 
     private sealed class DeviceRuntime(int deviceId, long sessionVersion, CancellationTokenSource cancellation)
     {
@@ -1028,7 +1103,11 @@ public class DataCollectionService : IDataCollectionRuntime
         public CancellationTokenSource Cancellation { get; } = cancellation;
         public Task Completion { get; set; } = Task.CompletedTask;
         public RawDataChannel RawDataChannel { get; set; } = null!;
+        public bool PreserveAcceptedSamples { get; set; }
         public bool IsStopping => Volatile.Read(ref _isStopping) != 0;
+        /// <summary>
+        /// 通知设备采集任务退出当前循环并进入释放流程。
+        /// </summary>
         public void RequestStop() => Interlocked.Exchange(ref _isStopping, 1);
     }
 }

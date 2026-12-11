@@ -1,3 +1,4 @@
+// 业务说明：本测试模块围绕设备采集、数据处理与实时快照验证正常流程、异常处理和生命周期边界，确保问题能以自动化场景稳定复现。
 using EdgeGateway.Application.Abstractions.Collection;
 using EdgeGateway.Application.Collection.Models;
 using EdgeGateway.Domain.DataPoints;
@@ -8,6 +9,9 @@ using Microsoft.Extensions.Logging;
 using Xunit;
 
 namespace EdgeGateway.Tests.Unit;
+/// <summary>
+/// 验证设备采集、数据处理与实时快照的关键业务行为，重点覆盖输入边界、失败恢复和并发时的结果一致性。
+/// </summary>
 
 public sealed class CollectionStrategyRegistryTests
 {
@@ -37,6 +41,9 @@ public sealed class CollectionStrategyRegistryTests
         await registry.ReleaseAsync(CollectionProtocol.Simulator, 17, nextRuntime);
         Assert.Equal(2, LeaseTrackingStrategy.DisconnectCount);
     }
+/// <summary>
+/// 按配置协议完成设备采集、数据处理与实时快照交互，并将外部通信结果转换为网关统一业务结果。
+/// </summary>
 
     public sealed class LeaseTrackingStrategy : ICollectionStrategy
     {

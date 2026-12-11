@@ -1,4 +1,5 @@
 ﻿# Visual Studio / .NET
+# 不提交本机编译产物、IDE 用户状态和打包文件。
 [Dd]ebug/
 [Rr]elease/
 x64/
@@ -20,25 +21,30 @@ x86/
 *.exe
 
 # Visual Studio Code
+# 不提交个人工作区设置。
 .vscode/
 
 # Rider / JetBrains
+# 不提交个人 IDE 缓存和项目状态。
 .idea/
 *.iml
 *.ipr
 *.iws
 
 # Node.js / npm
+# 依赖目录和本机下载日志由包管理器重新生成。
 node_modules/
 npm-debug.log
 yarn-error.log
 
 # Vite / Frontend build
+# 前端构建输出可由源码和锁文件重新生成。
 dist/
 build/
 *.local
 
 # Environment files
+# 本机密钥、数据库连接凭据和签名私钥不得进入版本控制。
 .env
 .env.local
 .env.*.local
@@ -48,16 +54,19 @@ deploy/gateway-update-private.pem
 *-private.pem
 
 # OS files
+# 忽略 Windows 和 macOS 自动生成的目录元数据。
 .DS_Store
 Thumbs.db
 desktop.ini
 
 # Test results
+# 自动化测试运行后的结果文件不属于源码。
 [Tt]est[Rr]esult*/
 *.trx
 coverage/
 
 # Temporary files
+# 忽略开发和部署过程生成的临时文件。
 tmp/
 temp/
 *.tmp
@@ -76,8 +85,10 @@ temp/
 .build-verify
 
 # Local dependency cache and database migration backups
+# 本地缓存可重新生成；数据库备份应单独安全保管。
 .pnpm-store/
 *.db.before-*.bak*
 
 # Old local database files retained while Rider holds their connection
+# Rider 调试期间保留的本地数据库文件不提交，避免覆盖其他环境的数据。
 /EdgeGateway.WebApi/*.db*

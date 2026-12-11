@@ -1,3 +1,4 @@
+// 业务说明：按本机网关身份汇总版本和容量信息，使用专属令牌定时上报中心并处理停止与重试。
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using EdgeGateway.Application.Abstractions.Persistence;
@@ -6,6 +7,9 @@ using EdgeGateway.WebApi.Contracts.Gateway;
 using Microsoft.Extensions.Options;
 
 namespace EdgeGateway.WebApi.Operations;
+/// <summary>
+/// 编排网关设备接入、运行管理与数据服务的业务操作，保证校验、状态变更及外部调用按既定顺序完成。
+/// </summary>
 
 public sealed class GatewayManagementHeartbeatService(
     IHttpClientFactory httpClientFactory,

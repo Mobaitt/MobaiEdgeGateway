@@ -1,3 +1,4 @@
+<!-- 业务说明：构建独立网关升级代理，验证签名发布并执行受控部署。 -->
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <OutputType>Exe</OutputType>

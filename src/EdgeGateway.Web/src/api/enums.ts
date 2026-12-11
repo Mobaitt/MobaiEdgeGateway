@@ -1,4 +1,5 @@
-﻿import request from './request'
+﻿// 业务说明：本模块负责管理端设备接入、点位维护和数据通道配置，保持前端交互与网关业务契约一致。
+import request from './request'
 
 /** 获取采集协议选项 */
 export const getCollectionProtocols = () => request.get('/enums/collection-protocols')

@@ -1,3 +1,4 @@
+// 业务说明：本控制器负责点位模板查询、维护及从设备生成模板的接口。
 using EdgeGateway.Application.DataPoints.Templates;
 using EdgeGateway.Domain.DataPoints;
 using EdgeGateway.Domain.Devices;
@@ -10,6 +11,9 @@ using Microsoft.AspNetCore.Mvc;
 
 namespace EdgeGateway.WebApi.Controllers;
 
+/// <summary>
+/// 本控制器负责点位模板查询、维护及从设备生成模板的接口。
+/// </summary>
 [ApiController]
 [Authorize]
 [Route("api/datapoint-templates")]
@@ -22,6 +26,9 @@ public class DataPointTemplatesController : ControllerBase
         _templateService = templateService;
     }
 
+    /// <summary>
+    /// 按采集协议筛选并列出可复用的点位模板。
+    /// </summary>
     [Authorize(Policy = GatewayPermissions.DataPointRead)]
     [HttpGet]
     public async Task<IActionResult> GetAll([FromQuery] CollectionProtocol? protocol = null)
@@ -31,6 +38,9 @@ public class DataPointTemplatesController : ControllerBase
             templates.Select(DataPointTemplateResponse.FromEntity).ToList()));
     }
 
+    /// <summary>
+    /// 读取指定点位模板及其点位明细。
+    /// </summary>
     [Authorize(Policy = GatewayPermissions.DataPointRead)]
     [HttpGet("{id:int}")]
     public async Task<IActionResult> GetById(int id)
@@ -41,6 +51,9 @@ public class DataPointTemplatesController : ControllerBase
             : Ok(ApiResponse<DataPointTemplateDetailResponse>.Ok(DataPointTemplateDetailResponse.FromEntityWithPoints(template)));
     }
 
+    /// <summary>
+    /// 按页查询点位模板并应用搜索和协议筛选。
+    /// </summary>
     [Authorize(Policy = GatewayPermissions.DataPointRead)]
     [HttpGet("paged")]
     public async Task<IActionResult> GetPaged(
@@ -55,6 +68,9 @@ public class DataPointTemplatesController : ControllerBase
         return Ok(ApiResponse<PagedResponse<DataPointTemplateResponse>>.Ok(result));
     }
 
+    /// <summary>
+    /// 更新点位模板基本信息及其点位映射。
+    /// </summary>
     [Authorize(Policy = GatewayPermissions.DataPointManage)]
     [HttpPut("{id:int}")]
     public async Task<IActionResult> Update(int id, [FromBody] UpdateDataPointTemplateRequest request)
@@ -79,6 +95,9 @@ public class DataPointTemplatesController : ControllerBase
         return Ok(ApiResponse<DataPointTemplateResponse>.Ok(DataPointTemplateResponse.FromEntity(template), "Template updated"));
     }
 
+    /// <summary>
+    /// 根据设备现有点位创建可复用的模板。
+    /// </summary>
     [Authorize(Policy = GatewayPermissions.DataPointManage)]
     [HttpPost("from-device/{deviceId:int}")]
     public async Task<IActionResult> CreateFromDevice(int deviceId, [FromBody] CreateDataPointTemplateRequest request)
@@ -89,6 +108,9 @@ public class DataPointTemplatesController : ControllerBase
             ApiResponse<DataPointTemplateResponse>.Ok(DataPointTemplateResponse.FromEntity(template), "Template created"));
     }
 
+    /// <summary>
+    /// 删除指定点位模板。
+    /// </summary>
     [Authorize(Policy = GatewayPermissions.DataPointManage)]
     [HttpDelete("{id:int}")]
     public async Task<IActionResult> Delete(int id)

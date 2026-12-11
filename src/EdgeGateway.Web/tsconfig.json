@@ -1,11 +1,16 @@
 {
+  // TypeScript 编译器设置：统一前端语法目标、模块解析、路径别名和类型检查范围。
   "compilerOptions": {
+    // 输出目标面向现代浏览器，模块语法由 Vite 在打包阶段处理。
     "target": "ES2020",
+    // 使用 ES 模块并由 Vite 解析浏览器依赖。
     "module": "ESNext",
+    // 让 @/ 路径别名与 Vite 中的 src 别名保持一致。
     "moduleResolution": "Bundler",
     "lib": ["ES2020", "DOM", "DOM.Iterable"],
     "jsx": "preserve",
     "allowJs": false,
+    // 当前工程保留兼容检查级别；noEmit 使此配置只负责校验而不生成 JS 文件。
     "strict": false,
     "noEmit": true,
     "skipLibCheck": true,
@@ -19,5 +24,6 @@
     },
     "types": ["vite/client"]
   },
+  // 管理端的 TypeScript、声明文件和 Vue 页面共同参与类型检查。
   "include": ["src/**/*.ts", "src/**/*.d.ts", "src/**/*.vue"]
 }

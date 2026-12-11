@@ -1,3 +1,4 @@
+// 业务说明：本控制器负责网关升级任务领取、版本发布和执行状态回报接口。
 using System.Text.RegularExpressions;
 using EdgeGateway.Application.Abstractions.Persistence;
 using EdgeGateway.Application.Configuration;
@@ -11,6 +12,9 @@ using Microsoft.Extensions.Options;
 
 namespace EdgeGateway.WebApi.Controllers;
 
+/// <summary>
+/// 本控制器负责网关升级任务领取、版本发布和执行状态回报接口。
+/// </summary>
 [ApiController]
 [Route("api/gateway-management/updates")]
 [Produces("application/json")]
@@ -23,6 +27,9 @@ public sealed class GatewayUpdatesController(
     private static readonly Regex ImageReferencePattern =
         new("^[a-z0-9][a-z0-9.:/_-]*@sha256:[a-f0-9]{64}$", RegexOptions.CultureInvariant | RegexOptions.Compiled);
 
+    /// <summary>
+    /// 获取当前网关待执行的升级任务清单。
+    /// </summary>
     [HttpGet]
     [Authorize(Policy = GatewayPermissions.SystemAdmin)]
     public async Task<IActionResult> GetAssignments(CancellationToken cancellationToken)
@@ -39,6 +46,9 @@ public sealed class GatewayUpdatesController(
         return Ok(ApiResponse<IReadOnlyList<GatewayUpdateAssignmentResponse>>.Ok(response));
     }
 
+    /// <summary>
+    /// 登记新的升级发布版本及其签名清单，供网关后续领取。
+    /// </summary>
     [HttpPost("releases")]
     [Authorize(Policy = GatewayPermissions.SystemAdmin)]
     public async Task<IActionResult> CreateRelease(
@@ -119,6 +129,9 @@ public sealed class GatewayUpdatesController(
         }, "Signed release assigned to gateways."));
     }
 
+    /// <summary>
+    /// 根据网关身份获取已分配升级任务的清单和下载信息。
+    /// </summary>
     [HttpGet("{gatewayId}")]
     [AllowAnonymous]
     public async Task<IActionResult> GetAssignedUpdate(
@@ -142,6 +155,9 @@ public sealed class GatewayUpdatesController(
         return Ok(ApiResponse<GatewayUpdateEnvelope>.Ok(envelope));
     }
 
+    /// <summary>
+    /// 接收网关升级代理上报的执行阶段、结果和错误信息。
+    /// </summary>
     [HttpPost("{gatewayId}/{releaseId}/status")]
     [AllowAnonymous]
     public async Task<IActionResult> ReportUpdateStatus(

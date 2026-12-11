@@ -1,3 +1,4 @@
+// 业务说明：本通信适配模块负责Modbus 点位地址、寄存器读写与设备连接的协议交互，把设备或目标端的数据格式转换为网关统一契约。
 using EdgeGateway.Application.Collection.Models;
 using EdgeGateway.Domain.DataPoints;
 using EdgeGateway.Domain.Modbus;
@@ -7,7 +8,7 @@ using NModbus;
 
 namespace EdgeGateway.Infrastructure.Communication.Modbus;
 
-/// <summary>Executes cached Modbus read plans and maps each point to a quality-aware sample.</summary>
+/// <summary>按从站、功能码和连续地址读取寄存器，并将每个点位转换为带质量状态的采样结果。</summary>
 internal sealed class ModbusReader
 {
     private readonly ILogger _logger;

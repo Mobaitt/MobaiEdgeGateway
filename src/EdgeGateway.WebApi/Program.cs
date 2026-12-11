@@ -1,3 +1,4 @@
+// 业务说明：组装网关 API、认证授权、跨域与防伪中间件、设备上报、健康检查及前端静态资源服务。
 using EdgeGateway.Host;
 using EdgeGateway.Infrastructure.Persistence.Sqlite;
 using EdgeGateway.Infrastructure.Communication.WebSocket;
@@ -25,7 +26,7 @@ using OpenTelemetry.Trace;
 if (args.Length > 0 && string.Equals(args[0], "--driver-plugin-worker", StringComparison.OrdinalIgnoreCase))
     return await DriverPluginWorkerCommand.ExecuteAsync(args);
 
-// Offline/online SQLite backup command. It exits before building the web host.
+// 离线或在线 SQLite 备份命令在创建 Web Host 前处理，避免备份工具启动 API 和采集后台服务。
 if (args.Length > 0 && string.Equals(args[0], "--backup-db", StringComparison.OrdinalIgnoreCase))
     return await SqliteBackupCommand.ExecuteAsync(args);
 if (args.Length > 0 && string.Equals(args[0], "--restore-db", StringComparison.OrdinalIgnoreCase))
@@ -208,7 +209,8 @@ builder.Services.AddSingleton<HttpIngressApiKeyValidator>();
 // ========== 健康检查：存活探针不依赖外部资源，就绪探针检查数据库 ===========
 builder.Services.AddHealthChecks()
     .AddCheck("self", () => HealthCheckResult.Healthy(), tags: ["live"])
-    .AddCheck<DatabaseReadinessHealthCheck>("database", tags: ["ready"]);
+    .AddCheck<DatabaseReadinessHealthCheck>("database", tags: ["ready"])
+    .AddCheck<SendChannelReadinessHealthCheck>("sending-channels", tags: ["ready"]);
 
 // ========== 后台采集服务 ==========
 builder.Services.AddHostedService<GatewayWorker>();

@@ -32,7 +32,7 @@ dotnet user-secrets set "Authentication:Users:0:Permissions:0" "system:admin"
 
 ## HTTP 主动上报
 
-`/api/http-data/*` 不接受浏览器登录 Cookie，必须提供独立的 `X-API-Key` 请求头。设置环境变量 `Authentication__HttpIngressApiKey`，值至少 32 个字符，并通过部署环境的密钥管理功能分发给上报客户端。未配置密钥时，上报入口拒绝请求。
+`/api/http-data/*` 不接受浏览器登录 Cookie，必须提供独立的 `X-API-Key` 请求头。设置环境变量 `Authentication__HttpIngressApiKey`，值至少 32 个 UTF-8 字节，并通过部署环境的密钥管理功能分发给上报客户端。密钥轮换期间可配置 `Authentication__HttpIngressApiKeys__0`、`__1` 等新旧密钥，客户端切换完成后移除旧密钥。未配置密钥时，上报入口拒绝请求；入口按来源 IP 进行全局速率限制。
 
 ## 网络与开发环境
 

@@ -1,3 +1,4 @@
+// 业务说明：本契约模块声明设备采集、数据处理与实时快照所依赖的接口边界，使应用业务不直接依赖具体协议或存储实现。
 using EdgeGateway.Application.Collection.Models;
 using EdgeGateway.Domain.DataPoints;
 using EdgeGateway.Domain.Devices;
