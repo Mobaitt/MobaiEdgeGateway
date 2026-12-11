@@ -21,6 +21,7 @@ public class ChannelLifecycleTests
         var (channel, data) = await AddChannelAsync(context, SendProtocol.Mqtt);
         await context.Sender.InitializeChannelsAsync();
         await context.Sender.DispatchAsync([data]);
+        await WaitUntilAsync(() => recording.SendCount == 1);
         Assert.Equal(1, recording.SendCount);
 
         channel.Protocol = SendProtocol.Http;
@@ -28,12 +29,12 @@ public class ChannelLifecycleTests
         channel.Endpoint = "updated";
         await context.Management.UpdateChannelAsync(channel);
         await context.Sender.DispatchAsync([data]);
+        var updatedEndpoint = await WaitForEndpointStatusAsync(context, "/api/http-data/updated", 200);
 
         Assert.True(recording.Disposed);
         Assert.Equal(1, recording.SendCount);
-        var response = await ReadEndpointAsync(context, "/api/http-data/updated");
-        Assert.Equal(200, response.Status);
-        Assert.Contains("test.value", response.Body);
+        Assert.Equal(200, updatedEndpoint.Status);
+        Assert.Contains("test.value", updatedEndpoint.Body);
     }
 
     [Theory]
@@ -47,7 +48,7 @@ public class ChannelLifecycleTests
         var (channel, data) = await AddChannelAsync(context, SendProtocol.Http);
         await context.Sender.InitializeChannelsAsync();
         await context.Sender.DispatchAsync([data]);
-        Assert.Equal(200, (await ReadEndpointAsync(context, "/api/http-data/original")).Status);
+        Assert.Equal(200, (await WaitForEndpointStatusAsync(context, "/api/http-data/original", 200)).Status);
 
         if (action == "delete") await context.Management.DeleteChannelAsync(channel.Id);
         else
@@ -63,7 +64,8 @@ public class ChannelLifecycleTests
         var oldResponse = await ReadEndpointAsync(context, "/api/http-data/original");
         Assert.Equal(404, oldResponse.Status);
         Assert.Equal("Not Found", oldResponse.Body);
-        if (action == "rename") Assert.Equal(200, (await ReadEndpointAsync(context, "/api/http-data/new-path")).Status);
+        if (action == "rename")
+            Assert.Equal(200, (await WaitForEndpointStatusAsync(context, "/api/http-data/new-path", 200)).Status);
     }
 
     [Fact]
@@ -113,10 +115,38 @@ public class ChannelLifecycleTests
         return (http.Response.StatusCode, await reader.ReadToEndAsync());
     }
 
+    private static async Task<(int Status, string Body)> WaitForEndpointStatusAsync(
+        GatewayTestContext context,
+        string path,
+        int expectedStatus)
+    {
+        (int Status, string Body) response = default;
+        for (var attempt = 0; attempt < 100; attempt++)
+        {
+            response = await ReadEndpointAsync(context, path);
+            if (response.Status == expectedStatus)
+                return response;
+            await Task.Delay(10);
+        }
+        return response;
+    }
+
+    private static async Task WaitUntilAsync(Func<bool> predicate)
+    {
+        for (var attempt = 0; attempt < 500; attempt++)
+        {
+            if (predicate())
+                return;
+            await Task.Delay(10);
+        }
+        Assert.True(predicate(), "Timed out waiting for the channel worker.");
+    }
+
     public sealed class RecordingStrategy : ISendStrategy
     {
         public bool Disposed { get; private set; }
-        public int SendCount { get; private set; }
+        private int _sendCount;
+        public int SendCount => Volatile.Read(ref _sendCount);
         public bool BlockSend { get; init; }
         public TaskCompletionSource Started { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public TaskCompletionSource Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -128,7 +158,7 @@ public class ChannelLifecycleTests
             Started.TrySetResult();
             if (BlockSend) await Release.Task.WaitAsync(cancellationToken);
             Assert.False(Disposed);
-            SendCount++;
+            Interlocked.Increment(ref _sendCount);
             return SendResult.Success(package.DataList.Count());
         }
         public Task DisposeAsync() { Disposed = true; return Task.CompletedTask; }

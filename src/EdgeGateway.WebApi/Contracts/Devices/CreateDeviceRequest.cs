@@ -22,11 +22,18 @@ public class CreateDeviceRequest
     [EnumDataType(typeof(CollectionProtocol), ErrorMessage = "不支持的通信协议")]
     public CollectionProtocol Protocol { get; set; }
 
+    /// <summary>Optional existing physical connection to share explicitly.</summary>
+    public int? ConnectionId { get; set; }
+
     [Required(ErrorMessage = "设备地址不能为空")]
     [MaxLength(200)]
     public string Address { get; set; } = string.Empty;
 
     public int? Port { get; set; }
+
+    /// <summary>JSON settings for the selected southbound driver; secret values are optional on update.</summary>
+    [MaxLength(10000)]
+    public string DriverConfigurationJson { get; set; } = "{}";
 
     [Range(0, 1, ErrorMessage = "Modbus 通信方式无效")]
     public int ModbusMode { get; set; }

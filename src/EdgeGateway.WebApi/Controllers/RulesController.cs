@@ -2,6 +2,8 @@ using EdgeGateway.Application.Rules;
 using EdgeGateway.Domain.Rules;
 using EdgeGateway.WebApi.Contracts.Common;
 using EdgeGateway.WebApi.Contracts.Rules;
+using EdgeGateway.WebApi.Security;
+using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 
 namespace EdgeGateway.WebApi.Controllers;
@@ -10,6 +12,7 @@ namespace EdgeGateway.WebApi.Controllers;
 /// 规则管理控制器
 /// </summary>
 [ApiController]
+[Authorize(Policy = GatewayPermissions.RuleManage)]
 [Route("api/[controller]")]
 public class RulesController : ControllerBase
 {

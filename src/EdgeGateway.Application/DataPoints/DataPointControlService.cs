@@ -1,6 +1,5 @@
 using EdgeGateway.Application.Abstractions.Collection;
 using EdgeGateway.Application.Abstractions.Persistence;
-using EdgeGateway.Application.Collection;
 using EdgeGateway.Application.Collection.Models;
 using EdgeGateway.Application.Exceptions;
 using EdgeGateway.Domain.DataPoints;
@@ -19,14 +18,14 @@ public class DataPointControlService
     private readonly IDataPointRepository _dataPointRepository;
     private readonly IDeviceRepository _deviceRepository;
     private readonly ICollectionStrategyRegistry _strategyRegistry;
-    private readonly DataCollectionService _collectionService;
+    private readonly IDataCollectionRuntime _collectionService;
     private readonly ILogger<DataPointControlService> _logger;
 
     public DataPointControlService(
         IDataPointRepository dataPointRepository,
         IDeviceRepository deviceRepository,
         ICollectionStrategyRegistry strategyRegistry,
-        DataCollectionService collectionService,
+        IDataCollectionRuntime collectionService,
         ILogger<DataPointControlService> logger)
     {
         _dataPointRepository = dataPointRepository;
@@ -56,7 +55,7 @@ public class DataPointControlService
         if (!device.IsEnabled)
             throw new InvalidOperationException("The target device is disabled");
 
-        var strategy = _strategyRegistry.Resolve(device.Protocol, device.Id);
+        var strategy = _strategyRegistry.Resolve(device);
         object? actualValue = null;
 
         try
@@ -68,7 +67,8 @@ public class DataPointControlService
             CollectedData? readBack = null;
             try
             {
-                await strategy.ReadAsync([dataPoint], collected => readBack = collected, cancellationToken);
+                var readResult = await strategy.ReadBatchCompatibleAsync([dataPoint], cancellationToken);
+                readBack = readResult.Values.FirstOrDefault();
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
@@ -90,10 +90,23 @@ public class DataPointControlService
         finally
         {
             // 采集任务拥有连接生命周期。没有采集任务时，控制请求负责释放临时连接。
-            if (!_collectionService.IsDeviceCollecting(device.Id))
+            try
             {
-                try { await strategy.DisconnectAsync(CancellationToken.None); }
-                catch (Exception ex) { _logger.LogWarning(ex, "Failed to disconnect after point control: {Tag}", dataPoint.Tag); }
+                if (!_collectionService.IsDeviceCollecting(device.Id))
+                    await strategy.DisconnectAsync(CancellationToken.None);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Failed to disconnect after point control: {Tag}", dataPoint.Tag);
+            }
+
+            try
+            {
+                await _strategyRegistry.ReleaseAsync(device.Protocol, device.Id, strategy);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Failed to release strategy after point control: {Tag}", dataPoint.Tag);
             }
         }
         _logger.LogInformation(

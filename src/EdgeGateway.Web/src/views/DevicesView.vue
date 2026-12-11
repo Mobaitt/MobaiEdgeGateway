@@ -119,6 +119,7 @@
       v-model="dialogVisible"
       :editing-device="editingDevice"
       :protocol-options="CollectionProtocolOptions"
+      :driver-definitions="driverDefinitions"
       :submitting="submitting"
       @submit="handleSubmit"
       @close="handleDialogClose"
@@ -137,13 +138,15 @@ import DeviceDialog from '@/dialogs/device/DeviceDialog.vue'
 import { useConfirmDelete } from '@/composables/useConfirmDelete'
 import { createDevice, deleteDevice, getDevices, toggleDevice as apiToggle, updateDevice } from '@/api/device'
 import { getCollectionProtocols } from '@/api/enums'
+import { getDrivers } from '@/api/drivers'
 import { formatInterval } from '@/api/constants'
-import type { DeviceItem } from '@/types'
+import type { DeviceItem, DriverDefinitionItem } from '@/types'
 
 const router = useRouter()
 const { confirm: confirmDeleteFn } = useConfirmDelete()
 const devices = ref<DeviceItem[]>([])
 const CollectionProtocolOptions = ref<any[]>([])
+const driverDefinitions = ref<DriverDefinitionItem[]>([])
 
 const searchText = ref('')
 const filterProtocol = ref<number | null>(null)
@@ -162,6 +165,15 @@ const loadCollectionProtocols = async () => {
     CollectionProtocolOptions.value = (res as any).data || []
   } catch (error) {
     console.error('加载采集协议失败:', error)
+  }
+}
+
+const loadDrivers = async () => {
+  try {
+    const res = await getDrivers()
+    driverDefinitions.value = (res as { data?: DriverDefinitionItem[] }).data ?? []
+  } catch (error) {
+    console.error('加载南向驱动配置失败:', error)
   }
 }
 
@@ -239,12 +251,14 @@ const manualRefresh = async () => {
   }
 }
 
-const openCreate = () => {
+const openCreate = async () => {
+  if (driverDefinitions.value.length === 0) await loadDrivers()
   editingDevice.value = null
   dialogVisible.value = true
 }
 
-const openEdit = (row: DeviceItem) => {
+const openEdit = async (row: DeviceItem) => {
+  if (driverDefinitions.value.length === 0) await loadDrivers()
   editingDevice.value = row
   dialogVisible.value = true
 }
@@ -340,6 +354,7 @@ const formatDateTime = (value?: string | null) => {
 onMounted(() => {
   fetchDevices()
   loadCollectionProtocols()
+  loadDrivers()
   startAutoRefresh()
 })
 

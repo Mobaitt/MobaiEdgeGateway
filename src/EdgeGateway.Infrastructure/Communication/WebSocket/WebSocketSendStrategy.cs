@@ -73,13 +73,13 @@ public class WebSocketSendStrategy : ISendStrategy
         {
             // 构建推送数据（包含所有数据点，不过滤质量）
             // 格式统一为：{ "name": "DEV_SIMULATOR_001.DEV_SIMULATOR_001.Temperature", "value": 61.42, "unit": "℃", "quality": "Good" }
-            var payload = new
+            var payload = new Dictionary<string, object?>
             {
-                type = "data",
-                timestamp = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
-                channelCode = package.Channel.Code,
-                channelName = package.Channel.Name,
-                data = package.DataList
+                ["type"] = "data",
+                ["timestamp"] = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+                ["channelCode"] = package.Channel.Code,
+                ["channelName"] = package.Channel.Name,
+                ["data"] = package.DataList
                     .Select(d => new
                     {
                         name = d.Tag,  // 保持原有 Tag 字段，兼容既有接收端
@@ -89,13 +89,21 @@ public class WebSocketSendStrategy : ISendStrategy
                         quality = d.Quality.ToString()
                     })
             };
+            if (package.Channel.EnableOfflineStorage)
+                payload["messageId"] = package.MessageId;
 
             var json = JsonSerializer.Serialize(payload);
 
             // 推送给订阅该主题的客户端
-            await _connectionManager.BroadcastToTopicAsync(_subscribeTopic, json);
+            var recipients = await _connectionManager.BroadcastToTopicAsync(_subscribeTopic, json, cancellationToken);
+            if (package.Channel.EnableOfflineStorage && recipients == 0)
+                return SendResult.Failure("No connected subscriber for reliable WebSocket delivery.");
 
             return SendResult.Success(package.DataList.Count());
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
         }
         catch (Exception ex)
         {

@@ -154,7 +154,7 @@ import {computed, onMounted, ref} from 'vue'
 import {DataLine, Monitor, Refresh, Share} from '@element-plus/icons-vue'
 import PageHeader from '@/components/PageHeader.vue'
 import {getGatewayStatus} from '@/api/gateway'
-import {getDevices} from '@/api/device'
+import {getDevices, getDataPoints} from '@/api/device'
 import {getChannels} from '@/api/channel'
 import {CollectionProtocol, DataValueType, SendProtocol} from '@/api/constants'
 import type {GatewayStatus} from '@/types'
@@ -309,9 +309,7 @@ const refresh = async () => {
     allDevices.value = ((deviceRes as { data?: unknown[] })?.data ?? []) as typeof allDevices.value
     
     // 数据点接口按设备拆分，这里聚合为首页统一统计口径。
-    const dataPointPromises = allDevices.value.map(device =>
-      fetch(`/api/devices/${device.id}/datapoints`).then(res => res.json())
-    )
+    const dataPointPromises = allDevices.value.map(device => getDataPoints(device.id))
     const dataPointResults = await Promise.all(dataPointPromises)
     allDataPoints.value = dataPointResults.flatMap((res: any) => res.data || [])
 

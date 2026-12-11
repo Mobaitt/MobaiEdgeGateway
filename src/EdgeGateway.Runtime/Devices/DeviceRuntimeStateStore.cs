@@ -1,6 +1,8 @@
 using System.Collections.Concurrent;
 
-namespace EdgeGateway.Application.Devices.Runtime;
+using EdgeGateway.Application.Devices.Runtime;
+
+namespace EdgeGateway.Runtime.Devices;
 
 public class DeviceRuntimeStateStore
 {

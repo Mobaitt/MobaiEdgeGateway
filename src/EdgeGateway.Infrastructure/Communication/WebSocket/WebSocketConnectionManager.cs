@@ -69,12 +69,13 @@ public class WebSocketConnectionManager
     /// <summary>
     /// 广播消息给订阅指定主题的所有客户端
     /// </summary>
-    public async Task BroadcastToTopicAsync(string topic, string message)
+    public async Task<int> BroadcastToTopicAsync(string topic, string message, CancellationToken cancellationToken = default)
     {
         var clients = GetClientsByTopic(topic);
         var clientList = clients.ToList();
-        var tasks = clientList.Select(c => c.SendAsync(message));
+        var tasks = clientList.Select(c => c.SendAsync(message, cancellationToken));
         await Task.WhenAll(tasks);
+        return clientList.Count;
     }
 
     /// <summary>
@@ -167,7 +168,14 @@ public class WebSocketClient
                 true,
                 timeoutCts.Token);
         }
-        catch (OperationCanceledException) { _logger.LogWarning("向客户端 {ClientId} 发送消息超时或已取消，关闭连接", _clientId); _isClosed = true; _webSocket.Abort(); }
+        catch (OperationCanceledException)
+        {
+            _logger.LogWarning("向客户端 {ClientId} 发送消息超时或已取消，关闭连接", _clientId);
+            _isClosed = true;
+            _webSocket.Abort();
+            if (cancellationToken.IsCancellationRequested)
+                throw;
+        }
         catch (Exception ex)
         {
             _logger.LogError(ex, "向客户端 {ClientId} 发送消息失败", _clientId);

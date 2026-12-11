@@ -1,4 +1,5 @@
 using EdgeGateway.Domain.DataPoints;
+using EdgeGateway.Domain.Connections;
 using EdgeGateway.Domain.Modbus;
 
 namespace EdgeGateway.Domain.Devices;
@@ -23,6 +24,9 @@ public class Device
     /// <summary>通信协议类型（Modbus、OpcUA 等）</summary>
     public CollectionProtocol Protocol { get; set; }
 
+    /// <summary>稳定的南向驱动标识；旧 Protocol 枚举继续保留用于兼容。</summary>
+    public string DriverId { get; set; } = string.Empty;
+
     /// <summary>设备IP地址或串口号</summary>
     public string Address { get; set; } = string.Empty;
 
@@ -35,6 +39,10 @@ public class Device
     public int ModbusDataBits { get; set; } = 8;
     public ModbusParity ModbusParity { get; set; } = ModbusParity.None;
     public ModbusStopBits ModbusStopBits { get; set; } = ModbusStopBits.One;
+
+    /// <summary>Shared physical connection. Nullable for simulator and legacy non-Modbus drivers.</summary>
+    public int? ConnectionId { get; set; }
+    public Connection? Connection { get; set; }
 
     /// <summary>设备是否启用</summary>
     public bool IsEnabled { get; set; } = true;

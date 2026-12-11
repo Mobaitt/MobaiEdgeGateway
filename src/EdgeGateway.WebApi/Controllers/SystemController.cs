@@ -1,5 +1,7 @@
 using EdgeGateway.Application.Configuration;
 using EdgeGateway.WebApi.Contracts.Common;
+using EdgeGateway.WebApi.Security;
+using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.Options;
 
@@ -9,6 +11,7 @@ namespace EdgeGateway.WebApi.Controllers;
 /// 系统管理控制器
 /// </summary>
 [ApiController]
+[Authorize(Policy = GatewayPermissions.DeviceRead)]
 [Route("api/[controller]")]
 public class SystemController : ControllerBase
 {

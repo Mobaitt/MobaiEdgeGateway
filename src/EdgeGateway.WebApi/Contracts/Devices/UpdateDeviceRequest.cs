@@ -7,6 +7,9 @@ namespace EdgeGateway.WebApi.Contracts.Devices;
 /// </summary>
 public class UpdateDeviceRequest
 {
+    /// <summary>Optional existing physical connection to share explicitly.</summary>
+    public int? ConnectionId { get; set; }
+
     [Required(ErrorMessage = "设备名称不能为空")]
     [MaxLength(100)]
     public string Name { get; set; } = string.Empty;
@@ -18,6 +21,10 @@ public class UpdateDeviceRequest
     public string Address { get; set; } = string.Empty;
 
     public int? Port { get; set; }
+
+    /// <summary>JSON settings for the selected southbound driver; leave secret fields empty to retain them.</summary>
+    [MaxLength(10000)]
+    public string? DriverConfigurationJson { get; set; }
 
     [Range(0, 1, ErrorMessage = "Modbus 通信方式无效")]
     public int ModbusMode { get; set; }

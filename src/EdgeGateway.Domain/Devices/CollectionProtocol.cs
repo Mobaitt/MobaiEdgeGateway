@@ -23,5 +23,8 @@ public enum CollectionProtocol
     /// <summary>
     /// S7 PLC（西门子）
     /// </summary>
-    S7 = 4
+    S7 = 4,
+
+    /// <summary>MQTT broker subscription.</summary>
+    Mqtt = 5
 }

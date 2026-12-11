@@ -1,0 +1,27 @@
+[Unit]
+Description=Mobai Edge Gateway signed update agent
+After=network-online.target docker.service
+Wants=network-online.target
+Requires=docker.service
+
+[Service]
+Type=simple
+User=mobai-gateway-updater
+SupplementaryGroups=docker
+WorkingDirectory=/opt/mobai-edge-gateway-updater
+ExecStart=/usr/bin/dotnet /opt/mobai-edge-gateway-updater/EdgeGateway.Updater.dll --config /etc/mobai-edge-gateway/updater.json
+Restart=always
+RestartSec=10
+TimeoutStopSec=30
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+
+[Install]
+WantedBy=multi-user.target

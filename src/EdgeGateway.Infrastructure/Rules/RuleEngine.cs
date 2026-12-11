@@ -287,14 +287,34 @@ public class RuleEngine : IRuleEngine
                     triggeredRules.Add(rule.Name);
                 }
             }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
             catch (Exception ex)
             {
                 _logger.LogError(ex, "规则 [{RuleName}] 执行异常", rule.Name);
 
+                var error = $"规则执行异常：{ex.Message}";
                 if (rule.OnFailure == FailureAction.Reject)
                 {
-                    return RuleExecutionResult.Fail($"规则执行异常：{ex.Message}", shouldReject: true);
+                    return RuleExecutionResult.Fail(error, shouldReject: true, quality: DataQuality.Rejected);
                 }
+
+                if (rule.OnFailure == FailureAction.DefaultValue)
+                {
+                    var defaultValue = GetDefaultValue(rule);
+                    if (defaultValue == null)
+                        return RuleExecutionResult.Fail($"{error}；未配置有效默认值", shouldReject: true);
+
+                    currentValue = defaultValue;
+                    triggeredRules.Add(rule.Name);
+                    continue;
+                }
+
+                // 放行只适用于规则上明确配置的 Pass；系统级异常在采集服务中会 fail-closed。
+                _logger.LogWarning("规则 [{RuleName}] 配置为异常放行，继续使用原始值：{Tag}", rule.Name, data.Tag);
+                triggeredRules.Add(rule.Name);
             }
         }
 

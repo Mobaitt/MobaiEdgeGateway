@@ -6,8 +6,8 @@ using EdgeGateway.Infrastructure.Communication.Modbus;
 using System.Net;
 using System.Net.Sockets;
 using Microsoft.Extensions.DependencyInjection;
-using Modbus.Data;
-using Modbus.Device;
+using NModbus;
+using NModbus.Data;
 using Xunit;
 
 namespace EdgeGateway.Tests;
@@ -19,7 +19,7 @@ public class PointDiagnosticTests
     {
         var strategy = new EdgeGateway.Infrastructure.Communication.Modbus.ModbusCollectionStrategy(
             Microsoft.Extensions.Logging.Abstractions.NullLogger<EdgeGateway.Infrastructure.Communication.Modbus.ModbusCollectionStrategy>.Instance);
-        await Assert.ThrowsAsync<IOException>(() => strategy.ReadAsync([], _ => { }));
+        await Assert.ThrowsAsync<IOException>(() => strategy.ReadAsync([], _ => Task.CompletedTask));
     }
 
     [Fact]
@@ -27,10 +27,12 @@ public class PointDiagnosticTests
     {
         using var listener = new TcpListener(IPAddress.Loopback, 0);
         listener.Start();
-        using var slave = ModbusTcpSlave.CreateTcp(1, listener);
-        slave.DataStore = DataStoreFactory.CreateDefaultDataStore();
-        slave.DataStore.HoldingRegisters[1] = 200;
-        var listening = Task.Run(slave.Listen);
+        var factory = new ModbusFactory();
+        ISlaveDataStore dataStore = new SlaveDataStore();
+        dataStore.HoldingRegisters.WritePoints(0, [200]);
+        var slaveNetwork = factory.CreateSlaveNetwork(listener);
+        slaveNetwork.AddSlave(factory.CreateSlave(1, dataStore));
+        var listening = Task.Run(() => slaveNetwork.ListenAsync());
         await using var context = await GatewayTestContext.CreateAsync();
         var point = await context.AddPointAsync();
         point.Device!.Protocol = CollectionProtocol.Modbus;
@@ -44,6 +46,8 @@ public class PointDiagnosticTests
         try
         {
             var service = context.Scope.ServiceProvider.GetRequiredService<DataPointDiagnosticService>();
+            var registry = context.Services.GetRequiredService<CollectionStrategyRegistry>();
+            var retainedStrategy = registry.Resolve(CollectionProtocol.Modbus, point.DeviceId);
             var result = await service.ReadAsync(point.DeviceId, point.Id);
             Assert.Equal(new ushort[] { 200 }, result.Sample.RawRegisters);
             Assert.Equal((short)200, result.Sample.RawValue);
@@ -51,11 +55,12 @@ public class PointDiagnosticTests
             Assert.Equal(DataQuality.Good, result.Sample.Quality);
             Assert.Null(result.Sample.ErrorMessage);
             Assert.Empty(context.Collection.GetDeviceRealtimeData(point.DeviceId));
-            Assert.False(context.Services.GetRequiredService<CollectionStrategyRegistry>().Resolve(CollectionProtocol.Modbus, point.DeviceId).IsConnected);
+            Assert.False(retainedStrategy.IsConnected);
+            await registry.ReleaseAsync(CollectionProtocol.Modbus, point.DeviceId, retainedStrategy);
         }
         finally
         {
-            slave.Dispose();
+            slaveNetwork.Dispose();
             listener.Stop();
             await Task.WhenAny(listening, Task.Delay(2000));
         }

@@ -3,6 +3,12 @@ namespace EdgeGateway.WebApi.Contracts.Gateway;
 /// <summary>网关整体运行状态响应</summary>
 public class GatewayStatusResponse
 {
+    /// <summary>本地网关实例 ID。</summary>
+    public string GatewayId { get; set; } = "edge-gateway-001";
+
+    /// <summary>本地网关展示名称。</summary>
+    public string GatewayName { get; set; } = "Mobai Edge Gateway";
+
     /// <summary>网关服务是否正在运行（能访问到此接口即为运行中）</summary>
     public bool IsRunning { get; set; }
 

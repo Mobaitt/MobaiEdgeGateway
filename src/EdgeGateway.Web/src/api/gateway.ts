@@ -3,6 +3,20 @@ import request from './request'
 /** 获取网关整体运行状态 */
 export const getGatewayStatus = () => request.get('/gateway/status')
 
+/** 获取本中心登记的网关心跳及在线状态 */
+export const getManagedGateways = () => request.get('/gateway-management/gateways')
+
+/** 获取各网关最新更新分配 */
+export const getGatewayUpdateAssignments = () => request.get('/gateway-management/updates')
+
+/** 发布一个按网关签名并分配的不可变镜像版本 */
+export const createGatewayUpdateRelease = (payload: {
+  version: string
+  imageReference: string
+  releaseNotes?: string
+  gatewayIds: string[]
+}) => request.post('/gateway-management/updates/releases', payload)
+
 /** 健康检查 */
 export const healthCheck = () => request.get('/gateway/health')
 

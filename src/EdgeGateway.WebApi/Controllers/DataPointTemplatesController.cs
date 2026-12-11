@@ -4,11 +4,14 @@ using EdgeGateway.Domain.Devices;
 using EdgeGateway.Domain.Modbus;
 using EdgeGateway.WebApi.Contracts.Common;
 using EdgeGateway.WebApi.Contracts.DataPoints;
+using EdgeGateway.WebApi.Security;
+using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 
 namespace EdgeGateway.WebApi.Controllers;
 
 [ApiController]
+[Authorize]
 [Route("api/datapoint-templates")]
 public class DataPointTemplatesController : ControllerBase
 {
@@ -19,6 +22,7 @@ public class DataPointTemplatesController : ControllerBase
         _templateService = templateService;
     }
 
+    [Authorize(Policy = GatewayPermissions.DataPointRead)]
     [HttpGet]
     public async Task<IActionResult> GetAll([FromQuery] CollectionProtocol? protocol = null)
     {
@@ -27,6 +31,7 @@ public class DataPointTemplatesController : ControllerBase
             templates.Select(DataPointTemplateResponse.FromEntity).ToList()));
     }
 
+    [Authorize(Policy = GatewayPermissions.DataPointRead)]
     [HttpGet("{id:int}")]
     public async Task<IActionResult> GetById(int id)
     {
@@ -36,6 +41,7 @@ public class DataPointTemplatesController : ControllerBase
             : Ok(ApiResponse<DataPointTemplateDetailResponse>.Ok(DataPointTemplateDetailResponse.FromEntityWithPoints(template)));
     }
 
+    [Authorize(Policy = GatewayPermissions.DataPointRead)]
     [HttpGet("paged")]
     public async Task<IActionResult> GetPaged(
         [FromQuery] int page = 1,
@@ -49,6 +55,7 @@ public class DataPointTemplatesController : ControllerBase
         return Ok(ApiResponse<PagedResponse<DataPointTemplateResponse>>.Ok(result));
     }
 
+    [Authorize(Policy = GatewayPermissions.DataPointManage)]
     [HttpPut("{id:int}")]
     public async Task<IActionResult> Update(int id, [FromBody] UpdateDataPointTemplateRequest request)
     {
@@ -72,6 +79,7 @@ public class DataPointTemplatesController : ControllerBase
         return Ok(ApiResponse<DataPointTemplateResponse>.Ok(DataPointTemplateResponse.FromEntity(template), "Template updated"));
     }
 
+    [Authorize(Policy = GatewayPermissions.DataPointManage)]
     [HttpPost("from-device/{deviceId:int}")]
     public async Task<IActionResult> CreateFromDevice(int deviceId, [FromBody] CreateDataPointTemplateRequest request)
     {
@@ -81,6 +89,7 @@ public class DataPointTemplatesController : ControllerBase
             ApiResponse<DataPointTemplateResponse>.Ok(DataPointTemplateResponse.FromEntity(template), "Template created"));
     }
 
+    [Authorize(Policy = GatewayPermissions.DataPointManage)]
     [HttpDelete("{id:int}")]
     public async Task<IActionResult> Delete(int id)
     {

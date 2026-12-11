@@ -4,6 +4,7 @@ using EdgeGateway.Application.Collection;
 using EdgeGateway.Application.Collection.Models;
 using EdgeGateway.Application.Configuration;
 using EdgeGateway.Application.Sending.Models;
+using EdgeGateway.Runtime.Collection;
 using EdgeGateway.Domain.Channels;
 using EdgeGateway.Domain.DataPoints;
 using EdgeGateway.Domain.Devices;
@@ -39,7 +40,7 @@ public class CollectionReliabilityTests
         if (callerCancellation) cancellation.CancelAfter(50);
         var point = new DataPoint { Address = "40001", DataType = DataValueType.Int16 };
         var operation = write ? strategy.WriteAsync(point, (short)42, cancellation.Token)
-            : strategy.ReadAsync([point], _ => { }, cancellation.Token);
+            : strategy.ReadAsync([point], _ => Task.CompletedTask, cancellation.Token);
         if (callerCancellation)
             await Assert.ThrowsAnyAsync<OperationCanceledException>(() => operation.WaitAsync(TimeSpan.FromSeconds(2)));
         else
@@ -75,6 +76,7 @@ public class CollectionReliabilityTests
         Assert.Contains("过期", stale.ErrorMessage);
         await (Task)typeof(DataCollectionService).GetMethod("FlushSnapshotAsync", BindingFlags.Instance | BindingFlags.NonPublic)!
             .Invoke(context.Collection, [CancellationToken.None])!;
+        await recorder.Sent.Task.WaitAsync(TimeSpan.FromSeconds(5));
         var sent = Assert.Single(recorder.Values);
         Assert.Null(sent.Value);
         Assert.Equal(DataQuality.Bad, sent.Quality);
@@ -110,7 +112,7 @@ public class CollectionReliabilityTests
     }
 
     [Fact]
-    public void ApplicationHasNoPersistenceOrProtocolImplementationDependency()
+    public void RuntimeHasNoPersistenceOrProtocolImplementationDependency()
     {
         var dependencies = typeof(DataCollectionService).Assembly.GetReferencedAssemblies().Select(assembly => assembly.Name!).ToArray();
         Assert.DoesNotContain(dependencies, name => name.Contains("Infrastructure") || name.Contains("EntityFrameworkCore") || name.Contains("Sqlite") || name.Contains("NModbus") || name.Contains("Newtonsoft"));
@@ -126,12 +128,15 @@ public class CollectionReliabilityTests
     public sealed class RecordingSend : ISendStrategy
     {
         public List<CollectedData> Values { get; } = [];
+        public TaskCompletionSource<CollectedData> Sent { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public string ProtocolName => "LocalFile";
         public Task InitializeAsync(Channel channel, CancellationToken cancellationToken = default) => Task.CompletedTask;
         public Task<SendResult> SendAsync(SendPackage package, CancellationToken cancellationToken = default)
         {
-            Values.AddRange(package.DataList);
-            return Task.FromResult(SendResult.Success(package.DataList.Count()));
+            var values = package.DataList.ToList();
+            Values.AddRange(values);
+            if (values.Count > 0) Sent.TrySetResult(values[0]);
+            return Task.FromResult(SendResult.Success(values.Count));
         }
         public Task DisposeAsync() => Task.CompletedTask;
     }
@@ -145,11 +150,10 @@ public class CollectionReliabilityTests
         public Task ConnectAsync(Device device, CancellationToken cancellationToken = default) => Task.CompletedTask;
         public Task DisconnectAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
         public Task<object?> WriteAsync(DataPoint point, object? value, CancellationToken cancellationToken = default) => Task.FromResult(value);
-        public Task ReadAsync(IEnumerable<DataPoint> points, Action<CollectedData> callback, CancellationToken cancellationToken = default)
+        public async Task ReadAsync(IEnumerable<DataPoint> points, Func<CollectedData, Task> callback, CancellationToken cancellationToken = default)
         {
             if (++_reads > 1) { Failed.TrySetResult(); throw new IOException("Disconnected"); }
-            foreach (var point in points) callback(new CollectedData { DataPointId = point.Id, DeviceId = point.DeviceId, Tag = point.Tag, Value = (short)42 });
-            return Task.CompletedTask;
+            foreach (var point in points) await callback(new CollectedData { DataPointId = point.Id, DeviceId = point.DeviceId, Tag = point.Tag, Value = (short)42 });
         }
     }
 }

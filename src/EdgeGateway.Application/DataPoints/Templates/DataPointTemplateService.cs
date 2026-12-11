@@ -1,5 +1,5 @@
+using EdgeGateway.Application.Abstractions.Collection;
 using EdgeGateway.Application.Abstractions.Persistence;
-using EdgeGateway.Application.Collection;
 using EdgeGateway.Application.Exceptions;
 using EdgeGateway.Domain.DataPoints;
 using EdgeGateway.Domain.Devices;
@@ -15,13 +15,13 @@ public class DataPointTemplateService
     private readonly IDataPointTemplateRepository _templates;
     private readonly IDeviceRepository _devices;
     private readonly IDataPointRepository _points;
-    private readonly DataCollectionService _collectionService;
+    private readonly IDataCollectionRuntime _collectionService;
 
     public DataPointTemplateService(
         IDataPointTemplateRepository templates,
         IDeviceRepository devices,
         IDataPointRepository points,
-        DataCollectionService collectionService)
+        IDataCollectionRuntime collectionService)
     {
         _templates = templates;
         _devices = devices;

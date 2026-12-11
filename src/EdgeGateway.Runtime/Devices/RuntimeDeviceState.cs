@@ -1,11 +1,11 @@
-using System.Collections.Concurrent;
+using EdgeGateway.Application.Devices.Runtime;
 
-namespace EdgeGateway.Application.Devices.Runtime;
+namespace EdgeGateway.Runtime.Devices;
 
 public sealed class RuntimeDeviceState
 {
     private readonly object _syncRoot = new();
-    private readonly Queue<bool> _readResults = new();
+    private readonly Queue<(int SuccessCount, int FailureCount)> _readResults = new();
 
     public int DeviceId { get; }
     public string DeviceName { get; set; }
@@ -88,7 +88,41 @@ public sealed class RuntimeDeviceState
             Status = DeviceRuntimeStatus.Running;
             StatusMessage = "设备运行中";
             StatusChangedAt = DateTime.UtcNow;
-            EnqueueReadResult(true);
+            EnqueueReadResult(1, 0);
+        }
+    }
+
+    public void MarkReadBatchResult(int successCount, int failureCount, string? error, bool connectionHealthy)
+    {
+        successCount = Math.Max(0, successCount);
+        failureCount = Math.Max(0, failureCount);
+        if (successCount + failureCount == 0)
+            return;
+
+        lock (_syncRoot)
+        {
+            IsConnected = connectionHealthy;
+            if (successCount > 0)
+                LastReadAt = DateTime.UtcNow;
+
+            if (failureCount > 0)
+            {
+                LastError = error ?? "一个或多个数据点读取失败";
+                LastFailureAt = DateTime.UtcNow;
+                ConsecutiveReadFailures = successCount == 0 ? ConsecutiveReadFailures + 1 : 0;
+                Status = DeviceRuntimeStatus.Warning;
+                StatusMessage = successCount == 0 ? "数据点读取失败" : "部分数据点读取异常";
+            }
+            else
+            {
+                LastError = null;
+                ConsecutiveReadFailures = 0;
+                Status = connectionHealthy ? DeviceRuntimeStatus.Running : DeviceRuntimeStatus.Warning;
+                StatusMessage = connectionHealthy ? "设备运行中" : "通信链路异常";
+            }
+
+            StatusChangedAt = DateTime.UtcNow;
+            EnqueueReadResult(successCount, failureCount);
         }
     }
 
@@ -102,7 +136,7 @@ public sealed class RuntimeDeviceState
             Status = DeviceRuntimeStatus.Warning;
             StatusMessage = "读取异常";
             StatusChangedAt = DateTime.UtcNow;
-            EnqueueReadResult(false);
+            EnqueueReadResult(0, 1);
         }
     }
 
@@ -149,9 +183,9 @@ public sealed class RuntimeDeviceState
         }
     }
 
-    private void EnqueueReadResult(bool success)
+    private void EnqueueReadResult(int successCount, int failureCount)
     {
-        _readResults.Enqueue(success);
+        _readResults.Enqueue((successCount, failureCount));
         while (_readResults.Count > 1000)
             _readResults.Dequeue();
 
@@ -161,7 +195,9 @@ public sealed class RuntimeDeviceState
             return;
         }
 
-        var failureCount = _readResults.Count(result => !result);
-        ReadFailureRatePercent = failureCount * 100d / _readResults.Count;
+        var totalSuccesses = _readResults.Sum(result => result.SuccessCount);
+        var totalFailures = _readResults.Sum(result => result.FailureCount);
+        var total = totalSuccesses + totalFailures;
+        ReadFailureRatePercent = total == 0 ? 0 : totalFailures * 100d / total;
     }
 }

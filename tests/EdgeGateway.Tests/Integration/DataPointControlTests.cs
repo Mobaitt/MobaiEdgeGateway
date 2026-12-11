@@ -28,7 +28,7 @@ public class DataPointControlTests
         for (var i = 0; i < 30; i++)
         {
             CollectedData? result = null;
-            await reader.ReadAsync([point], data => result = data);
+            await reader.ReadAsync([point], data => { result = data; return Task.CompletedTask; });
             Assert.Equal((short)123, result!.Value);
             Assert.Equal(DataQuality.Good, result.Quality);
         }
@@ -105,11 +105,10 @@ public class DataPointControlTests
             Written = true;
             return Task.FromResult(value);
         }
-        public Task ReadAsync(IEnumerable<DataPoint> points, Action<CollectedData> callback, CancellationToken cancellationToken = default)
+        public async Task ReadAsync(IEnumerable<DataPoint> points, Func<CollectedData, Task> callback, CancellationToken cancellationToken = default)
         {
             if (ThrowOnRead) throw new IOException("Read failed");
-            callback(new CollectedData { Value = Uncertain ? 12 : null, Quality = Uncertain ? DataQuality.Uncertain : DataQuality.Bad });
-            return Task.CompletedTask;
+            await callback(new CollectedData { Value = Uncertain ? 12 : null, Quality = Uncertain ? DataQuality.Uncertain : DataQuality.Bad });
         }
     }
 }

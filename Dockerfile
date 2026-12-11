@@ -13,13 +13,16 @@ RUN npm run build --prefix ./src/EdgeGateway.Web
 # =========================
 # .NET 发布阶段
 # =========================
-FROM mcr.microsoft.com/dotnet/sdk:8.0 AS backend-build
+FROM mcr.microsoft.com/dotnet/sdk:10.0 AS backend-build
 
 WORKDIR /src
+COPY global.json ./
 COPY EdgeGateway.sln ./
 COPY src/EdgeGateway.Application/EdgeGateway.Application.csproj ./src/EdgeGateway.Application/
 COPY src/EdgeGateway.Domain/EdgeGateway.Domain.csproj ./src/EdgeGateway.Domain/
 COPY src/EdgeGateway.Host/EdgeGateway.Host.csproj ./src/EdgeGateway.Host/
+COPY src/EdgeGateway.Runtime/EdgeGateway.Runtime.csproj ./src/EdgeGateway.Runtime/
+COPY src/EdgeGateway.DriverSdk/EdgeGateway.DriverSdk.csproj ./src/EdgeGateway.DriverSdk/
 COPY src/EdgeGateway.Infrastructure/EdgeGateway.Infrastructure.csproj ./src/EdgeGateway.Infrastructure/
 COPY src/EdgeGateway.WebApi/EdgeGateway.WebApi.csproj ./src/EdgeGateway.WebApi/
 COPY tests/EdgeGateway.Tests/EdgeGateway.Tests.csproj ./tests/EdgeGateway.Tests/
@@ -36,7 +39,7 @@ RUN dotnet publish src/EdgeGateway.WebApi/EdgeGateway.WebApi.csproj \
 # =========================
 # 运行阶段
 # =========================
-FROM mcr.microsoft.com/dotnet/aspnet:8.0 AS runtime
+FROM mcr.microsoft.com/dotnet/aspnet:10.0 AS runtime
 
 WORKDIR /app
 ENV ASPNETCORE_URLS=http://+:5000
@@ -54,6 +57,6 @@ COPY --from=backend-build /app/publish ./
 EXPOSE 5000
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
-    CMD curl --fail --silent http://localhost:5000/api > /dev/null || exit 1
+    CMD curl --fail --silent http://localhost:5000/health/ready > /dev/null || exit 1
 
 ENTRYPOINT ["dotnet", "EdgeGateway.WebApi.dll"]

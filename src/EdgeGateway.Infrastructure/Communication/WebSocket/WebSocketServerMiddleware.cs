@@ -7,6 +7,7 @@ using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging;
 
 namespace EdgeGateway.Infrastructure.Communication.WebSocket;
@@ -19,13 +20,22 @@ public class WebSocketServerMiddleware
     private readonly RequestDelegate _next;
     private readonly ILogger<WebSocketServerMiddleware> _logger;
     private readonly string _path;
+    private readonly HashSet<string> _allowedOrigins;
     private const int MaxClientMessageBytes = 64 * 1024;
 
-    public WebSocketServerMiddleware(RequestDelegate next, ILogger<WebSocketServerMiddleware> logger)
+    public WebSocketServerMiddleware(
+        RequestDelegate next,
+        ILogger<WebSocketServerMiddleware> logger,
+        IConfiguration configuration)
     {
         _next = next;
         _logger = logger;
         _path = "/ws";
+        _allowedOrigins = configuration.GetSection("Cors:AllowedOrigins").Get<string[]>()?
+            .Select(NormalizeOrigin)
+            .Where(origin => origin != null)
+            .Select(origin => origin!)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase) ?? new HashSet<string>(StringComparer.OrdinalIgnoreCase);
     }
 
     public async Task InvokeAsync(HttpContext context, WebSocketConnectionManager connectionManager)
@@ -36,6 +46,12 @@ public class WebSocketServerMiddleware
         // 只处理 WebSocket 路径
         if (context.Request.Path == _path)
         {
+            if (context.User.Identity?.IsAuthenticated != true)
+            {
+                context.Response.StatusCode = StatusCodes.Status401Unauthorized;
+                return;
+            }
+
             // 记录请求头信息，帮助调试
             _logger.LogInformation(
                 "收到 /ws 请求\n" +
@@ -48,6 +64,12 @@ public class WebSocketServerMiddleware
 
             if (context.WebSockets.IsWebSocketRequest)
             {
+                if (!IsAllowedBrowserOrigin(context))
+                {
+                    context.Response.StatusCode = StatusCodes.Status403Forbidden;
+                    return;
+                }
+
                 await HandleWebSocketRequestAsync(context, connectionManager);
                 return;
             }
@@ -75,6 +97,34 @@ public class WebSocketServerMiddleware
         }
 
         await _next(context);
+    }
+
+    private bool IsAllowedBrowserOrigin(HttpContext context)
+    {
+        if (!context.Request.Headers.TryGetValue("Origin", out var values) || values.Count == 0)
+            return true; // Native clients may omit Origin; authentication remains a separate control.
+
+        if (values.Count != 1)
+            return false;
+
+        var origin = NormalizeOrigin(values[0]);
+        if (origin == null)
+            return false;
+
+        var requestOrigin = NormalizeOrigin($"{context.Request.Scheme}://{context.Request.Host}");
+        return string.Equals(origin, requestOrigin, StringComparison.OrdinalIgnoreCase) || _allowedOrigins.Contains(origin);
+    }
+
+    private static string? NormalizeOrigin(string? value)
+    {
+        if (!Uri.TryCreate(value, UriKind.Absolute, out var uri) ||
+            (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps) ||
+            string.IsNullOrEmpty(uri.Host))
+        {
+            return null;
+        }
+
+        return uri.GetLeftPart(UriPartial.Authority).TrimEnd('/');
     }
 
     private async Task HandleWebSocketRequestAsync(HttpContext context, WebSocketConnectionManager connectionManager)

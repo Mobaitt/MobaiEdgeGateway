@@ -54,33 +54,48 @@
               <el-option label="RTU 串口" :value="1" />
             </el-select>
           </el-form-item>
-          <el-form-item v-if="needAddressPort" :label="addressLabel" prop="address">
-            <el-input v-model="form.address" :placeholder="addressPlaceholder" />
+          <el-form-item
+            v-for="field in driverConfigurationFields"
+            :key="field.name"
+            :label="field.title || field.name"
+            :prop="field.name === 'address' ? 'address' : undefined"
+          >
+            <el-select
+              v-if="field.enum?.length"
+              :model-value="readDriverField(field.name) ?? field.default"
+              @update:model-value="writeDriverField(field.name, $event)"
+            >
+              <el-option
+                v-for="(option, index) in field.enum"
+                :key="String(option)"
+                :label="field.enumNames?.[index] || String(option)"
+                :value="option"
+              />
+            </el-select>
+            <el-switch
+              v-else-if="field.type === 'boolean'"
+              :model-value="Boolean(readDriverField(field.name) ?? field.default ?? false)"
+              @update:model-value="writeDriverField(field.name, $event)"
+            />
+            <el-input-number
+              v-else-if="field.type === 'integer'"
+              :model-value="Number(readDriverField(field.name) ?? field.default ?? 0)"
+              :min="field.minimum"
+              :max="field.maximum"
+              :disabled="field.const !== undefined"
+              :precision="0"
+              controls-position="right"
+              @update:model-value="writeDriverField(field.name, $event)"
+            />
+            <el-input
+              v-else
+              :type="field.format === 'password' ? 'password' : 'text'"
+              :model-value="String(readDriverField(field.name) ?? field.default ?? '')"
+              :placeholder="field.description || ''"
+              :show-password="field.format === 'password'"
+              @update:model-value="writeDriverField(field.name, $event)"
+            />
           </el-form-item>
-          <el-form-item v-if="showPortField" label="TCP 端口">
-            <el-input-number v-model="form.port" :min="1" :max="65535" :precision="0" controls-position="right" />
-          </el-form-item>
-          <template v-if="isModbusRtu">
-            <el-form-item label="波特率">
-              <el-input-number v-model="form.modbusBaudRate" :min="50" :max="1000000" :step="1200" :precision="0" controls-position="right" />
-            </el-form-item>
-            <el-form-item label="数据位">
-              <el-input-number v-model="form.modbusDataBits" :min="8" :max="8" :precision="0" controls-position="right" disabled />
-            </el-form-item>
-            <el-form-item label="校验位">
-              <el-select v-model="form.modbusParity">
-                <el-option label="无校验 (N)" :value="0" />
-                <el-option label="偶校验 (E)" :value="1" />
-                <el-option label="奇校验 (O)" :value="2" />
-              </el-select>
-            </el-form-item>
-            <el-form-item label="停止位">
-              <el-select v-model="form.modbusStopBits">
-                <el-option label="1 位" :value="1" />
-                <el-option label="2 位" :value="2" />
-              </el-select>
-            </el-form-item>
-          </template>
           <el-form-item label="采集周期（ms）" prop="pollingIntervalMs">
             <el-input-number v-model="form.pollingIntervalMs" :min="100" :max="60000" :step="500" controls-position="right" />
           </el-form-item>
@@ -233,13 +248,28 @@ import { MagicStick, QuestionFilled } from '@element-plus/icons-vue'
 import FormSection from '@/components/FormSection.vue'
 import { generateCodeWithTimestamp } from '@/utils/codeGenerate'
 import { CollectionProtocol } from '@/api/constants'
-import type { DeviceItem } from '@/types'
+import type { DeviceItem, DriverDefinitionItem } from '@/types'
+
+interface DriverSchemaField {
+  name: string
+  type?: string
+  title?: string
+  description?: string
+  minimum?: number
+  maximum?: number
+  default?: unknown
+  const?: unknown
+  enum?: Array<string | number>
+  enumNames?: string[]
+  format?: string
+}
 
 interface DeviceForm {
   name: string
   code: string
   description: string
   protocol: number | null
+  driverConfigurationJson: string
   address: string
   port: number | null
   modbusMode: number
@@ -262,6 +292,7 @@ interface Props {
   modelValue: boolean
   editingDevice: DeviceItem | null
   protocolOptions: any[]
+  driverDefinitions: DriverDefinitionItem[]
   submitting: boolean
 }
 
@@ -275,6 +306,7 @@ const props = withDefaults(defineProps<Props>(), {
   modelValue: false,
   editingDevice: null,
   protocolOptions: () => [],
+  driverDefinitions: () => [],
   submitting: false
 })
 
@@ -286,6 +318,7 @@ const form = ref<DeviceForm>({
   code: '',
   description: '',
   protocol: null,
+  driverConfigurationJson: '{}',
   address: '',
   port: null,
   modbusMode: 0,
@@ -329,6 +362,7 @@ const resetForm = () => {
     code: '',
     description: '',
     protocol: null,
+    driverConfigurationJson: '{}',
     address: '',
     port: null,
     modbusMode: 0,
@@ -359,6 +393,7 @@ watch(
         code: device.code ?? '',
         description: device.description ?? '',
         protocol: protocolNum,
+        driverConfigurationJson: device.driverConfigurationJson ?? '{}',
         address: device.address ?? '',
         port: device.port ?? null,
         modbusMode: device.modbusMode ?? 0,
@@ -394,36 +429,72 @@ watch(() => form.value.protocol, (protocol) => {
 })
 
 
-const needAddressPort = computed(() => {
-  const p = form.value.protocol
-  return p !== null && p !== CollectionProtocol.Simulator.value
-})
-
 const isModbusDevice = computed(() => form.value.protocol === CollectionProtocol.Modbus.value)
 const isModbusRtu = computed(() => isModbusDevice.value && form.value.modbusMode === 1)
-const addressLabel = computed(() => isModbusRtu.value ? '串口号' : '设备地址')
+const driverId = computed(() => {
+  if (isModbusDevice.value) return isModbusRtu.value ? 'modbus.rtu' : 'modbus.tcp'
+  if (form.value.protocol === CollectionProtocol.Simulator.value) return 'simulator'
+  if (form.value.protocol === CollectionProtocol.OpcUa.value) return 'opcua.client'
+  if (form.value.protocol === CollectionProtocol.Mqtt.value) return 'mqtt.client'
+  return ''
+})
+const driverConfigurationFields = computed<DriverSchemaField[]>(() => {
+  const definition = props.driverDefinitions.find((item) => item.id === driverId.value)
+  if (!definition) return []
+  try {
+    const schema = JSON.parse(definition.configurationSchema)
+    return Object.entries(schema.properties ?? {}).map(([name, value]) => ({
+      name,
+      ...(value as Omit<DriverSchemaField, 'name'>)
+    }))
+  } catch {
+    return []
+  }
+})
 const connectionFieldsClass = computed(() => ({
-  'connection-fields--no-port': !showPortField.value && !isModbusRtu.value,
-  'connection-fields--simulator': !needAddressPort.value,
+  'connection-fields--no-port': !driverConfigurationFields.value.some((field) => field.name === 'port') && !isModbusRtu.value,
+  'connection-fields--simulator': driverConfigurationFields.value.length === 0,
   'connection-fields--modbus-tcp': isModbusDevice.value && !isModbusRtu.value,
   'connection-fields--modbus-rtu': isModbusRtu.value
 }))
 
-const addressPlaceholder = computed(() => {
-  if (isModbusRtu.value) return 'COM3 或 /dev/ttyUSB0'
-  switch (form.value.protocol) {
-    case CollectionProtocol.Modbus.value: return 'IP 地址或主机名'
-    case CollectionProtocol.OpcUa.value: return 'opc.tcp://host:4840'
-    case CollectionProtocol.S7.value: return 'PLC IP 地址'
-    case CollectionProtocol.Http.value: return 'https://api.example.com/data'
-    default: return '设备地址或 URL'
-  }
-})
+const readMqttTlsSetting = (): boolean => {
+  try { return JSON.parse(form.value.driverConfigurationJson || '{}').useTls === true }
+  catch { return false }
+}
 
-const showPortField = computed(() => {
-  const p = form.value.protocol
-  return (p === CollectionProtocol.Modbus.value && form.value.modbusMode === 0) || p === CollectionProtocol.S7.value
-})
+const readDriverField = (name: string): unknown => ({
+  address: form.value.address,
+  port: form.value.port ?? (driverId.value === 'mqtt.client'
+    ? (form.value.address.toLowerCase().startsWith('mqtts://') || readMqttTlsSetting() ? 8883 : 1883)
+    : undefined),
+  baudRate: form.value.modbusBaudRate,
+  dataBits: form.value.modbusDataBits,
+  parity: form.value.modbusParity,
+  stopBits: form.value.modbusStopBits
+}[name] ?? (() => {
+  try { return JSON.parse(form.value.driverConfigurationJson || '{}')[name] }
+  catch { return undefined }
+})())
+
+const writeDriverField = (name: string, value: unknown) => {
+  switch (name) {
+    case 'address': form.value.address = String(value ?? ''); break
+    case 'port': form.value.port = value == null ? null : Number(value); break
+    case 'baudRate': form.value.modbusBaudRate = Number(value); break
+    case 'dataBits': form.value.modbusDataBits = Number(value); break
+    case 'parity': form.value.modbusParity = Number(value); break
+    case 'stopBits': form.value.modbusStopBits = Number(value); break
+    default: {
+      let configuration: Record<string, unknown> = {}
+      try { configuration = JSON.parse(form.value.driverConfigurationJson || '{}') }
+      catch { configuration = {} }
+      configuration[name] = value
+      form.value.driverConfigurationJson = JSON.stringify(configuration)
+      break
+    }
+  }
+}
 
 const handleModbusModeChange = (mode: number) => {
   if (mode === 1) {
@@ -451,6 +522,20 @@ const handleGenerateCode = () => {
 }
 
 const handleSubmit = async () => {
+  // The simulator has no connection fields in its driver schema, but the legacy API still requires Address.
+  if (form.value.protocol === CollectionProtocol.Simulator.value && !form.value.address.trim()) {
+    form.value.address = 'SIMULATOR'
+  }
+  try {
+    const configuration: Record<string, unknown> = JSON.parse(form.value.driverConfigurationJson || '{}')
+    for (const field of driverConfigurationFields.value) {
+      if (field.name !== 'address' && field.name !== 'port' && configuration[field.name] === undefined && field.default !== undefined)
+        configuration[field.name] = field.default
+    }
+    form.value.driverConfigurationJson = JSON.stringify(configuration)
+  } catch {
+    form.value.driverConfigurationJson = '{}'
+  }
   await formRef.value?.validate()
   emit('submit', { ...form.value })
 }

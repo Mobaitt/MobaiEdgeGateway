@@ -5,13 +5,16 @@ namespace EdgeGateway.WebApi.Contracts.Devices;
 public class DeviceListItem
 {
     public int Id { get; set; }
+    public int? ConnectionId { get; set; }
     public string Name { get; set; } = string.Empty;
     public string Code { get; set; } = string.Empty;
     public string? Description { get; set; }
 
     /// <summary>协议名称（如 "Modbus"、"Simulator"）</summary>
     public string Protocol { get; set; } = string.Empty;
+    public string DriverId { get; set; } = string.Empty;
     public int ProtocolValue { get; set; }
+    public string DriverConfigurationJson { get; set; } = "{}";
     
     /// <summary>采集周期（毫秒）</summary>
     public int PollingIntervalMs { get; set; } = 1000;

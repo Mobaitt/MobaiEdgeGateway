@@ -1,9 +1,11 @@
 using System.Reflection;
 using EdgeGateway.Application.Abstractions.Collection;
 using EdgeGateway.Application.Collection;
+using EdgeGateway.Application.Devices;
 using EdgeGateway.Domain.Devices;
 using EdgeGateway.Host.Hosting;
 using EdgeGateway.Infrastructure.Communication;
+using EdgeGateway.Runtime.Collection;
 using EdgeGateway.WebApi.Controllers;
 using Xunit;
 
@@ -21,9 +23,18 @@ public class LayerBoundaryTests
     [Fact]
     public void ApplicationDoesNotDependOnAdaptersOrHosting()
     {
-        AssertDependencies(typeof(DataCollectionService).Assembly, "EdgeGateway.Infrastructure", "EdgeGateway.Host",
+        AssertDependencies(typeof(DeviceManagementService).Assembly, "EdgeGateway.Runtime", "EdgeGateway.Infrastructure", "EdgeGateway.Host",
             "EdgeGateway.WebApi", "Microsoft.EntityFrameworkCore", "Microsoft.AspNetCore", "NModbus", "MQTTnet");
         Assert.Equal("EdgeGateway.Application.Abstractions.Collection", typeof(ICollectionStrategyRegistry).Namespace);
+    }
+
+    [Fact]
+    public void RuntimeDependsOnApplicationButNotAdaptersOrHosting()
+    {
+        AssertDependencies(typeof(DataCollectionService).Assembly, "EdgeGateway.Infrastructure", "EdgeGateway.Host",
+            "EdgeGateway.WebApi", "Microsoft.EntityFrameworkCore", "Microsoft.AspNetCore", "NModbus", "MQTTnet");
+        Assert.Contains(typeof(DataCollectionService).Assembly.GetReferencedAssemblies(),
+            dependency => dependency.Name == "EdgeGateway.Application");
         Assert.DoesNotContain(typeof(DataCollectionService).Assembly.GetTypes(),
             type => type.Name is "CollectionStrategyRegistry" or "SendStrategyRegistry");
     }

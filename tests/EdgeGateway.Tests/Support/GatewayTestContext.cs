@@ -3,6 +3,7 @@ using EdgeGateway.Infrastructure.Persistence.Sqlite;
 using EdgeGateway.Application.Collection;
 using EdgeGateway.Application.Devices;
 using EdgeGateway.Application.Sending;
+using EdgeGateway.Runtime.Collection;
 using EdgeGateway.Domain.DataPoints;
 using EdgeGateway.Domain.Devices;
 using Microsoft.Data.Sqlite;

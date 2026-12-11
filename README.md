@@ -39,7 +39,9 @@ Linux 在项目根目录执行：
 bash ./deploy.sh
 ```
 
-脚本会先从 `origin/master` 拉取最新代码，再依次停止并移除旧容器、删除旧镜像、构建新镜像并启动服务；数据库和输出文件使用 Docker 命名卷持久化。脚本默认启用演示模式。部署目录需要是已配置远程仓库和访问凭据的 Git 工作区。
+脚本要求 Git 工作区干净，然后从 `origin/master` 拉取代码并构建带提交号的独立镜像。更新前会备份配置数据库和可靠消息数据库，启动新容器后等待 `/health/ready` 通过；失败时自动恢复上一容器。数据库和输出文件使用 Docker 命名卷持久化。脚本默认启用演示模式。部署目录需要是已配置远程仓库和访问凭据的 Git 工作区。
+
+生产配置可放在 `deploy/gateway.env`，或通过 `EDGE_GATEWAY_ENV_FILE` 指定 env 文件；部署和远程更新都会把该文件传给新容器。此文件已加入 `.gitignore`，请勿将认证凭据提交到仓库。
 
 启动完成后访问：
 
@@ -71,6 +73,20 @@ EDGE_GATEWAY_PORT=8080 DEMO_MODE_ENABLED=true bash ./deploy.sh
 ```bash
 bash ./deploy.sh --no-cache
 ```
+
+手动回滚到上一容器版本：
+
+```powershell
+.\deploy.ps1 -Rollback
+```
+
+```bash
+bash ./deploy.sh --rollback
+```
+
+回滚只恢复程序容器；不会自动覆盖运行期间变化过的数据库。更新前数据库备份保存在数据卷的 `/data` 目录中，如新版本已更改数据库结构且旧版本不能兼容，应先停止容器，再按 [数据库备份与恢复](docs/数据库备份与恢复.md) 指引恢复对应备份。
+
+部署脚本在目标 Docker 主机上运行。中心页面支持创建签名发布并分配到网关；独立的主机侧更新代理会验证 RSA 签名和摘要固定镜像，再调用部署脚本完成安装、健康检查和回滚。安装步骤见 [远程网关更新](docs/remote-gateway-updates.md) 与 [主机代理安装说明](deploy/remote-update.md)。
 
 只停止服务：
 

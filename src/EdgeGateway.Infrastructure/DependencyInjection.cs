@@ -7,16 +7,23 @@ using EdgeGateway.Domain.Channels;
 using EdgeGateway.Domain.Devices;
 using EdgeGateway.Domain.Rules;
 using EdgeGateway.Infrastructure.Communication;
+using EdgeGateway.Infrastructure.Communication.Drivers;
 using EdgeGateway.Infrastructure.Communication.Http;
 using EdgeGateway.Infrastructure.Communication.LocalFile;
 using EdgeGateway.Infrastructure.Communication.Modbus;
 using EdgeGateway.Infrastructure.Communication.Mqtt;
+using EdgeGateway.Infrastructure.Communication.OpcUa;
 using EdgeGateway.Infrastructure.Communication.Simulator;
 using EdgeGateway.Infrastructure.Communication.WebSocket;
 using EdgeGateway.Infrastructure.Persistence.Repositories;
 using EdgeGateway.Infrastructure.Persistence.Sqlite;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
+using Microsoft.Extensions.Configuration;
+using Opc.Ua;
+using EdgeGateway.Infrastructure.Communication.Drivers.Plugins;
 
 namespace EdgeGateway.Infrastructure;
 
@@ -30,9 +37,13 @@ public static class DependencyInjection
     /// </summary>
     public static IServiceCollection AddGatewayInfrastructure(
         this IServiceCollection services,
-        string dbPath = "gateway.db")
+        string dbPath = "gateway.db",
+        IConfiguration? configuration = null)
     {
+        var driverPlugins = DriverPluginCatalog.Load(configuration);
         services.Configure<GatewayOptions>(options => options.Database.ConnectionString = $"Data Source={dbPath}");
+        services.TryAddSingleton<ITelemetryContext>(provider =>
+            new GatewayOpcUaTelemetryContext(provider.GetRequiredService<Microsoft.Extensions.Logging.ILoggerFactory>()));
         // Factory 同时注册可供请求作用域使用的 DbContext，避免重复注册两套 options。
         services.AddDbContextFactory<GatewayDbContext>((provider, options) =>
         {
@@ -41,7 +52,21 @@ public static class DependencyInjection
                 options.EnableSensitiveDataLogging();
         });
 
+        var configuredConnection = new SqliteConnectionStringBuilder($"Data Source={dbPath}");
+        if (configuredConnection.Mode == SqliteOpenMode.Memory)
+        {
+            services.AddSingleton<IReliableMessageStore, UnavailableReliableMessageStore>();
+        }
+        else
+        {
+            var configurationDatabasePath = Path.GetFullPath(configuredConnection.DataSource);
+            var reliableQueuePath = Path.Combine(Path.GetDirectoryName(configurationDatabasePath)!, "message-queue.db");
+            services.AddSingleton<IReliableMessageStore>(_ => new SqliteReliableMessageStore(reliableQueuePath));
+        }
+
         services.AddScoped<IDeviceRepository, DeviceRepository>();
+        services.AddScoped<IManagedGatewayRepository, ManagedGatewayRepository>();
+        services.AddScoped<IGatewayUpdateRepository, GatewayUpdateRepository>();
         services.AddScoped<IDataPointRepository, DataPointRepository>();
         services.AddScoped<IRuleRepository, RuleRepository>();
         services.AddScoped<IDataPointTemplateRepository, DataPointTemplateRepository>();
@@ -50,7 +75,26 @@ public static class DependencyInjection
 
         services.AddSingleton<SimulatorValueStore>();
         services.AddTransient<SimulatorCollectionStrategy>();
+        services.AddSingleton<SimulatorDriverFactory>();
         services.AddTransient<ModbusCollectionStrategy>();
+        services.AddSingleton<ModbusTcpDriverFactory>();
+        services.AddSingleton<ModbusRtuDriverFactory>();
+        services.AddTransient<MqttSubscriptionCollectionStrategy>();
+        services.AddSingleton<MqttSdkDriverFactory>();
+        services.AddTransient<OpcUaSubscriptionCollectionStrategy>();
+        services.AddSingleton<OpcUaSdkDriverFactory>();
+        services.AddSingleton<ModbusConnectionRuntime>();
+        services.AddSingleton<DriverFactory>();
+        services.AddSingleton<DriverRegistry>(sp =>
+        {
+            var drivers = new DriverRegistry();
+            BuiltInDriverDefinitions.Register(drivers);
+            foreach (var plugin in driverPlugins)
+                drivers.RegisterPluginSdk(plugin.FactoryResolver, plugin.Definition, plugin.LegacyProtocol);
+            return drivers;
+        });
+        services.AddSingleton<EdgeGateway.Application.Abstractions.Drivers.IDriverRegistry>(sp =>
+            sp.GetRequiredService<DriverRegistry>());
 
         services.AddTransient<LocalFileSendStrategy>();
         services.AddTransient<MqttSendStrategy>();
@@ -64,13 +108,11 @@ public static class DependencyInjection
 
         services.AddSingleton<CollectionStrategyRegistry>(sp =>
         {
-            var registry = new CollectionStrategyRegistry(sp,
-                sp.GetRequiredService<Microsoft.Extensions.Logging.ILogger<CollectionStrategyRegistry>>());
-
-            registry.Register<SimulatorCollectionStrategy>(CollectionProtocol.Simulator);
-            registry.Register<ModbusCollectionStrategy>(CollectionProtocol.Modbus);
-
-            return registry;
+            return new CollectionStrategyRegistry(
+                sp,
+                sp.GetRequiredService<Microsoft.Extensions.Logging.ILogger<CollectionStrategyRegistry>>(),
+                sp.GetRequiredService<DriverRegistry>(),
+                sp.GetRequiredService<DriverFactory>());
         });
 
         services.AddSingleton<SendStrategyRegistry>(sp =>

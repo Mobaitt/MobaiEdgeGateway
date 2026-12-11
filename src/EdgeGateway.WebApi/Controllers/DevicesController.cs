@@ -1,4 +1,4 @@
-using EdgeGateway.Application.Collection;
+using EdgeGateway.Application.Abstractions.Collection;
 using EdgeGateway.Application.DataPoints;
 using EdgeGateway.Application.DataPoints.Templates;
 using EdgeGateway.Application.Devices;
@@ -9,7 +9,10 @@ using EdgeGateway.Domain.Modbus;
 using EdgeGateway.WebApi.Contracts.Common;
 using EdgeGateway.WebApi.Contracts.DataPoints;
 using EdgeGateway.WebApi.Contracts.Devices;
+using EdgeGateway.WebApi.Security;
+using Microsoft.AspNetCore.Authorization;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using Microsoft.AspNetCore.Mvc;
 
 namespace EdgeGateway.WebApi.Controllers;
@@ -18,12 +21,13 @@ namespace EdgeGateway.WebApi.Controllers;
 /// Device management endpoints.
 /// </summary>
 [ApiController]
+[Authorize]
 [Route("api/[controller]")]
 [Produces("application/json")]
 public class DevicesController : ControllerBase
 {
     private readonly DeviceManagementService _deviceService;
-    private readonly DataCollectionService _collectionService;
+    private readonly IDataCollectionRuntime _collectionService;
     private readonly DataPointControlService _dataPointControlService;
     private readonly DataPointDiagnosticService _diagnostics;
     private readonly DataPointTemplateService _templateService;
@@ -31,7 +35,7 @@ public class DevicesController : ControllerBase
 
     public DevicesController(
         DeviceManagementService deviceService,
-        DataCollectionService collectionService,
+        IDataCollectionRuntime collectionService,
         DataPointControlService dataPointControlService,
         DataPointDiagnosticService diagnostics,
         DataPointTemplateService templateService,
@@ -45,6 +49,7 @@ public class DevicesController : ControllerBase
         _logger = logger;
     }
 
+    [Authorize(Policy = GatewayPermissions.DeviceRead)]
     [HttpGet]
     [ProducesResponseType(typeof(ApiResponse<List<DeviceListItem>>), 200)]
     public async Task<IActionResult> GetAll()
@@ -61,6 +66,7 @@ public class DevicesController : ControllerBase
         return Ok(ApiResponse<List<DeviceListItem>>.Ok(result, $"Loaded {result.Count} devices"));
     }
 
+    [Authorize(Policy = GatewayPermissions.DeviceRead)]
     [HttpGet("{id:int}")]
     [ProducesResponseType(typeof(ApiResponse<DeviceResponse>), 200)]
     [ProducesResponseType(typeof(ApiResponse), 404)]
@@ -74,6 +80,7 @@ public class DevicesController : ControllerBase
         return Ok(ApiResponse<DeviceResponse>.Ok(MapToDetail(device, runtimeStatus)));
     }
 
+    [Authorize(Policy = GatewayPermissions.DeviceManage)]
     [HttpPost]
     [ProducesResponseType(typeof(ApiResponse<DeviceResponse>), 201)]
     [ProducesResponseType(typeof(ApiResponse), 400)]
@@ -93,6 +100,7 @@ public class DevicesController : ControllerBase
             Code = req.Code,
             Description = req.Description,
             Protocol = req.Protocol,
+            ConnectionId = req.ConnectionId,
             Address = req.Address,
             Port = modbusMode == ModbusConnectionMode.Rtu ? null : req.Port,
             ModbusMode = modbusMode,
@@ -111,7 +119,7 @@ public class DevicesController : ControllerBase
             ReadFailureRateThresholdPercent = req.ReadFailureRateThresholdPercent
         };
 
-        var created = await _deviceService.CreateDeviceAsync(device);
+        var created = await _deviceService.CreateDeviceAsync(device, req.DriverConfigurationJson);
         _logger.LogInformation("Created device: {Name} (ID={Id})", created.Name, created.Id);
 
         return CreatedAtAction(
@@ -120,6 +128,7 @@ public class DevicesController : ControllerBase
             ApiResponse<DeviceResponse>.Ok(MapToDetail(created), "Device created"));
     }
 
+    [Authorize(Policy = GatewayPermissions.DeviceManage)]
     [HttpPut("{id:int}")]
     [ProducesResponseType(typeof(ApiResponse), 200)]
     [ProducesResponseType(typeof(ApiResponse), 404)]
@@ -135,11 +144,14 @@ public class DevicesController : ControllerBase
             return BadRequest(ApiResponse.Fail(modbusSettingsError));
 
         var wasEnabled = device.IsEnabled;
+        var requestedConnectionId = req.ConnectionId ?? device.ConnectionId;
+        var connectionAssignmentChanged = device.ConnectionId != requestedConnectionId;
         var requestedModbusMode = device.Protocol == CollectionProtocol.Modbus
             ? (ModbusConnectionMode)req.ModbusMode
             : ModbusConnectionMode.Tcp;
         var requestedPort = requestedModbusMode == ModbusConnectionMode.Rtu ? null : req.Port;
-        var connectionConfigChanged =
+        var connectionConfigChanged = connectionAssignmentChanged ||
+            device.Protocol is CollectionProtocol.Mqtt or CollectionProtocol.OpcUa ||
             !string.Equals(device.Address, req.Address, StringComparison.OrdinalIgnoreCase) ||
             device.Port != requestedPort ||
             device.ModbusMode != requestedModbusMode ||
@@ -174,8 +186,11 @@ public class DevicesController : ControllerBase
         device.MaxConsecutiveReadFailures = req.MaxConsecutiveReadFailures;
         device.ReadFailureWindowSize = req.ReadFailureWindowSize;
         device.ReadFailureRateThresholdPercent = req.ReadFailureRateThresholdPercent;
+        if (connectionAssignmentChanged)
+            device.Connection = null;
+        device.ConnectionId = requestedConnectionId;
 
-        await _deviceService.UpdateDeviceAsync(device);
+        await _deviceService.UpdateDeviceAsync(device, req.DriverConfigurationJson);
 
         if (wasEnabled && !device.IsEnabled)
             await _collectionService.StopDeviceAsync(id);
@@ -187,6 +202,7 @@ public class DevicesController : ControllerBase
         return Ok(ApiResponse.Ok("Device updated"));
     }
 
+    [Authorize(Policy = GatewayPermissions.DeviceManage)]
     [HttpDelete("{id:int}")]
     [ProducesResponseType(typeof(ApiResponse), 200)]
     [ProducesResponseType(typeof(ApiResponse), 404)]
@@ -201,6 +217,7 @@ public class DevicesController : ControllerBase
         return Ok(ApiResponse.Ok("Device deleted"));
     }
 
+    [Authorize(Policy = GatewayPermissions.DeviceManage)]
     [HttpPatch("{id:int}/toggle")]
     [ProducesResponseType(typeof(ApiResponse), 200)]
     [ProducesResponseType(typeof(ApiResponse), 404)]
@@ -213,7 +230,7 @@ public class DevicesController : ControllerBase
         if (device.IsEnabled)
         {
             await _deviceService.DisableDeviceAsync(id);
-            _deviceService.StopDeviceCollection(id);
+            await _deviceService.StopDeviceCollectionAsync(id, HttpContext.RequestAborted);
             _logger.LogInformation("Disabled device: {Name} (ID={Id})", device.Name, id);
             return Ok(ApiResponse.Ok("Device disabled and collection stopped"));
         }
@@ -224,6 +241,7 @@ public class DevicesController : ControllerBase
         return Ok(ApiResponse.Ok("Device enabled and collection started"));
     }
 
+    [Authorize(Policy = GatewayPermissions.DataPointRead)]
     [HttpGet("datapoints")]
     [ProducesResponseType(typeof(ApiResponse<List<DataPointResponse>>), 200)]
     public async Task<IActionResult> GetAllDataPoints()
@@ -236,6 +254,7 @@ public class DevicesController : ControllerBase
         return Ok(ApiResponse<List<DataPointResponse>>.Ok(allDataPoints, $"Loaded {allDataPoints.Count} data points"));
     }
 
+    [Authorize(Policy = GatewayPermissions.DataPointRead)]
     [HttpGet("{deviceId:int}/datapoints/paged")]
     [ProducesResponseType(typeof(ApiResponse<PagedResponse<DataPointResponse>>), 200)]
     public async Task<IActionResult> GetDataPointsPaged(
@@ -257,6 +276,7 @@ public class DevicesController : ControllerBase
         return Ok(ApiResponse<PagedResponse<DataPointResponse>>.Ok(pagedResult, $"Loaded {total} data points"));
     }
 
+    [Authorize(Policy = GatewayPermissions.DataPointRead)]
     [HttpGet("{deviceId:int}/datapoints")]
     [ProducesResponseType(typeof(ApiResponse<List<DataPointResponse>>), 200)]
     public async Task<IActionResult> GetDataPoints(int deviceId)
@@ -271,6 +291,7 @@ public class DevicesController : ControllerBase
         return Ok(ApiResponse<List<DataPointResponse>>.Ok(result, $"Loaded {result.Count} data points"));
     }
 
+    [Authorize(Policy = GatewayPermissions.DataPointManage)]
     [HttpPost("{deviceId:int}/datapoints/import")]
     [ProducesResponseType(typeof(ApiResponse<DataPointImportResult>), 200)]
     public async Task<IActionResult> ImportDataPoints(
@@ -326,6 +347,7 @@ public class DevicesController : ControllerBase
         return Ok(ApiResponse<DataPointImportResult>.Ok(result, "点位导入完成"));
     }
 
+    [Authorize(Policy = GatewayPermissions.DataPointManage)]
     [HttpPost("{deviceId:int}/datapoints/templates/{templateId:int}/apply")]
     public async Task<IActionResult> ApplyDataPointTemplate(
         int deviceId,
@@ -340,6 +362,7 @@ public class DevicesController : ControllerBase
         return Ok(ApiResponse<ApplyTemplateResult>.Ok(result, "Template applied"));
     }
 
+    [Authorize(Policy = GatewayPermissions.DataPointRead)]
     [HttpGet("{deviceId:int}/datapoints/realtime")]
     [ResponseCache(NoStore = true, Location = ResponseCacheLocation.None)]
     [ProducesResponseType(typeof(ApiResponse<List<DataPointRealtimeResponse>>), 200)]
@@ -359,6 +382,7 @@ public class DevicesController : ControllerBase
         return Ok(ApiResponse<List<DataPointRealtimeResponse>>.Ok(result, $"Loaded {result.Count} realtime values"));
     }
 
+    [Authorize(Policy = GatewayPermissions.DataPointRead)]
     [HttpPost("{deviceId:int}/datapoints/{dataPointId:int}/read")]
     [ProducesResponseType(typeof(ApiResponse<DataPointDiagnosticResponse>), 200)]
     [ResponseCache(NoStore = true, Location = ResponseCacheLocation.None)]
@@ -382,6 +406,7 @@ public class DevicesController : ControllerBase
         }));
     }
 
+    [Authorize(Policy = GatewayPermissions.DataPointManage)]
     [HttpPost("{deviceId:int}/datapoints")]
     [ProducesResponseType(typeof(ApiResponse<DataPointResponse>), 201)]
     public async Task<IActionResult> CreateDataPoint(int deviceId, [FromBody] CreateDataPointRequest req)
@@ -430,6 +455,7 @@ public class DevicesController : ControllerBase
             ApiResponse<DataPointResponse>.Ok(MapDataPointToResponse(created, device.Name), "Data point created"));
     }
 
+    [Authorize(Policy = GatewayPermissions.DataPointManage)]
     [HttpPut("{deviceId:int}/datapoints/{dataPointId:int}")]
     [ProducesResponseType(typeof(ApiResponse), 200)]
     [ProducesResponseType(typeof(ApiResponse), 404)]
@@ -484,6 +510,7 @@ public class DevicesController : ControllerBase
         return Ok(ApiResponse.Ok("Data point updated"));
     }
 
+    [Authorize(Policy = GatewayPermissions.DataPointManage)]
     [HttpDelete("{deviceId:int}/datapoints/{dataPointId:int}")]
     [ProducesResponseType(typeof(ApiResponse), 200)]
     public async Task<IActionResult> DeleteDataPoint(int deviceId, int dataPointId)
@@ -501,13 +528,31 @@ public class DevicesController : ControllerBase
         return Ok(ApiResponse.Ok("Data point deleted"));
     }
 
+    [Authorize(Policy = GatewayPermissions.DataPointWrite)]
     [HttpPost("datapoints/control")]
     [ProducesResponseType(typeof(ApiResponse<DataPointRealtimeResponse>), 200)]
     [ProducesResponseType(typeof(ApiResponse), 404)]
     public async Task<IActionResult> ControlDataPointByTag([FromBody] ControlDataPointRequest req)
     {
         var controlValue = ConvertJsonValue(req.Value);
-        var result = await _dataPointControlService.ControlByTagAsync(req.Tag, controlValue, HttpContext.RequestAborted);
+        var actor = User.Identity?.Name ?? "unknown";
+        _logger.LogInformation("Point control requested by {Actor}: Tag={Tag}, RequestedValue={RequestedValue}",
+            actor, req.Tag, controlValue);
+
+        (EdgeGateway.Domain.DataPoints.DataPoint DataPoint, object? Value) result;
+        try
+        {
+            result = await _dataPointControlService.ControlByTagAsync(req.Tag, controlValue, HttpContext.RequestAborted);
+        }
+        catch (Exception exception)
+        {
+            _logger.LogWarning(exception, "Point control failed for {Actor}: Tag={Tag}, RequestedValue={RequestedValue}",
+                actor, req.Tag, controlValue);
+            throw;
+        }
+
+        _logger.LogInformation("Point control confirmed for {Actor}: DeviceId={DeviceId}, PointId={PointId}, Tag={Tag}, RequestedValue={RequestedValue}, ReadBackValue={ReadBackValue}",
+            actor, result.DataPoint.DeviceId, result.DataPoint.Id, result.DataPoint.Tag, controlValue, result.Value);
 
         var response = new DataPointRealtimeResponse
         {
@@ -528,13 +573,16 @@ public class DevicesController : ControllerBase
         var response = new DeviceListItem
         {
             Id = d.Id,
+            ConnectionId = d.ConnectionId,
             Name = d.Name,
             Code = d.Code,
             Description = d.Description,
             Protocol = d.Protocol.ToString(),
+            DriverId = d.DriverId,
             ProtocolValue = (int)d.Protocol,
             Address = d.Address,
             Port = d.Port,
+            DriverConfigurationJson = RedactDriverConfiguration(d.Connection?.ConfigurationJson),
             ModbusMode = (int)d.ModbusMode,
             ModbusBaudRate = d.ModbusBaudRate,
             ModbusDataBits = d.ModbusDataBits,
@@ -563,13 +611,16 @@ public class DevicesController : ControllerBase
         var response = new DeviceResponse
         {
             Id = d.Id,
+            ConnectionId = d.ConnectionId,
             Name = d.Name,
             Code = d.Code,
             Description = d.Description,
             Protocol = d.Protocol.ToString(),
+            DriverId = d.DriverId,
             ProtocolValue = (int)d.Protocol,
             Address = d.Address,
             Port = d.Port,
+            DriverConfigurationJson = RedactDriverConfiguration(d.Connection?.ConfigurationJson),
             ModbusMode = (int)d.ModbusMode,
             ModbusBaudRate = d.ModbusBaudRate,
             ModbusDataBits = d.ModbusDataBits,
@@ -591,6 +642,26 @@ public class DevicesController : ControllerBase
 
         ApplyRuntimeStatus(response, runtimeStatus);
         return response;
+    }
+
+    private static string RedactDriverConfiguration(string? configurationJson)
+    {
+        if (string.IsNullOrWhiteSpace(configurationJson)) return "{}";
+        try
+        {
+            var configuration = JsonNode.Parse(configurationJson) as JsonObject;
+            if (configuration is null) return "{}";
+            foreach (var key in configuration.Select(pair => pair.Key).Where(key =>
+                         key.Contains("password", StringComparison.OrdinalIgnoreCase) ||
+                         key.Contains("secret", StringComparison.OrdinalIgnoreCase) ||
+                         key.Contains("token", StringComparison.OrdinalIgnoreCase)).ToArray())
+                configuration[key] = string.Empty;
+            return configuration.ToJsonString();
+        }
+        catch (JsonException)
+        {
+            return "{}";
+        }
     }
 
     private static void ApplyRuntimeStatus(DeviceListItem target, RuntimeDeviceSnapshot? runtimeStatus)

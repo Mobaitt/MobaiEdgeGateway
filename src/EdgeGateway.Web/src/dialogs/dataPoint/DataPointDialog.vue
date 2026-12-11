@@ -55,7 +55,7 @@
         <div class="compact-grid identity-grid">
           <el-form-item label="点位名称" prop="name"><el-input v-model="form.name" @blur="handleNameBlur" /></el-form-item>
           <el-form-item label="点位编码" prop="tag"><el-input v-model="tagSuffix" placeholder="填写名称后自动生成" /></el-form-item>
-          <el-form-item label="地址" prop="address"><el-input v-model="form.address" /></el-form-item>
+          <el-form-item :label="isOpcUaDevice ? 'NodeId' : isMqttDevice ? '消息字段' : '地址'" prop="address"><el-input v-model="form.address" :placeholder="isOpcUaDevice ? '如：ns=2;s=Channel1.Temperature' : ''" /></el-form-item>
           <el-form-item label="数据类型" prop="dataType"><el-select v-model="form.dataType"><el-option v-for="o in dataTypeOptions" :key="o.value" :label="o.label" :value="o.value" /></el-select></el-form-item>
           <el-form-item label="单位"><el-input v-model="form.unit" /></el-form-item>
           <el-form-item label="启用"><el-switch v-model="form.isEnabled" /></el-form-item>
@@ -159,6 +159,8 @@ const rules = {
 }
 
 const isModbusDevice = computed(() => props.deviceProtocol === CollectionProtocol.Modbus.value)
+const isMqttDevice = computed(() => props.deviceProtocol === CollectionProtocol.Mqtt.value)
+const isOpcUaDevice = computed(() => props.deviceProtocol === CollectionProtocol.OpcUa.value)
 
 const scale = ref(1)
 const offset = ref(0)

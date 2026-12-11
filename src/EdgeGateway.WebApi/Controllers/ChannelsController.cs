@@ -5,6 +5,8 @@ using EdgeGateway.Domain.DataPoints;
 using EdgeGateway.WebApi.Contracts.Channels;
 using EdgeGateway.WebApi.Contracts.Common;
 using EdgeGateway.WebApi.Contracts.DataPoints;
+using EdgeGateway.WebApi.Security;
+using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 
 namespace EdgeGateway.WebApi.Controllers;
@@ -14,6 +16,7 @@ namespace EdgeGateway.WebApi.Controllers;
 /// 提供通道的增删改查，以及数据点绑定操作
 /// </summary>
 [ApiController]
+[Authorize(Policy = GatewayPermissions.ChannelManage)]
 [Route("api/[controller]")]
 [Produces("application/json")]
 public class ChannelsController : ControllerBase
@@ -69,7 +72,11 @@ public class ChannelsController : ControllerBase
             // 本地文件配置
             FileFormat = req.FileFormat,
             FilePath = req.FilePath,
-            IsEnabled   = req.IsEnabled
+            IsEnabled = req.IsEnabled,
+            SendIntervalMs = req.SendIntervalMs,
+            SendTimeoutMs = req.SendTimeoutMs,
+            EnableOfflineStorage = req.EnableOfflineStorage,
+            MaxRetries = req.MaxRetries
         };
 
         var created = await _deviceService.CreateChannelAsync(channel);
@@ -184,6 +191,10 @@ public class ChannelsController : ControllerBase
         target.FileFormat = req.FileFormat;
         target.FilePath = req.FilePath;
         target.IsEnabled = req.IsEnabled;
+        target.SendIntervalMs = req.SendIntervalMs;
+        target.SendTimeoutMs = req.SendTimeoutMs;
+        target.EnableOfflineStorage = req.EnableOfflineStorage;
+        target.MaxRetries = req.MaxRetries;
 
         await _deviceService.UpdateChannelAsync(target);
         _logger.LogInformation("通道已更新：{Name} (ID={Id})", target.Name, channelId);
@@ -267,6 +278,10 @@ public class ChannelsController : ControllerBase
         // 本地文件配置
         FileFormat = c.FileFormat,
         FilePath = c.FilePath,
+        SendIntervalMs = c.SendIntervalMs,
+        SendTimeoutMs = c.SendTimeoutMs,
+        EnableOfflineStorage = c.EnableOfflineStorage,
+        MaxRetries = c.MaxRetries,
         IsEnabled            = c.IsEnabled,
         MappedDataPointCount = c.DataPointMappings.Count,
         CreatedAt            = c.CreatedAt

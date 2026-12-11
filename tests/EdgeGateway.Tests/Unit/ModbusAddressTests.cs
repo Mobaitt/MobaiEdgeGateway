@@ -8,8 +8,8 @@ using System.Net;
 using System.Net.Sockets;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging.Abstractions;
-using Modbus.Data;
-using Modbus.Device;
+using NModbus;
+using NModbus.Data;
 using Xunit;
 
 namespace EdgeGateway.Tests;
@@ -122,13 +122,15 @@ public class ModbusAddressTests
     {
         using var listener = new TcpListener(IPAddress.Loopback, 0);
         listener.Start();
-        using var slave = ModbusTcpSlave.CreateTcp(1, listener);
-        slave.DataStore = DataStoreFactory.CreateDefaultDataStore();
-        slave.DataStore.CoilDiscretes[1] = true;
-        slave.DataStore.InputDiscretes[1] = true;
-        slave.DataStore.InputRegisters[1] = 5678;
-        slave.DataStore.HoldingRegisters[1] = 1234;
-        var listening = Task.Run(slave.Listen);
+        var factory = new ModbusFactory();
+        ISlaveDataStore dataStore = new SlaveDataStore();
+        dataStore.CoilDiscretes.WritePoints(0, [true]);
+        dataStore.CoilInputs.WritePoints(0, [true]);
+        dataStore.InputRegisters.WritePoints(0, [5678]);
+        dataStore.HoldingRegisters.WritePoints(0, [1234]);
+        var slaveNetwork = factory.CreateSlaveNetwork(listener);
+        slaveNetwork.AddSlave(factory.CreateSlave(1, dataStore));
+        var listening = Task.Run(() => slaveNetwork.ListenAsync());
         var strategy = new ModbusCollectionStrategy(NullLogger<ModbusCollectionStrategy>.Instance);
         await strategy.ConnectAsync(new Device { Name = "Test", Address = "127.0.0.1", Port = ((IPEndPoint)listener.LocalEndpoint).Port });
         var points = new[] {
@@ -143,7 +145,11 @@ public class ModbusAddressTests
         try
         {
             var values = new Dictionary<int, object?>();
-            await strategy.ReadAsync(points, data => values[data.DataPointId] = data.Value);
+            await strategy.ReadAsync(points, data =>
+            {
+                values[data.DataPointId] = data.Value;
+                return Task.CompletedTask;
+            });
             Assert.Equal(true, values[1]);
             Assert.Equal(true, values[2]);
             Assert.Equal((short)5678, values[3]);
@@ -152,19 +158,19 @@ public class ModbusAddressTests
             Assert.Equal(true, values[6]);
             Assert.Equal(true, values[7]);
             await strategy.WriteAsync(points[4], false);
-            Assert.Equal((ushort)(1234 & ~(1 << 4)), slave.DataStore.HoldingRegisters[1]);
+            Assert.Equal((ushort)(1234 & ~(1 << 4)), dataStore.HoldingRegisters.ReadPoints(0, 1)[0]);
             await strategy.WriteAsync(points[6], false);
-            Assert.Equal((ushort)(1234 & ~(1 << 4) & ~(1 << 7)), slave.DataStore.HoldingRegisters[1]);
+            Assert.Equal((ushort)(1234 & ~(1 << 4) & ~(1 << 7)), dataStore.HoldingRegisters.ReadPoints(0, 1)[0]);
             await strategy.WriteAsync(points[0], false);
             await strategy.WriteAsync(points[3], (short)2468);
-            Assert.False(slave.DataStore.CoilDiscretes[1]);
-            Assert.Equal((ushort)2468, slave.DataStore.HoldingRegisters[1]);
+            Assert.False(dataStore.CoilDiscretes.ReadPoints(0, 1)[0]);
+            Assert.Equal((ushort)2468, dataStore.HoldingRegisters.ReadPoints(0, 1)[0]);
             await Assert.ThrowsAsync<InvalidOperationException>(() => strategy.WriteAsync(points[2], (short)1));
         }
         finally
         {
             await strategy.DisconnectAsync();
-            slave.Dispose();
+            slaveNetwork.Dispose();
             listener.Stop();
             await Task.WhenAny(listening, Task.Delay(2000));
         }

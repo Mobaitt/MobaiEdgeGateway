@@ -3,6 +3,8 @@ using EdgeGateway.Application.Sending.Models;
 using EdgeGateway.Domain.Channels;
 using System.Text.Json;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
+using EdgeGateway.Application.Configuration;
 using MQTTnet;
 using MQTTnet.Client;
 using MQTTnet.Protocol;
@@ -13,13 +15,18 @@ namespace EdgeGateway.Infrastructure.Communication.Mqtt;
 public class MqttSendStrategy : ISendStrategy
 {
     private readonly ILogger<MqttSendStrategy> _logger;
+    private readonly GatewayIdentityOptions _gatewayIdentity;
     private readonly SemaphoreSlim _connectionLock = new(1, 1);
     private IMqttClient? _client;
     private MqttClientOptions? _options;
     private string _topic = "edge/data";
     private MqttQualityOfServiceLevel _qos;
 
-    public MqttSendStrategy(ILogger<MqttSendStrategy> logger) => _logger = logger;
+    public MqttSendStrategy(ILogger<MqttSendStrategy> logger, IOptions<GatewayOptions>? gatewayOptions = null)
+    {
+        _logger = logger;
+        _gatewayIdentity = gatewayOptions?.Value.Identity ?? new GatewayIdentityOptions();
+    }
     public string ProtocolName => "Mqtt";
 
     public async Task InitializeAsync(Channel channel, CancellationToken cancellationToken = default)
@@ -79,18 +86,21 @@ public class MqttSendStrategy : ISendStrategy
                 await _client.ConnectAsync(_options, cancellationToken);
 
             var data = package.DataList.ToList();
-            var json = JsonSerializer.Serialize(new
+            var payload = new Dictionary<string, object?>
             {
-                timestamp = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
-                gatewayId = "edge-gateway-001",
-                data = data.Select(d => new
+                ["timestamp"] = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+                ["gatewayId"] = _gatewayIdentity.Id,
+                ["data"] = data.Select(d => new
                 {
                     name = d.Tag,
                     displayName = string.IsNullOrWhiteSpace(d.DataPointName) ? d.Tag : d.DataPointName,
                     value = d.Value, unit = d.Unit ?? string.Empty,
                     quality = d.Quality.ToString()
                 })
-            });
+            };
+            if (package.Channel.EnableOfflineStorage)
+                payload["messageId"] = package.MessageId;
+            var json = JsonSerializer.Serialize(payload);
             var message = new MqttApplicationMessageBuilder()
                 .WithTopic(_topic).WithPayload(json).WithQualityOfServiceLevel(_qos).Build();
             var result = await _client.PublishAsync(message, cancellationToken);

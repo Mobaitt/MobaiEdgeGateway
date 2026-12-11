@@ -1,4 +1,4 @@
-using EdgeGateway.Application.Collection;
+using EdgeGateway.Application.Abstractions.Collection;
 using EdgeGateway.Application.Sending;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
@@ -11,12 +11,12 @@ namespace EdgeGateway.Host.Hosting;
 /// </summary>
 public class GatewayWorker : BackgroundService
 {
-    private readonly DataCollectionService _collectionService;
+    private readonly IDataCollectionRuntime _collectionService;
     private readonly DataSendService _sendService;
     private readonly ILogger<GatewayWorker> _logger;
 
     public GatewayWorker(
-        DataCollectionService collectionService,
+        IDataCollectionRuntime collectionService,
         DataSendService sendService,
         ILogger<GatewayWorker> logger)
     {
@@ -41,10 +41,45 @@ public class GatewayWorker : BackgroundService
     public override async Task StopAsync(CancellationToken cancellationToken)
     {
         _logger.LogInformation("网关正在关闭...");
-        _collectionService.StopAll();
-        await _collectionService.StopAggregatorAsync();
-        await _sendService.DisposeAllAsync();
-        await base.StopAsync(cancellationToken);
+
+        try
+        {
+            // 先取消宿主工作令牌，阻止后台入口继续启动新的采集工作。
+            await base.StopAsync(cancellationToken);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "等待网关后台工作退出时发生错误");
+        }
+
+        try
+        {
+            // 等待设备任务完成最终读取、断开连接和资源释放，再停止聚合及发送端。
+            await _collectionService.StopAllAsync(CancellationToken.None);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "等待设备采集任务退出时发生错误");
+        }
+
+        try
+        {
+            await _collectionService.StopAggregatorAsync();
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "停止数据聚合器时发生错误");
+        }
+
+        try
+        {
+            await _sendService.DisposeAllAsync();
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "释放发送通道时发生错误");
+        }
+
         _logger.LogInformation("网关已安全退出");
     }
 }

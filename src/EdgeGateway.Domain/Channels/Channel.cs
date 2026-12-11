@@ -71,6 +71,18 @@ public class Channel
     /// <summary>是否启用</summary>
     public bool IsEnabled { get; set; } = true;
 
+    /// <summary>通道发送周期（毫秒）；大于 0 时按周期发送最新快照，0 表示每个新快照到达时发送。</summary>
+    public int SendIntervalMs { get; set; }
+
+    /// <summary>单次通道发送超时（毫秒）。</summary>
+    public int SendTimeoutMs { get; set; } = 5000;
+
+    /// <summary>是否将遥测快照写入可靠队列后再发送。</summary>
+    public bool EnableOfflineStorage { get; set; }
+
+    /// <summary>可靠队列的最大重试次数，超过后进入死信状态。</summary>
+    public int MaxRetries { get; set; } = 10;
+
     /// <summary>创建时间</summary>
     public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
 

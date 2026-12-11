@@ -5,6 +5,7 @@ export enum CollectionProtocol {
   Simulator = 0,
   Modbus = 1,
   OpcUa = 2,
+  Mqtt = 5,
   S7 = 4
 }
 

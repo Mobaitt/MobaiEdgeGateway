@@ -11,7 +11,7 @@ namespace EdgeGateway.Infrastructure.Communication.Simulator;
 /// 模拟采集策略。
 /// 用于本地联调和演示环境，读操作返回随机值，写操作直接回显目标值。
 /// </summary>
-public class SimulatorCollectionStrategy : ICollectionStrategy
+public class SimulatorCollectionStrategy : ICollectionStrategy, IPollingReader
 {
     private readonly ILogger<SimulatorCollectionStrategy> _logger;
     private readonly Random _random = new();
@@ -42,14 +42,29 @@ public class SimulatorCollectionStrategy : ICollectionStrategy
         return Task.CompletedTask;
     }
 
-    public Task ReadAsync(
+    public async Task ReadAsync(
         IEnumerable<DataPoint> dataPoints,
-        Action<CollectedData> callback,
+        Func<CollectedData, Task> callback,
+        CancellationToken cancellationToken = default)
+    {
+        var result = await ReadBatchAsync(dataPoints.ToArray(), cancellationToken);
+        foreach (var sample in result.Values)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            await callback(sample);
+        }
+    }
+
+    public Task<CollectionResult> ReadBatchAsync(
+        IReadOnlyList<DataPoint> dataPoints,
         CancellationToken cancellationToken = default)
     {
         if (_currentDevice == null)
             throw new InvalidOperationException("Device is not connected. Call ConnectAsync first.");
 
+        var startedAt = System.Diagnostics.Stopwatch.GetTimestamp();
+        var device = _currentDevice;
+        var samples = new List<CollectedData>(dataPoints.Count);
         foreach (var dp in dataPoints)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -68,19 +83,19 @@ public class SimulatorCollectionStrategy : ICollectionStrategy
             };
 
             // 已写入的模拟寄存器稳定回读；未写入点仍保留随机采集行为。
-            if (_values.TryRead(_currentDevice.Id, dp.Id, out var writtenValue))
+            if (_values.TryRead(device.Id, dp.Id, out var writtenValue))
             {
                 value = writtenValue;
                 quality = DataQuality.Good;
             }
 
-            callback(new CollectedData
+            samples.Add(new CollectedData
             {
                 Tag = dp.Tag,
                 DataPointName = dp.Name,
                 DataPointId = dp.Id,
-                DeviceId = _currentDevice.Id,
-                DeviceName = _currentDevice.Code,
+                DeviceId = device.Id,
+                DeviceName = device.Code,
                 Value = value,
                 Unit = dp.Unit,
                 Quality = quality,
@@ -88,8 +103,12 @@ public class SimulatorCollectionStrategy : ICollectionStrategy
             });
         }
 
-        _logger.LogDebug("Simulator collected {Count} data points", dataPoints.Count());
-        return Task.CompletedTask;
+        _logger.LogDebug("Simulator collected {Count} data points", samples.Count);
+        return Task.FromResult(CollectionResult.Create(
+            samples,
+            dataPoints.Count,
+            IsConnected,
+            System.Diagnostics.Stopwatch.GetElapsedTime(startedAt)));
     }
 
     public Task<object?> WriteAsync(DataPoint dataPoint, object? value, CancellationToken cancellationToken = default)
@@ -107,6 +126,6 @@ public class SimulatorCollectionStrategy : ICollectionStrategy
             dataPoint.Tag,
             value);
 
-        return Task.FromResult(value);
+        return Task.FromResult<object?>(value);
     }
 }

@@ -1,11 +1,15 @@
+using EdgeGateway.Application.Abstractions.Collection;
 using EdgeGateway.Application.Abstractions.Persistence;
-using EdgeGateway.Application.Collection;
 using EdgeGateway.Application.Exceptions;
 using EdgeGateway.Application.Sending;
 using EdgeGateway.Domain.Channels;
+using EdgeGateway.Domain.Connections;
 using EdgeGateway.Domain.DataPoints;
 using EdgeGateway.Domain.Devices;
+using EdgeGateway.Domain.Modbus;
 using Microsoft.Extensions.Logging;
+using System.Text.Json;
+using System.Text.Json.Nodes;
 
 namespace EdgeGateway.Application.Devices;
 
@@ -18,7 +22,7 @@ public class DeviceManagementService
     private readonly IDataPointRepository _dataPointRepo;
     private readonly IChannelRepository _channelRepo;
     private readonly IChannelMappingRepository _mappingRepo;
-    private readonly DataCollectionService _collectionService;
+    private readonly IDataCollectionRuntime _collectionService;
     private readonly DataSendService _sendService;
     private readonly ILogger<DeviceManagementService> _logger;
 
@@ -27,7 +31,7 @@ public class DeviceManagementService
         IDataPointRepository dataPointRepo,
         IChannelRepository channelRepo,
         IChannelMappingRepository mappingRepo,
-        DataCollectionService collectionService,
+        IDataCollectionRuntime collectionService,
         DataSendService sendService,
         ILogger<DeviceManagementService> logger)
     {
@@ -51,7 +55,7 @@ public class DeviceManagementService
         _deviceRepo.GetByIdAsync(id);
 
     /// <summary>新增设备</summary>
-    public async Task<Device> CreateDeviceAsync(Device device)
+    public async Task<Device> CreateDeviceAsync(Device device, string? driverConfigurationJson = null)
     {
         // 验证设备编码唯一性
         var existingDevices = await _deviceRepo.GetAllAsync();
@@ -60,13 +64,15 @@ public class DeviceManagementService
             throw new InvalidOperationException($"设备编码 '{device.Code}' 已存在，请使用其他编码");
         }
 
+        ResolveConnection(device, existingDevices, excludedDeviceId: null, driverConfigurationJson);
+
         var created = await _deviceRepo.AddAsync(device);
         _logger.LogInformation("新增设备成功：{DeviceName} (ID={Id})", created.Name, created.Id);
         return created;
     }
 
     /// <summary>更新设备信息</summary>
-    public async Task UpdateDeviceAsync(Device device)
+    public async Task UpdateDeviceAsync(Device device, string? driverConfigurationJson = null)
     {
         // 验证设备编码唯一性（排除当前设备）
         var existingDevices = await _deviceRepo.GetAllAsync();
@@ -75,8 +81,253 @@ public class DeviceManagementService
             throw new InvalidOperationException($"设备编码 '{device.Code}' 已存在，请使用其他编码");
         }
 
+        ResolveConnection(device, existingDevices, device.Id, driverConfigurationJson);
+
         await _deviceRepo.UpdateAsync(device);
         _logger.LogInformation("更新设备：{DeviceName} (ID={Id})", device.Name, device.Id);
+    }
+
+    private static void ResolveConnection(Device device, IEnumerable<Device> existingDevices, int? excludedDeviceId, string? driverConfigurationJson)
+    {
+        device.DriverId = device.Protocol switch
+        {
+            CollectionProtocol.Simulator => "simulator",
+            CollectionProtocol.Modbus when device.ModbusMode == ModbusConnectionMode.Rtu => "modbus.rtu",
+            CollectionProtocol.Modbus => "modbus.tcp",
+            CollectionProtocol.OpcUa => "opcua.client",
+            CollectionProtocol.S7 => "s7.client",
+            CollectionProtocol.Mqtt => "mqtt.client",
+            _ => string.Empty
+        };
+
+        if (device.Protocol != CollectionProtocol.Modbus &&
+            device.Protocol != CollectionProtocol.Mqtt &&
+            device.Protocol != CollectionProtocol.OpcUa)
+        {
+            device.Connection = null;
+            device.ConnectionId = null;
+            return;
+        }
+
+        var hasDriverConfiguration = device.Protocol is CollectionProtocol.Mqtt or CollectionProtocol.OpcUa;
+        var configurationJson = hasDriverConfiguration
+            ? driverConfigurationJson is null && !string.IsNullOrWhiteSpace(device.Connection?.ConfigurationJson)
+                ? device.Connection.ConfigurationJson
+                : MergeDriverSecrets(
+                    driverConfigurationJson,
+                    device.Connection?.ConfigurationJson,
+                    device.Protocol == CollectionProtocol.Mqtt)
+            : "{}";
+
+        if (device.Protocol == CollectionProtocol.Mqtt)
+            ValidateMqttConfiguration(device, configurationJson);
+        else if (device.Protocol == CollectionProtocol.OpcUa)
+            ValidateOpcUaConfiguration(device, configurationJson);
+
+        var candidate = new Connection
+        {
+            Name = device.Protocol switch
+            {
+                CollectionProtocol.Mqtt => $"MQTT - {device.Name}",
+                CollectionProtocol.OpcUa => $"OPC UA - {device.Name}",
+                _ => $"Modbus {device.ModbusMode} - {device.Name}"
+            },
+            Protocol = device.Protocol,
+            DriverId = device.DriverId,
+            IsEnabled = true,
+            TimeoutMs = 5000,
+            ConfigurationVersion = 1,
+            ConfigurationJson = configurationJson,
+            ModbusMode = device.ModbusMode,
+            Address = device.ModbusMode == ModbusConnectionMode.Rtu
+                ? ConnectionAddressNormalizer.NormalizeSerialAddress(device.Address)
+                : device.Address.Trim(),
+            Port = device.ModbusMode == ModbusConnectionMode.Rtu ? null : device.Port,
+            ModbusBaudRate = device.ModbusBaudRate,
+            ModbusDataBits = device.ModbusDataBits,
+            ModbusParity = device.ModbusParity,
+            ModbusStopBits = device.ModbusStopBits,
+            CreatedAt = DateTime.UtcNow,
+            UpdatedAt = DateTime.UtcNow
+        };
+
+        if (device.Connection is not null && ConnectionMatches(device.Connection, candidate))
+            return;
+
+        if (device.Protocol is CollectionProtocol.Mqtt or CollectionProtocol.OpcUa)
+        {
+            // Subscription clients are device-scoped; sharing a Connection row would
+            // duplicate independent MQTT/OPC UA sessions for the same logical device.
+            device.Connection = candidate;
+            device.ConnectionId = null;
+            return;
+        }
+
+        var otherDevices = existingDevices.Where(existing => existing.Id != excludedDeviceId).ToList();
+
+        if (device.ConnectionId.HasValue && device.Connection is null)
+        {
+            var selectedConnection = existingDevices
+                .Where(existing => existing.ConnectionId == device.ConnectionId.Value && existing.Connection is not null)
+                .Select(existing => existing.Connection)
+                .FirstOrDefault();
+            if (selectedConnection is null || !ConnectionMatches(selectedConnection, candidate))
+                throw new InvalidOperationException(
+                    $"连接 ID={device.ConnectionId.Value} 不存在，或其协议与设备通信参数不匹配。");
+
+            if (device.ModbusMode == ModbusConnectionMode.Rtu)
+            {
+                var conflict = otherDevices.FirstOrDefault(existing =>
+                    existing.Protocol == CollectionProtocol.Modbus &&
+                    existing.ModbusMode == ModbusConnectionMode.Rtu &&
+                    string.Equals(
+                        ConnectionAddressNormalizer.NormalizeSerialAddress(existing.Address),
+                        candidate.Address,
+                        StringComparison.Ordinal) &&
+                    (existing.ModbusBaudRate != candidate.ModbusBaudRate ||
+                     existing.ModbusDataBits != candidate.ModbusDataBits ||
+                     existing.ModbusParity != candidate.ModbusParity ||
+                     existing.ModbusStopBits != candidate.ModbusStopBits));
+                if (conflict is not null)
+                    throw new InvalidOperationException(
+                        $"串口 {candidate.Address} 与设备“{conflict.Name}”的串口参数冲突。");
+            }
+
+            device.Connection = selectedConnection;
+            return;
+        }
+
+        // A changed legacy transport configuration gets a new Connection instead of
+        // mutating a connection that other devices may still share.
+        device.ConnectionId = null;
+
+        if (device.ModbusMode == ModbusConnectionMode.Rtu)
+        {
+            var samePortDevices = otherDevices
+                .Where(existing => existing.Protocol == CollectionProtocol.Modbus &&
+                                   existing.ModbusMode == ModbusConnectionMode.Rtu &&
+                                   string.Equals(
+                                       ConnectionAddressNormalizer.NormalizeSerialAddress(existing.Address),
+                                       candidate.Address,
+                                       StringComparison.Ordinal))
+                .ToList();
+
+            var conflictingDevice = samePortDevices.FirstOrDefault(existing =>
+                existing.ModbusBaudRate != candidate.ModbusBaudRate ||
+                existing.ModbusDataBits != candidate.ModbusDataBits ||
+                existing.ModbusParity != candidate.ModbusParity ||
+                existing.ModbusStopBits != candidate.ModbusStopBits);
+            if (conflictingDevice is not null)
+                throw new InvalidOperationException(
+                    $"串口 {candidate.Address} 已被设备“{conflictingDevice.Name}”使用，串口参数不一致；同一串口必须使用相同波特率、数据位、校验位和停止位。");
+
+            var reusable = samePortDevices.FirstOrDefault(existing => existing.Connection is not null)?.Connection;
+            if (reusable is not null)
+            {
+                device.Connection = reusable;
+                return;
+            }
+        }
+        else if (device.Connection is not null && ConnectionMatches(device.Connection, candidate))
+        {
+            // TCP connections are never merged based only on host and port.
+            return;
+        }
+
+        device.Connection = candidate;
+        device.ConnectionId = null;
+    }
+
+    private static bool ConnectionMatches(Connection left, Connection right) =>
+        left.Protocol == right.Protocol &&
+        string.Equals(left.DriverId, right.DriverId, StringComparison.OrdinalIgnoreCase) &&
+        left.ModbusMode == right.ModbusMode &&
+        string.Equals(left.Address, right.Address,
+            left.ModbusMode == ModbusConnectionMode.Rtu ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase) &&
+        left.Port == right.Port &&
+        left.ModbusBaudRate == right.ModbusBaudRate &&
+        left.ModbusDataBits == right.ModbusDataBits &&
+        left.ModbusParity == right.ModbusParity &&
+        left.ModbusStopBits == right.ModbusStopBits &&
+        string.Equals(left.ConfigurationJson, right.ConfigurationJson, StringComparison.Ordinal);
+
+    private static string MergeDriverSecrets(string? incomingJson, string? existingJson, bool applyMqttDefaults)
+    {
+        var incoming = ParseConfiguration(incomingJson);
+        var existing = ParseConfiguration(existingJson);
+        if (applyMqttDefaults)
+        {
+            incoming["topic"] ??= "edge/telemetry";
+            incoming["qos"] ??= 1;
+            incoming["useTls"] ??= false;
+        }
+        foreach (var secretName in new[] { "password", "secret", "token" })
+            if (string.IsNullOrWhiteSpace(ReadConfigurationString(incoming, secretName)) &&
+                !string.IsNullOrWhiteSpace(ReadConfigurationString(existing, secretName)))
+                incoming[secretName] = existing[secretName]!.DeepClone();
+        return incoming.ToJsonString();
+    }
+
+    private static JsonObject ParseConfiguration(string? json)
+    {
+        if (string.IsNullOrWhiteSpace(json)) return new JsonObject();
+        try { return JsonNode.Parse(json) as JsonObject ?? throw new InvalidOperationException("驱动配置必须为 JSON 对象。"); }
+        catch (JsonException ex) { throw new InvalidOperationException("驱动配置不是有效的 JSON。", ex); }
+    }
+
+    private static void ValidateMqttConfiguration(Device device, string json)
+    {
+        if (string.IsNullOrWhiteSpace(device.Address))
+            throw new InvalidOperationException("MQTT Broker 地址不能为空。");
+        if (device.Port is < 1 or > 65535)
+            throw new InvalidOperationException("MQTT Broker 端口必须为 1 到 65535。");
+        var endpoint = device.Address.Contains("://", StringComparison.Ordinal) ? device.Address : $"mqtt://{device.Address}";
+        if (!Uri.TryCreate(endpoint, UriKind.Absolute, out var uri) ||
+            (uri.Scheme != "mqtt" && uri.Scheme != "mqtts") ||
+            string.IsNullOrWhiteSpace(uri.Host) || uri.AbsolutePath != "/" ||
+            !string.IsNullOrEmpty(uri.Query) || !string.IsNullOrEmpty(uri.UserInfo))
+            throw new InvalidOperationException("MQTT Broker 地址应为主机名、IP 地址或 mqtt(s)://host 格式。");
+
+        var config = ParseConfiguration(json);
+        var topic = ReadConfigurationString(config, "topic");
+        var qos = ReadConfigurationInteger(config, "qos") ?? 1;
+        var username = ReadConfigurationString(config, "username");
+        var password = ReadConfigurationString(config, "password");
+        if (string.IsNullOrWhiteSpace(topic) || topic.Contains('\0'))
+            throw new InvalidOperationException("MQTT 订阅主题不能为空或包含空字符。");
+        if (qos is < 0 or > 2)
+            throw new InvalidOperationException("MQTT QoS 必须为 0、1 或 2。");
+        if (!string.IsNullOrWhiteSpace(password) && string.IsNullOrWhiteSpace(username))
+            throw new InvalidOperationException("填写 MQTT 密码时必须同时填写用户名。");
+    }
+
+    private static void ValidateOpcUaConfiguration(Device device, string json)
+    {
+        if (!Uri.TryCreate(device.Address, UriKind.Absolute, out var uri) ||
+            !string.Equals(uri.Scheme, "opc.tcp", StringComparison.OrdinalIgnoreCase) ||
+            string.IsNullOrWhiteSpace(uri.Host) || !string.IsNullOrEmpty(uri.UserInfo) ||
+            !string.IsNullOrEmpty(uri.Query) || !string.IsNullOrEmpty(uri.Fragment))
+            throw new InvalidOperationException("OPC UA 端点应为完整的 opc.tcp://主机:端口/路径 地址。");
+
+        var configuration = ParseConfiguration(json);
+        var username = ReadConfigurationString(configuration, "username");
+        var password = ReadConfigurationString(configuration, "password");
+        if (!string.IsNullOrWhiteSpace(password) && string.IsNullOrWhiteSpace(username))
+            throw new InvalidOperationException("填写 OPC UA 密码时必须同时填写用户名。");
+    }
+
+    private static string? ReadConfigurationString(JsonObject configuration, string key)
+    {
+        if (configuration[key] is null) return null;
+        if (configuration[key] is JsonValue value && value.TryGetValue<string>(out var result)) return result;
+        throw new InvalidOperationException($"MQTT 配置项 {key} 必须为字符串。");
+    }
+
+    private static int? ReadConfigurationInteger(JsonObject configuration, string key)
+    {
+        if (configuration[key] is null) return null;
+        if (configuration[key] is JsonValue value && value.TryGetValue<int>(out var result)) return result;
+        throw new InvalidOperationException($"MQTT 配置项 {key} 必须为整数。");
     }
 
     /// <summary>启用设备采集</summary>
@@ -306,24 +557,25 @@ public class DeviceManagementService
     /// <summary>删除发送通道（级联删除映射关系）</summary>
     public async Task DeleteChannelAsync(int channelId)
     {
-        // 先删除配置，再等待在途发送结束并清理策略，防止旧配置被重新加载。
-        await _channelRepo.DeleteAsync(channelId);
+        // 删除配置前先停止发送端，并将不可再投递的积压标记为过期。
         await _sendService.DisableChannelAsync(channelId);
+        await _sendService.ExpireReliableQueueForChannelAsync(channelId);
+        await _channelRepo.DeleteAsync(channelId);
         await _sendService.RefreshChannelsCacheForceAsync();
 
         _logger.LogInformation("删除发送通道 ID={Id}", channelId);
     }
 
     /// <summary>启动设备采集</summary>
-    public async Task StartDeviceCollectionAsync(int deviceId)
+    public async Task StartDeviceCollectionAsync(int deviceId, CancellationToken cancellationToken = default)
     {
-        await _collectionService.StartDeviceTaskByIdAsync(deviceId);
+        await _collectionService.StartDeviceTaskByIdAsync(deviceId, cancellationToken);
     }
 
     /// <summary>停止设备采集</summary>
-    public void StopDeviceCollection(int deviceId)
+    public Task StopDeviceCollectionAsync(int deviceId, CancellationToken cancellationToken = default)
     {
-        _collectionService.StopDevice(deviceId);
+        return _collectionService.StopDeviceAsync(deviceId, cancellationToken);
     }
 }
 

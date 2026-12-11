@@ -11,6 +11,9 @@ namespace EdgeGateway.Application.Sending.Models;
 /// </summary>
 public class SendPackage
 {
+    /// <summary>投递标识；可靠模式下用于接收端去重。</summary>
+    public string MessageId { get; set; } = Guid.NewGuid().ToString("N");
+
     /// <summary>目标发送通道配置</summary>
     public Channel Channel { get; set; } = null!;
 

@@ -115,12 +115,12 @@ public class HttpSendStrategy : ISendStrategy
         {
             // 构建统一格式的数据
             // 格式：{ "name": "DEV_SIMULATOR_001.DEV_SIMULATOR_001.Temperature", "value": 61.42, "unit": "℃", "quality": "Good" }
-            var payload = new
+            var payload = new Dictionary<string, object?>
             {
-                timestamp = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
-                channelCode = package.Channel.Code,
-                channelName = package.Channel.Name,
-                data = package.DataList
+                ["timestamp"] = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+                ["channelCode"] = package.Channel.Code,
+                ["channelName"] = package.Channel.Name,
+                ["data"] = package.DataList
                     .Select(d => new
                     {
                         name = d.Tag,  // 保持原有 Tag 字段，兼容既有接收端
@@ -130,6 +130,8 @@ public class HttpSendStrategy : ISendStrategy
                         quality = d.Quality.ToString()
                     })
             };
+            if (package.Channel.EnableOfflineStorage)
+                payload["messageId"] = package.MessageId;
 
             var json = JsonSerializer.Serialize(payload);
 

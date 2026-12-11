@@ -6,8 +6,8 @@ using EdgeGateway.Infrastructure.Communication.Simulator;
 using Xunit;
 using System.Net;
 using System.Net.Sockets;
-using Modbus.Data;
-using Modbus.Device;
+using NModbus;
+using NModbus.Data;
 using System.Diagnostics;
 using Microsoft.Extensions.Logging.Abstractions;
 
@@ -49,7 +49,7 @@ public sealed class CapacitySmokeTests
             var count = 0;
             var stopwatch = Stopwatch.StartNew();
 
-            await strategy.ReadAsync(points, _ => Interlocked.Increment(ref count));
+            await strategy.ReadAsync(points, _ => { Interlocked.Increment(ref count); return Task.CompletedTask; });
 
             stopwatch.Stop();
             Assert.Equal(10_000, count);
@@ -66,13 +66,14 @@ public sealed class CapacitySmokeTests
     {
         using var listener = new TcpListener(IPAddress.Loopback, 0);
         listener.Start();
-        using var slave = ModbusTcpSlave.CreateTcp(1, listener);
-        slave.DataStore = DataStoreFactory.CreateDefaultDataStore(0, 0, 20_001, 0);
-
-        for (var index = 0; index < 20_000; index++)
-            slave.DataStore.HoldingRegisters[index + 1] = (ushort)(index % ushort.MaxValue);
-
-        var listenTask = Task.Run(slave.Listen);
+        var factory = new ModbusFactory();
+        ISlaveDataStore dataStore = new SlaveDataStore();
+        dataStore.HoldingRegisters.WritePoints(
+            0,
+            Enumerable.Range(0, 20_000).Select(index => (ushort)(index % ushort.MaxValue)).ToArray());
+        var slaveNetwork = factory.CreateSlaveNetwork(listener);
+        slaveNetwork.AddSlave(factory.CreateSlave(1, dataStore));
+        var listenTask = Task.Run(() => slaveNetwork.ListenAsync());
         var port = ((IPEndPoint)listener.LocalEndpoint).Port;
         var strategy = new ModbusCollectionStrategy(NullLogger<ModbusCollectionStrategy>.Instance);
         var device = new Device
@@ -107,7 +108,7 @@ public sealed class CapacitySmokeTests
         {
             var count = 0;
             var stopwatch = Stopwatch.StartNew();
-            await strategy.ReadAsync(points, _ => Interlocked.Increment(ref count));
+            await strategy.ReadAsync(points, _ => { Interlocked.Increment(ref count); return Task.CompletedTask; });
             stopwatch.Stop();
 
             Assert.Equal(10_000, count);
@@ -117,7 +118,7 @@ public sealed class CapacitySmokeTests
         finally
         {
             await strategy.DisconnectAsync();
-            slave.Dispose();
+            slaveNetwork.Dispose();
             listener.Stop();
             await Task.WhenAny(listenTask, Task.Delay(TimeSpan.FromSeconds(2)));
         }

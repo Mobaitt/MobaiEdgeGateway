@@ -1,58 +1,152 @@
 using EdgeGateway.Application.Abstractions.Collection;
+using EdgeGateway.Application.Abstractions.Drivers;
 using EdgeGateway.Domain.Devices;
-using System.Collections.Concurrent;
+using EdgeGateway.Infrastructure.Communication.Drivers;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 
 namespace EdgeGateway.Infrastructure.Communication;
 
 /// <summary>
-/// 采集策略注册器（策略工厂）
-/// 在程序启动时将协议枚举与对应的策略实现类型绑定
-/// 运行时根据设备协议类型动态从 DI 容器解析策略实例
+/// Holds only short-lived, reference-counted strategy instances. Driver IDs, capabilities,
+/// schemas, and implementation factories belong to <see cref="DriverRegistry"/>.
 /// </summary>
-public class CollectionStrategyRegistry : ICollectionStrategyRegistry
+public sealed class CollectionStrategyRegistry : ICollectionStrategyRegistry
 {
     private readonly IServiceProvider _serviceProvider;
     private readonly ILogger<CollectionStrategyRegistry> _logger;
+    private readonly DriverRegistry _drivers;
+    private readonly DriverFactory _factory;
+    private readonly object _sync = new();
+    private readonly Dictionary<(string DriverId, int DeviceId), StrategyEntry> _deviceStrategies = new();
 
-    /// <summary>协议枚举 → 策略实现类型的映射表</summary>
-    private readonly Dictionary<CollectionProtocol, Type> _strategyMap = new();
-
-    // 有状态策略按设备复用，保证采集和控制使用同一条设备连接。
-    private readonly ConcurrentDictionary<(CollectionProtocol Protocol, int DeviceId), ICollectionStrategy>
-        _deviceStrategies = new();
+    /// <summary>Compatibility constructor for tests and legacy callers that register enum drivers locally.</summary>
+    public CollectionStrategyRegistry(IServiceProvider serviceProvider, ILogger<CollectionStrategyRegistry> logger)
+        : this(serviceProvider, logger, new DriverRegistry(), new DriverFactory())
+    {
+    }
 
     public CollectionStrategyRegistry(
         IServiceProvider serviceProvider,
-        ILogger<CollectionStrategyRegistry> logger)
+        ILogger<CollectionStrategyRegistry> logger,
+        DriverRegistry drivers,
+        DriverFactory factory)
     {
         _serviceProvider = serviceProvider;
-        _logger          = logger;
+        _logger = logger;
+        _drivers = drivers;
+        _factory = factory;
     }
 
-    /// <summary>
-    /// 注册采集策略（启动时调用，支持链式调用）
-    /// </summary>
-    /// <typeparam name="TStrategy">策略实现类型，须实现 ICollectionStrategy</typeparam>
-    /// <param name="protocol">对应的采集协议枚举值</param>
+    /// <summary>Compatibility bridge. New registrations should be added to DriverRegistry directly.</summary>
+    [Obsolete("Register stable driver IDs through DriverRegistry instead.")]
     public CollectionStrategyRegistry Register<TStrategy>(CollectionProtocol protocol)
         where TStrategy : ICollectionStrategy
     {
-        _strategyMap[protocol] = typeof(TStrategy);
-        _logger.LogInformation("采集策略注册: {Protocol} -> {Strategy}", protocol, typeof(TStrategy).Name);
+        _drivers.RegisterLegacy<TStrategy>(protocol);
+        _logger.LogInformation("Legacy collection strategy registration mapped {Protocol} to a stable driver ID", protocol);
         return this;
     }
 
-    /// <summary>获取指定设备的策略实例，采集和控制共享该实例。</summary>
+    public ICollectionStrategy Resolve(Device device)
+    {
+        var registration = _drivers.ResolveRegistration(device);
+        return Resolve(registration, device.Protocol, device.Id, device);
+    }
+
     public ICollectionStrategy Resolve(CollectionProtocol protocol, int deviceId)
     {
-        if (!_strategyMap.TryGetValue(protocol, out var strategyType))
-            throw new NotSupportedException(
-                $"不支持的采集协议: {protocol}，请在启动时通过 Register&lt;T&gt;() 注册对应的采集策略");
+        var registration = _drivers.ResolveRegistration(protocol);
+        return Resolve(registration, protocol, deviceId, device: null);
+    }
 
-        return _deviceStrategies.GetOrAdd(
-            (protocol, deviceId),
-            _ => (ICollectionStrategy)_serviceProvider.GetRequiredService(strategyType));
+    private ICollectionStrategy Resolve(
+        DriverRegistration registration,
+        CollectionProtocol protocol,
+        int deviceId,
+        Device? device)
+    {
+        var key = (registration.Definition.Id, deviceId);
+        _factory.Validate(registration, device);
+        lock (_sync)
+        {
+            if (_deviceStrategies.TryGetValue(key, out var existing))
+            {
+                if (existing.IsDisposing)
+                    throw new InvalidOperationException($"设备 ID={deviceId} 的驱动实例正在释放，请稍后重试。");
+
+                existing.ReferenceCount++;
+                return existing.Strategy;
+            }
+
+            var scope = _serviceProvider.CreateAsyncScope();
+            try
+            {
+                var strategy = _factory.Create(scope.ServiceProvider, registration, device);
+                _deviceStrategies.Add(key, new StrategyEntry(protocol, deviceId, strategy, scope));
+                return strategy;
+            }
+            catch
+            {
+                scope.DisposeAsync().AsTask().GetAwaiter().GetResult();
+                throw;
+            }
+        }
+    }
+
+    public async ValueTask ReleaseAsync(CollectionProtocol protocol, int deviceId, ICollectionStrategy strategy)
+    {
+        (string DriverId, int DeviceId) key = default;
+        StrategyEntry? entryToDispose = null;
+        lock (_sync)
+        {
+            var match = _deviceStrategies.FirstOrDefault(pair =>
+                pair.Value.Protocol == protocol && pair.Value.DeviceId == deviceId &&
+                ReferenceEquals(pair.Value.Strategy, strategy));
+            if (match.Value is null)
+                return;
+
+            key = match.Key;
+            var entry = match.Value;
+            if (entry.ReferenceCount <= 0)
+                throw new InvalidOperationException($"设备 ID={deviceId} 的驱动实例引用计数无效。");
+
+            entry.ReferenceCount--;
+            if (entry.ReferenceCount == 0)
+            {
+                entry.IsDisposing = true;
+                entryToDispose = entry;
+            }
+        }
+
+        if (entryToDispose is null)
+            return;
+
+        try
+        {
+            await entryToDispose.Scope.DisposeAsync().ConfigureAwait(false);
+        }
+        finally
+        {
+            lock (_sync)
+            {
+                if (_deviceStrategies.TryGetValue(key, out var current) && ReferenceEquals(current, entryToDispose))
+                    _deviceStrategies.Remove(key);
+            }
+        }
+    }
+
+    private sealed class StrategyEntry(
+        CollectionProtocol protocol,
+        int deviceId,
+        ICollectionStrategy strategy,
+        AsyncServiceScope scope)
+    {
+        public CollectionProtocol Protocol { get; } = protocol;
+        public int DeviceId { get; } = deviceId;
+        public ICollectionStrategy Strategy { get; } = strategy;
+        public AsyncServiceScope Scope { get; } = scope;
+        public int ReferenceCount { get; set; } = 1;
+        public bool IsDisposing { get; set; }
     }
 }

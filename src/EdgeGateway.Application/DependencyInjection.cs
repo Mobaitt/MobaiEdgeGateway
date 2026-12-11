@@ -1,8 +1,6 @@
-using EdgeGateway.Application.Collection;
 using EdgeGateway.Application.DataPoints;
 using EdgeGateway.Application.DataPoints.Templates;
 using EdgeGateway.Application.Devices;
-using EdgeGateway.Application.Devices.Runtime;
 using EdgeGateway.Application.Rules;
 using EdgeGateway.Application.Sending;
 using Microsoft.Extensions.DependencyInjection;
@@ -19,8 +17,6 @@ public static class DependencyInjection
         services.AddScoped<DataPointDiagnosticService>();
         services.AddScoped<RuleManagementService>();
         services.AddSingleton<DataSendService>();
-        services.AddSingleton<DeviceRuntimeStateStore>();
-        services.AddSingleton<DataCollectionService>();
         return services;
     }
 }

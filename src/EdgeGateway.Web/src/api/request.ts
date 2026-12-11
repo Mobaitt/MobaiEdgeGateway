@@ -4,11 +4,37 @@ import { ElMessage } from 'element-plus'
 const request = axios.create({
   baseURL: '/api',
   timeout: 10000,
+  withCredentials: true,
   headers: { 'Content-Type': 'application/json' }
 })
 
+let csrfToken: string | null = null
+let csrfRequest: Promise<string> | null = null
+
+const getCsrfToken = async () => {
+  if (csrfToken) return csrfToken
+  if (!csrfRequest) {
+    csrfRequest = fetch('/api/auth/csrf', { credentials: 'same-origin' })
+      .then(async (response) => {
+        const body = await response.json() as { requestToken?: string; message?: string }
+        if (!response.ok) throw new Error(body.message || '无法初始化安全请求令牌')
+        if (!body.requestToken) throw new Error('安全请求令牌为空')
+        csrfToken = body.requestToken
+        return csrfToken
+      })
+      .finally(() => { csrfRequest = null })
+  }
+  return csrfRequest
+}
+
 request.interceptors.request.use(
-  (config) => config,
+  async (config) => {
+    const method = config.method?.toUpperCase() ?? 'GET'
+    if (!['GET', 'HEAD', 'OPTIONS', 'TRACE'].includes(method)) {
+      config.headers['X-CSRF-TOKEN'] = await getCsrfToken()
+    }
+    return config
+  },
   (error) => Promise.reject(error)
 )
 
@@ -26,6 +52,13 @@ request.interceptors.response.use(
   },
   (error) => {
     if (axios.isCancel(error)) return Promise.reject(error)
+    const status = error?.response?.status
+    const url = String(error?.config?.url ?? '')
+    const isAuthEndpoint = url.startsWith('/auth/')
+    if (status === 401 && !isAuthEndpoint) {
+      window.dispatchEvent(new Event('gateway-auth-expired'))
+    }
+    if (isAuthEndpoint) return Promise.reject(error)
     const msg =
       error?.response?.data?.message ||
       error?.message ||

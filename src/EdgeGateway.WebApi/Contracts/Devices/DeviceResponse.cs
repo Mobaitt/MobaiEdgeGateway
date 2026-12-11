@@ -5,18 +5,21 @@ namespace EdgeGateway.WebApi.Contracts.Devices;
 public class DeviceResponse
 {
     public int Id { get; set; }
+    public int? ConnectionId { get; set; }
     public string Name { get; set; } = string.Empty;
     public string Code { get; set; } = string.Empty;
     public string? Description { get; set; }
 
     /// <summary>协议名称（字符串，如 "Modbus"）</summary>
     public string Protocol { get; set; } = string.Empty;
+    public string DriverId { get; set; } = string.Empty;
 
     /// <summary>协议枚举值（数字，方便前端下拉回显）</summary>
     public int ProtocolValue { get; set; }
 
     public string Address { get; set; } = string.Empty;
     public int? Port { get; set; }
+    public string DriverConfigurationJson { get; set; } = "{}";
     public int ModbusMode { get; set; }
     public int ModbusBaudRate { get; set; }
     public int ModbusDataBits { get; set; }

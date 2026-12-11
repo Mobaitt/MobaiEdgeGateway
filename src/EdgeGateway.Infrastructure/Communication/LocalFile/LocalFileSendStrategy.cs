@@ -61,11 +61,11 @@ public class LocalFileSendStrategy : ISendStrategy
         {
             // 构建统一格式的数据
             // 格式：{ "name": "DEV_SIMULATOR_001.DEV_SIMULATOR_001.Temperature", "value": 61.42, "unit": "℃", "quality": "Good" }
-            var record = new
+            var record = new Dictionary<string, object?>
             {
-                timestamp   = DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ss.fffZ"),
-                channelCode = package.Channel.Code,
-                data = package.DataList
+                ["timestamp"] = DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ss.fffZ"),
+                ["channelCode"] = package.Channel.Code,
+                ["data"] = package.DataList
                     .Select(d => new
                     {
                         name = d.Tag,  // 保持原有 Tag 字段，兼容既有接收端
@@ -75,6 +75,8 @@ public class LocalFileSendStrategy : ISendStrategy
                         quality = d.Quality.ToString()
                     })
             };
+            if (package.Channel.EnableOfflineStorage)
+                record["messageId"] = package.MessageId;
 
             // 追加写入一行 JSON（NDJSON 格式）
             var line = JsonSerializer.Serialize(record);

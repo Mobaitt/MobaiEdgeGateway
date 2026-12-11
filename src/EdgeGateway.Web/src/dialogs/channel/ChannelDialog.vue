@@ -55,6 +55,24 @@
             <el-input v-model="form.wsSubscribeTopic" placeholder="device/data" />
           </el-form-item>
         </div>
+        <div class="fields-grid">
+          <el-form-item label="通道发送周期（ms）">
+            <el-input-number v-model="form.sendIntervalMs" :min="0" :max="3600000" :step="1000" controls-position="right" />
+          </el-form-item>
+          <el-form-item label="单次发送超时（ms）">
+            <el-input-number v-model="form.sendTimeoutMs" :min="100" :max="120000" :step="1000" controls-position="right" />
+          </el-form-item>
+        </div>
+        <p class="field-note">周期为 0 时，每个新聚合快照都可发送；超时后该通道记录失败并继续处理后续快照。</p>
+        <div class="fields-grid">
+          <el-form-item label="离线可靠队列">
+            <el-switch v-model="form.enableOfflineStorage" active-text="启用" inactive-text="关闭" />
+          </el-form-item>
+          <el-form-item v-if="form.enableOfflineStorage" label="最大重试次数">
+            <el-input-number v-model="form.maxRetries" :min="0" :max="100" controls-position="right" />
+          </el-form-item>
+        </div>
+        <p v-if="form.enableOfflineStorage" class="field-note">遥测先写入本机 SQLite 队列，再按至少一次语义补发；远端已接收但本机确认前崩溃时可能重复，请接收端按 MessageId 去重。</p>
         <template v-if="form.protocol !== null">
           <el-form-item v-if="form.protocol !== 5" :label="endpointLabel" prop="endpoint">
             <el-input v-model="form.endpoint" :placeholder="endpointPlaceholder" />
@@ -123,6 +141,10 @@ interface ChannelForm {
   wsHeartbeatInterval: number
   fileFormat: string
   filePath: string
+  sendIntervalMs: number
+  sendTimeoutMs: number
+  enableOfflineStorage: boolean
+  maxRetries: number
   isEnabled: boolean
 }
 
@@ -168,6 +190,10 @@ const form = ref<ChannelForm>({
   wsHeartbeatInterval: 30000,
   fileFormat: 'json',
   filePath: './output/data.json',
+  sendIntervalMs: 0,
+  sendTimeoutMs: 5000,
+  enableOfflineStorage: false,
+  maxRetries: 10,
   isEnabled: true
 })
 
@@ -211,6 +237,10 @@ const resetForm = () => {
     wsHeartbeatInterval: 30000,
     fileFormat: 'json',
     filePath: './output/data.json',
+    sendIntervalMs: 0,
+    sendTimeoutMs: 5000,
+    enableOfflineStorage: false,
+    maxRetries: 10,
     isEnabled: true
   }
   formRef.value?.clearValidate()
@@ -240,6 +270,10 @@ watch(
         wsHeartbeatInterval: channel.wsHeartbeatInterval ?? 30000,
         fileFormat: channel.fileFormat || 'json',
         filePath: channel.filePath || './output/data.json',
+        sendIntervalMs: channel.sendIntervalMs ?? 0,
+        sendTimeoutMs: channel.sendTimeoutMs ?? 5000,
+        enableOfflineStorage: channel.enableOfflineStorage ?? false,
+        maxRetries: channel.maxRetries ?? 10,
         isEnabled: channel.isEnabled
       }
     } else {

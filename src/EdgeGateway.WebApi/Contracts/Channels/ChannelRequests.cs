@@ -4,7 +4,7 @@ using System.ComponentModel.DataAnnotations;
 namespace EdgeGateway.WebApi.Contracts.Channels;
 
 /// <summary>创建发送通道请求</summary>
-public class CreateChannelRequest
+public class CreateChannelRequest : IValidatableObject
 {
     /// <summary>通道名称（如 "云端 MQTT"）</summary>
     [Required(ErrorMessage = "通道名称不能为空")]
@@ -76,4 +76,31 @@ public class CreateChannelRequest
 
     /// <summary>是否启用（默认启用）</summary>
     public bool IsEnabled { get; set; } = true;
+
+    /// <summary>通道发送周期（毫秒）；0 表示每个新快照到达时发送。</summary>
+    [Range(0, 3600000, ErrorMessage = "发送间隔必须在 0 到 3600000 毫秒之间")]
+    public int SendIntervalMs { get; set; }
+
+    /// <summary>单次通道发送超时（毫秒）。</summary>
+    [Range(100, 120000, ErrorMessage = "发送超时必须在 100 到 120000 毫秒之间")]
+    public int SendTimeoutMs { get; set; } = 5000;
+
+    /// <summary>是否启用持久化离线队列。</summary>
+    public bool EnableOfflineStorage { get; set; }
+
+    /// <summary>达到该重试次数后将消息移入死信队列。</summary>
+    [Range(0, 100)]
+    public int MaxRetries { get; set; } = 10;
+
+    public IEnumerable<ValidationResult> Validate(ValidationContext validationContext)
+    {
+        if (!EnableOfflineStorage)
+            yield break;
+
+        if (Protocol == SendProtocol.Mqtt && MqttQos.GetValueOrDefault() == 0)
+            yield return new ValidationResult("启用可靠队列时 MQTT QoS 必须为 1 或 2", [nameof(MqttQos)]);
+
+        if (Protocol == SendProtocol.Http && string.Equals(HttpMode, "server", StringComparison.OrdinalIgnoreCase))
+            yield return new ValidationResult("HTTP 服务端模式不提供发送确认，不能启用离线可靠队列", [nameof(HttpMode)]);
+    }
 }

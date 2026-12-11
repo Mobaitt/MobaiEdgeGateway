@@ -42,6 +42,10 @@ build/
 .env
 .env.local
 .env.*.local
+deploy/gateway.env
+deploy/gateway-updater.config.json
+deploy/gateway-update-private.pem
+*-private.pem
 
 # OS files
 .DS_Store

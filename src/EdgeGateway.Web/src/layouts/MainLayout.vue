@@ -71,6 +71,7 @@
           </button>
           <div class="sys-time mono">{{ currentTime }}</div>
           <div class="version-tag">v1.0.0</div>
+          <button class="logout-button" type="button" @click="handleLogout">退出</button>
         </div>
       </header>
 
@@ -92,6 +93,8 @@ import { useRoute, useRouter } from 'vue-router'
 import { getGatewayStatus } from '@/api/gateway'
 import type { GatewayStatus } from '@/types'
 import { getDemoModeStatus } from '@/api/system'
+import { getCurrentUser } from '@/api/auth'
+import { logout } from '@/api/auth'
 import { useTheme } from '@/composables/useTheme'
 
 const route = useRoute()
@@ -102,6 +105,7 @@ const demoModeEnabled = ref(false)
 const currentTime = ref('')
 const deviceCount = ref(0)
 const channelCount = ref(0)
+const isSystemAdmin = ref(false)
 const { isDark, toggleTheme } = useTheme()
 
 const navItems = computed(() => {
@@ -114,6 +118,7 @@ const navItems = computed(() => {
   }
   return children
     .filter((r) => !(r.meta?.hidden === true))
+    .filter((r) => r.meta?.systemAdminOnly !== true || isSystemAdmin.value)
     .map((r) => {
       const path = fullPath(r)
       return {
@@ -135,6 +140,14 @@ const currentTitle = computed(() => {
 const statusClass = computed(() => (gatewayOnline.value ? 'online' : 'offline'))
 
 const isActive = (path: string) => route.path.startsWith(path)
+
+const handleLogout = async () => {
+  try {
+    await logout()
+  } finally {
+    window.dispatchEvent(new Event('gateway-auth-expired'))
+  }
+}
 
 let timer: ReturnType<typeof setInterval> | null = null
 let statusTimer: ReturnType<typeof setInterval> | null = null
@@ -164,11 +177,21 @@ const fetchDemoModeStatus = async () => {
   }
 }
 
+const fetchCurrentUserPermissions = async () => {
+  try {
+    const user = await getCurrentUser()
+    isSystemAdmin.value = user.permissions.includes('system:admin')
+  } catch {
+    isSystemAdmin.value = false
+  }
+}
+
 onMounted(() => {
   updateTime()
   timer = setInterval(updateTime, 1000)
   fetchStatus()
   fetchDemoModeStatus()
+  fetchCurrentUserPermissions()
   statusTimer = setInterval(fetchStatus, 10000)
 })
 
@@ -305,6 +328,16 @@ onUnmounted(() => {
   background: var(--bg-panel);
 }
 .topbar-right { display: flex; align-items: center; gap: 16px; }
+.logout-button {
+  padding: 6px 11px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 7px;
+  color: var(--text-secondary);
+  background: transparent;
+  cursor: pointer;
+  transition: color .15s ease, border-color .15s ease, background .15s ease;
+}
+.logout-button:hover { color: var(--cyan); border-color: var(--cyan); background: rgba(56, 220, 196, .06); }
 
 .theme-toggle {
   display: inline-flex;

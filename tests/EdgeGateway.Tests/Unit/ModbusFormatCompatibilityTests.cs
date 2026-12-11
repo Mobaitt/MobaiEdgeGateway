@@ -2,7 +2,6 @@ using EdgeGateway.Application.Collection.Models;
 using EdgeGateway.Domain.DataPoints;
 using EdgeGateway.Domain.Modbus;
 using EdgeGateway.Infrastructure.Communication.Modbus;
-using System.Reflection;
 using Xunit;
 
 namespace EdgeGateway.Tests;
@@ -10,8 +9,7 @@ namespace EdgeGateway.Tests;
 public class ModbusFormatCompatibilityTests
 {
     private static object? Decode(DataPoint point, params ushort[] registers) =>
-        typeof(ModbusCollectionStrategy).GetMethod("ParseRegisterValue", BindingFlags.Static | BindingFlags.NonPublic)!
-            .Invoke(null, [point, registers, 0]);
+        ModbusValueConverter.ParseRegisterValue(point, registers, 0);
 
     [Theory]
     [InlineData(ModbusByteOrder.ABCD, 0x42F6, 0xE979)]
@@ -23,8 +21,7 @@ public class ModbusFormatCompatibilityTests
         var point = new DataPoint { Address = "40001", DataType = DataValueType.Float32, RegisterLength = 2, ModbusByteOrder = order };
         var expected = BitConverter.Int32BitsToSingle(0x42F6E979);
         Assert.Equal(expected, Decode(point, first, second));
-        var encoded = (ushort[])typeof(ModbusCollectionStrategy).GetMethod("ConvertToRegisters", BindingFlags.Static | BindingFlags.NonPublic)!
-            .Invoke(null, [point, expected])!;
+        var encoded = ModbusValueConverter.ConvertToRegisters(point, expected);
         Assert.Equal(new[] { first, second }, encoded);
     }
 
@@ -37,8 +34,7 @@ public class ModbusFormatCompatibilityTests
     {
         var point = new DataPoint { Address = "40001", DataType = DataValueType.Float64, RegisterLength = 4, ModbusByteOrder = order };
         Assert.Equal(1.5d, Decode(point, a, b, c, d));
-        var encoded = (ushort[])typeof(ModbusCollectionStrategy).GetMethod("ConvertToRegisters", BindingFlags.Static | BindingFlags.NonPublic)!
-            .Invoke(null, [point, 1.5d])!;
+        var encoded = ModbusValueConverter.ConvertToRegisters(point, 1.5d);
         Assert.Equal(new[] { a, b, c, d }, encoded);
     }
 
@@ -59,8 +55,7 @@ public class ModbusFormatCompatibilityTests
         Assert.NotNull(ModbusPointConfiguration.Normalize(new DataPoint { Address = "40001", DataType = DataValueType.Int64 }));
         var point = new DataPoint { Address = "40001", DataType = DataValueType.Float32, RegisterLength = 2 };
         var raw = Decode(point, 0x7FC0, 0);
-        var collected = (CollectedData)typeof(ModbusCollectionStrategy).GetMethod("CreateCollectedData", BindingFlags.Static | BindingFlags.NonPublic)!
-            .Invoke(null, [point, "device", raw, null, null])!;
+        var collected = ModbusValueConverter.CreateCollectedData(point, "device", raw);
         Assert.Null(collected.Value);
         Assert.Equal(DataQuality.Bad, collected.Quality);
     }

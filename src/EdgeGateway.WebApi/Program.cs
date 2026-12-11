@@ -6,18 +6,145 @@ using EdgeGateway.Application.Collection;
 using EdgeGateway.Application.Configuration;
 using EdgeGateway.Application.Sending;
 using EdgeGateway.Infrastructure.Communication.Http;
+using EdgeGateway.Infrastructure.Communication.Drivers.Plugins;
 using EdgeGateway.WebApi.Contracts.Common;
+using EdgeGateway.WebApi.Configuration;
+using EdgeGateway.WebApi.Health;
 using EdgeGateway.WebApi.Middleware;
-using Microsoft.OpenApi.Models;
+using EdgeGateway.WebApi.Operations;
+using EdgeGateway.WebApi.Security;
+using EdgeGateway.Runtime.Diagnostics;
+using Microsoft.AspNetCore.Diagnostics.HealthChecks;
+using Microsoft.AspNetCore.Antiforgery;
+using Microsoft.Extensions.Diagnostics.HealthChecks;
+using Microsoft.OpenApi;
+using OpenTelemetry.Metrics;
+using OpenTelemetry.Resources;
+using OpenTelemetry.Trace;
+
+if (args.Length > 0 && string.Equals(args[0], "--driver-plugin-worker", StringComparison.OrdinalIgnoreCase))
+    return await DriverPluginWorkerCommand.ExecuteAsync(args);
+
+// Offline/online SQLite backup command. It exits before building the web host.
+if (args.Length > 0 && string.Equals(args[0], "--backup-db", StringComparison.OrdinalIgnoreCase))
+    return await SqliteBackupCommand.ExecuteAsync(args);
+if (args.Length > 0 && string.Equals(args[0], "--restore-db", StringComparison.OrdinalIgnoreCase))
+    return await SqliteRestoreCommand.ExecuteAsync(args);
+if (args.Length > 0 && string.Equals(args[0], "--hash-driver-plugin", StringComparison.OrdinalIgnoreCase))
+{
+    if (args.Length != 2)
+    {
+        Console.Error.WriteLine("Usage: EdgeGateway.WebApi --hash-driver-plugin <plugin-directory>");
+        return 2;
+    }
+    Console.WriteLine(DriverPluginPackageHasher.ComputeSha256(args[1]));
+    return 0;
+}
+if (args.Length > 0 && string.Equals(args[0], "--install-driver-plugin", StringComparison.OrdinalIgnoreCase))
+{
+    if (args.Length != 4)
+    {
+        Console.Error.WriteLine("Usage: EdgeGateway.WebApi --install-driver-plugin <archive.zip> <trusted-archive-sha256> <plugin-root>");
+        return 2;
+    }
+    var result = DriverPluginInstaller.Install(args[1], args[3], args[2]);
+    Console.WriteLine($"Plugin installed: {result.PluginDirectory}");
+    Console.WriteLine($"Archive SHA-256: {result.ArchiveSha256}");
+    Console.WriteLine($"Configure this directory SHA-256 in DriverPlugins:TrustedSha256: {result.DirectorySha256}");
+    return 0;
+}
 
 // =============================================
 // 边缘采集网关 - Web API 入口
 // =============================================
 var builder = WebApplication.CreateBuilder(args);
 
+var telemetryConfiguration = builder.Configuration.GetSection("OpenTelemetry");
+if (telemetryConfiguration.GetValue<bool>("Enabled"))
+{
+    var serviceName = telemetryConfiguration["ServiceName"]
+        ?? builder.Configuration["OTEL_SERVICE_NAME"]
+        ?? "mobai-edge-gateway";
+    var endpointText = telemetryConfiguration["OtlpEndpoint"];
+    Uri? otlpEndpoint = null;
+    if (!string.IsNullOrWhiteSpace(endpointText))
+    {
+        if (!Uri.TryCreate(endpointText, UriKind.Absolute, out otlpEndpoint) ||
+            (otlpEndpoint.Scheme != Uri.UriSchemeHttp && otlpEndpoint.Scheme != Uri.UriSchemeHttps))
+            throw new InvalidOperationException("OpenTelemetry:OtlpEndpoint must be an absolute HTTP or HTTPS URL.");
+    }
+
+    var traceSamplingRatio = telemetryConfiguration.GetValue("TraceSamplingRatio", 0.1);
+    if (!double.IsFinite(traceSamplingRatio) || traceSamplingRatio is < 0 or > 1)
+        throw new InvalidOperationException("OpenTelemetry:TraceSamplingRatio must be between 0 and 1.");
+
+    builder.Services.AddOpenTelemetry()
+        .ConfigureResource(resource => resource.AddService(serviceName))
+        .WithMetrics(metrics => metrics
+            .AddMeter(GatewayMetrics.MeterName)
+            .AddAspNetCoreInstrumentation()
+            .AddRuntimeInstrumentation()
+            .AddOtlpExporter(options =>
+            {
+                if (otlpEndpoint is not null)
+                    options.Endpoint = otlpEndpoint;
+            }))
+        .WithTracing(tracing => tracing
+            .AddSource(GatewayMetrics.ActivitySourceName)
+            .AddAspNetCoreInstrumentation(options =>
+                options.Filter = context => !context.Request.QueryString.HasValue)
+            .AddHttpClientInstrumentation(options =>
+                options.FilterHttpRequestMessage = request => string.IsNullOrEmpty(request.RequestUri?.Query))
+            .SetSampler(new TraceIdRatioBasedSampler(traceSamplingRatio))
+            .AddOtlpExporter(options =>
+            {
+                if (otlpEndpoint is not null)
+                    options.Endpoint = otlpEndpoint;
+            }));
+}
+
 // ========== 从配置文件读取网关配置 ==========
 var gatewayOptions = builder.Configuration.GetSection("GatewayOptions").Get<GatewayOptions>() ?? new GatewayOptions();
+var gatewayIdentity = gatewayOptions.Identity;
+if (gatewayIdentity is null || string.IsNullOrWhiteSpace(gatewayIdentity.Id) || gatewayIdentity.Id.Length > 128 ||
+    string.IsNullOrWhiteSpace(gatewayIdentity.Name) || gatewayIdentity.Name.Length > 128)
+    throw new InvalidOperationException("GatewayOptions:Identity must define a non-empty ID and name, each no longer than 128 characters.");
 builder.Services.Configure<GatewayOptions>(builder.Configuration.GetSection("GatewayOptions"));
+
+var gatewayManagement = builder.Configuration.GetSection("GatewayManagement").Get<GatewayManagementOptions>() ?? new GatewayManagementOptions();
+gatewayManagement.AgentTokens ??= new Dictionary<string, string>(StringComparer.Ordinal);
+gatewayManagement.AgentToken ??= string.Empty;
+if (gatewayManagement.HeartbeatIntervalSeconds is < 5 or > 3600 ||
+    gatewayManagement.OfflineThresholdSeconds < gatewayManagement.HeartbeatIntervalSeconds)
+    throw new InvalidOperationException("GatewayManagement heartbeat interval must be 5-3600 seconds and offline threshold must be at least one interval.");
+if (gatewayManagement.AgentTokens.Any(pair => string.IsNullOrWhiteSpace(pair.Key) || pair.Key.Length > 128 ||
+                                               string.IsNullOrWhiteSpace(pair.Value) || pair.Value.Length < 32))
+    throw new InvalidOperationException("Each GatewayManagement:AgentTokens entry needs a gateway ID and a token of at least 32 characters.");
+if (string.IsNullOrWhiteSpace(gatewayManagement.ReleaseSigningKeyId) ||
+    gatewayManagement.ReleaseSigningKeyId.Length > 64 ||
+    gatewayManagement.ReleaseSigningKeyId.Any(character => !char.IsAsciiLetterOrDigit(character) && character is not ('.' or '_' or '-')))
+    throw new InvalidOperationException("GatewayManagement:ReleaseSigningKeyId must contain 1-64 ASCII letters, digits, dots, underscores, or hyphens.");
+if (!string.IsNullOrWhiteSpace(gatewayManagement.ReleaseSigningPrivateKeyPem))
+{
+    using var signingKey = System.Security.Cryptography.RSA.Create();
+    signingKey.ImportFromPem(gatewayManagement.ReleaseSigningPrivateKeyPem);
+    if (signingKey.KeySize < 3072 || signingKey.ExportParameters(true).D is null)
+        throw new InvalidOperationException("GatewayManagement:ReleaseSigningPrivateKeyPem must be an RSA private key of at least 3072 bits.");
+}
+if (!string.IsNullOrWhiteSpace(gatewayManagement.CoordinatorHeartbeatUrl))
+{
+    if (!Uri.TryCreate(gatewayManagement.CoordinatorHeartbeatUrl, UriKind.Absolute, out var heartbeatUri) ||
+        (heartbeatUri.Scheme != Uri.UriSchemeHttps &&
+         !(builder.Environment.IsDevelopment() && heartbeatUri.Scheme == Uri.UriSchemeHttp && heartbeatUri.IsLoopback)))
+        throw new InvalidOperationException("GatewayManagement:CoordinatorHeartbeatUrl must use HTTPS (HTTP is allowed only for localhost in development).");
+    if (gatewayManagement.AgentToken.Length < 32)
+        throw new InvalidOperationException("GatewayManagement:AgentToken must contain at least 32 characters when a coordinator URL is configured.");
+}
+builder.Services.Configure<GatewayManagementOptions>(builder.Configuration.GetSection("GatewayManagement"));
+builder.Services.AddSingleton<GatewayAgentTokenValidator>();
+builder.Services.AddHttpClient("GatewayManagement", client => client.Timeout = TimeSpan.FromSeconds(10))
+    .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false });
+builder.Services.AddHostedService<GatewayManagementHeartbeatService>();
 
 // 注册演示模式配置（从根目录读取）
 builder.Services.Configure<DemoModeOptions>(builder.Configuration.GetSection("DemoMode"));
@@ -38,7 +165,7 @@ if (!string.IsNullOrEmpty(connectionString))
 }
 
 // ========== 注册网关核心服务（设备仓储、策略、采集/发送服务）==========
-builder.Services.AddEdgeGateway(dbPath: dbPath);
+builder.Services.AddEdgeGateway(dbPath: dbPath, configuration: builder.Configuration);
 
 // ========== Web API 相关服务 ==========
 builder.Services.AddControllers()
@@ -73,12 +200,15 @@ builder.Services.AddSwaggerGen(opt =>
         opt.IncludeXmlComments(xmlPath);
 });
 
-// ========== CORS（开发环境允许所有来源）==========
-builder.Services.AddCors(opt =>
-{
-    opt.AddPolicy("AllowAll", policy =>
-        policy.AllowAnyOrigin().AllowAnyMethod().AllowAnyHeader());
-});
+// ========== CORS：只允许 Cors:AllowedOrigins 中配置的来源 ==========
+builder.Services.AddConfiguredCors(builder.Configuration);
+builder.Services.AddGatewayAuthentication(builder.Configuration, builder.Environment);
+builder.Services.AddSingleton<HttpIngressApiKeyValidator>();
+
+// ========== 健康检查：存活探针不依赖外部资源，就绪探针检查数据库 ===========
+builder.Services.AddHealthChecks()
+    .AddCheck("self", () => HealthCheckResult.Healthy(), tags: ["live"])
+    .AddCheck<DatabaseReadinessHealthCheck>("database", tags: ["ready"]);
 
 // ========== 后台采集服务 ==========
 builder.Services.AddHostedService<GatewayWorker>();
@@ -91,12 +221,6 @@ await app.Services.InitializeDatabaseAsync();
 // ========== 全局异常中间件（最先注册）==========
 app.UseMiddleware<GlobalExceptionMiddleware>();
 
-// ========== 演示模式中间件（在 CORS 之前，拦截修改请求）==========
-app.UseMiddleware<DemoModeMiddleware>();
-
-// ========== CORS ==========
-app.UseCors("AllowAll");
-
 // ========== 启用静态文件服务（wwwroot）- 必须在 Swagger 和 Routing 之前 ==========
 // 前端尚未构建时也要保证目录存在，否则 PhysicalFileProvider 会在启动阶段抛异常。
 var webRootPath = Path.Combine(builder.Environment.ContentRootPath, "wwwroot");
@@ -105,33 +229,90 @@ var webRootProvider = new Microsoft.Extensions.FileProviders.PhysicalFileProvide
 app.UseDefaultFiles(new DefaultFilesOptions { FileProvider = webRootProvider });
 app.UseStaticFiles(new StaticFileOptions { FileProvider = webRootProvider });
 
-// ========== 启用 ASP.NET Core WebSocket 支持（必须在自定义 WebSocket 中间件之前） ==========
-app.UseWebSockets();
-
-// ========== WebSocket 服务端中间件（必须在 UseRouting 之前） ==========
-app.UseWebSocketServer();
-
-// ========== Swagger UI（在静态文件之后，Routing 之前）==========
-app.UseSwagger();
-app.UseSwaggerUI(opt =>
+// ========== Swagger UI 仅在开发环境开放，避免生产环境暴露 API 文档 ==========
+if (app.Environment.IsDevelopment())
 {
-    opt.SwaggerEndpoint("/swagger/v1/swagger.json", "EdgeGateway API v1");
-    opt.RoutePrefix = "swagger"; // Swagger 在 /swagger 路径
-    opt.DocumentTitle = "边缘采集网关 API 文档";
-});
+    app.UseSwagger();
+    app.UseSwaggerUI(opt =>
+    {
+        opt.SwaggerEndpoint("/swagger/v1/swagger.json", "EdgeGateway API v1");
+        opt.RoutePrefix = "swagger"; // Swagger 在 /swagger 路径
+        opt.DocumentTitle = "边缘采集网关 API 文档";
+    });
+}
 
 app.UseRouting();
+
+// CORS 在路由后、身份认证前执行，确保跨域登录及 401/403 响应也带白名单头。
+app.UseCors(CorsRegistration.PolicyName);
+
+// 限制登录尝试，并在所有 API 入口前解析 Cookie 身份与权限策略。
+app.UseRateLimiter();
+app.UseAuthentication();
+app.UseAuthorization();
+
+// Cookie 身份验证同时要求防伪令牌；agent 上报使用独立 Bearer Token。
+app.Use(async (context, next) =>
+{
+    var path = context.Request.Path;
+    var isGatewayUpdateReport =
+        HttpMethods.IsPost(context.Request.Method) &&
+        path.StartsWithSegments("/api/gateway-management/updates", out var updatePath) &&
+        updatePath.Value?.Trim('/').Split('/', StringSplitOptions.RemoveEmptyEntries) is { Length: 3 } updateSegments &&
+        string.Equals(updateSegments[2], "status", StringComparison.Ordinal);
+    var isTokenAuthenticatedIngress = path.StartsWithSegments("/api/http-data") ||
+                                     path.StartsWithSegments("/api/gateway-management/heartbeats") ||
+                                     isGatewayUpdateReport;
+    var isUnsafeMethod = !HttpMethods.IsGet(context.Request.Method) &&
+                         !HttpMethods.IsHead(context.Request.Method) &&
+                         !HttpMethods.IsOptions(context.Request.Method) &&
+                         !HttpMethods.IsTrace(context.Request.Method);
+
+    if (isUnsafeMethod && path.StartsWithSegments("/api") && !isTokenAuthenticatedIngress)
+    {
+        try
+        {
+            await context.RequestServices.GetRequiredService<IAntiforgery>().ValidateRequestAsync(context);
+        }
+        catch (AntiforgeryValidationException)
+        {
+            context.Response.StatusCode = StatusCodes.Status400BadRequest;
+            await context.Response.WriteAsJsonAsync(new
+            {
+                success = false,
+                message = "请求防伪校验失败，请刷新页面后重试",
+                errorCode = "ANTIFORGERY_VALIDATION_FAILED",
+                traceId = context.TraceIdentifier
+            });
+            return;
+        }
+    }
+
+    await next();
+});
+
+// 演示模式拦截需授权的修改请求。
+app.UseMiddleware<DemoModeMiddleware>();
+
+// ASP.NET Core WebSocket 支持及连接处理。
+app.UseWebSockets();
+app.UseWebSocketServer();
 
 // HTTP 服务端模式数据端点中间件（必须在 MapControllers 之前）
 // 拦截所有以 /api/http-data 开头的请求
 app.Use(async (context, next) =>
 {
-    var path = context.Request.Path.Value;
-
     // 这类请求不经过控制器，直接交给监听服务处理，便于实现设备主动上报模式。
     // 检查是否是 HTTP 服务端模式的请求
-    if (!string.IsNullOrEmpty(path) && path.StartsWith("/api/http-data", StringComparison.OrdinalIgnoreCase))
+    if (context.Request.Path.StartsWithSegments("/api/http-data"))
     {
+        var apiKey = context.Request.Headers["X-API-Key"].FirstOrDefault();
+        if (!context.RequestServices.GetRequiredService<HttpIngressApiKeyValidator>().IsValid(apiKey))
+        {
+            context.Response.StatusCode = StatusCodes.Status401Unauthorized;
+            return;
+        }
+
         var httpListenerService = context.RequestServices.GetRequiredService<HttpListenerService>();
         await httpListenerService.HandleRequestAsync(context);
         return;
@@ -142,15 +323,28 @@ app.Use(async (context, next) =>
 
 app.MapControllers();
 
+// 仅返回探针名称和状态，不把数据库异常、路径或连接信息暴露给探针调用方。
+app.MapHealthChecks("/health/live", new HealthCheckOptions
+{
+    Predicate = check => check.Tags.Contains("live"),
+    ResponseWriter = HealthResponseWriter.WriteAsync
+}).AllowAnonymous();
+app.MapHealthChecks("/health/ready", new HealthCheckOptions
+{
+    Predicate = check => check.Tags.Contains("ready"),
+    ResponseWriter = HealthResponseWriter.WriteAsync
+}).AllowAnonymous();
+
 // ========== SPA 回退路由（必须在 MapControllers 之后，处理 Vue Router 前端路由）==========
 // 所有非 API 请求且不是静态文件的，都返回 index.html
 // 排除：/api/*、/swagger/*、/ws
 app.MapFallbackToFile("index.html", new StaticFileOptions
 {
     FileProvider = webRootProvider
-});
+}).AllowAnonymous();
 
 // 根路径重定向到 Swagger（可选）
-app.MapGet("/api", () => Results.Redirect("/swagger")).ExcludeFromDescription();
+app.MapGet("/api", () => Results.Redirect("/swagger")).AllowAnonymous().ExcludeFromDescription();
 
 app.Run();
+return 0;

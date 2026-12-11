@@ -10,7 +10,7 @@ namespace EdgeGateway.Application.Abstractions.Collection;
 /// 每种通信协议（Modbus、OPC UA、S7等）实现此接口，提供统一的采集入口
 /// 通过策略注册器根据设备协议类型动态选取具体实现
 /// </summary>
-public interface ICollectionStrategy
+public interface ICollectionStrategy : IAsyncDisposable
 {
     /// <summary>
     /// 该策略对应的协议名称标识
@@ -41,7 +41,7 @@ public interface ICollectionStrategy
     /// <param name="cancellationToken">取消令牌</param>
     Task ReadAsync(
         IEnumerable<DataPoint> dataPoints,
-        Action<CollectedData> callback,
+        Func<CollectedData, Task> callback,
         CancellationToken cancellationToken = default);
 
     /// <summary>
@@ -51,4 +51,7 @@ public interface ICollectionStrategy
         DataPoint dataPoint,
         object? value,
         CancellationToken cancellationToken = default);
+
+    /// <summary>Releases protocol resources when the last device-runtime lease ends.</summary>
+    ValueTask IAsyncDisposable.DisposeAsync() => new(DisconnectAsync(CancellationToken.None));
 }

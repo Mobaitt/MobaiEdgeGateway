@@ -5,10 +5,13 @@
 /** 设备 */
 export interface DeviceItem {
   id: number
+  connectionId?: number | null
   name: string
   code: string
   description?: string
   protocol?: number
+  driverId?: string
+  driverConfigurationJson?: string
   protocolValue: number
   address: string
   port?: number | null
@@ -39,6 +42,16 @@ export interface DeviceItem {
   isConnected?: boolean
   dataPointCount: number
   createdAt?: string
+}
+
+/** Backend registered southbound driver and its UI configuration schema. */
+export interface DriverDefinitionItem {
+  id: string
+  name: string
+  legacyProtocol: number
+  capabilities: number
+  configurationVersion: number
+  configurationSchema: string
 }
 
 /** 数据点 */
@@ -104,6 +117,10 @@ export interface ChannelItem {
   wsHeartbeatInterval?: number
   fileFormat?: string
   filePath?: string
+  sendIntervalMs?: number
+  sendTimeoutMs?: number
+  enableOfflineStorage?: boolean
+  maxRetries?: number
   mappedDataPointCount: number
   isEnabled: boolean
   createdAt?: string
@@ -117,6 +134,29 @@ export interface GatewayStatus {
   totalChannels?: number
   enabledChannels?: number
   totalDataPoints?: number
+}
+
+export interface ManagedGatewayItem {
+  gatewayId: string
+  name: string
+  version: string
+  lastHeartbeatAt: string
+  isOnline: boolean
+  totalDevices: number
+  enabledDevices: number
+  totalChannels: number
+  enabledChannels: number
+  totalDataPoints: number
+}
+
+export interface GatewayUpdateAssignmentItem {
+  gatewayId: string
+  releaseId: string
+  version: string
+  imageReference: string
+  status: string
+  statusMessage?: string | null
+  updatedAt: string
 }
 
 /** 设备树节点（映射页用） */

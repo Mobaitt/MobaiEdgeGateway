@@ -1,4 +1,5 @@
 using EdgeGateway.Application.Devices.Runtime;
+using EdgeGateway.Runtime.Devices;
 using Xunit;
 
 namespace EdgeGateway.Tests;
@@ -42,6 +43,21 @@ public class DeviceRuntimeStateStoreTests
         Assert.Equal(75d, state.ReadFailureRatePercent);
         Assert.True(state.ShouldReconnectByFailureRate(4, 50));
         Assert.False(state.ShouldReconnectByFailureRate(5, 50));
+    }
+
+    [Fact]
+    public void RuntimeState_TracksPartialPointFailuresWithoutMarkingConnectionDown()
+    {
+        var state = RuntimeDeviceState.Create(1, "Boiler-01");
+
+        state.MarkReadBatchResult(90, 10, "sensor-1 timeout", connectionHealthy: true);
+        state.MarkReadBatchResult(80, 20, "sensor-2 timeout", connectionHealthy: true);
+
+        Assert.True(state.IsConnected);
+        Assert.Equal(DeviceRuntimeStatus.Warning, state.Status);
+        Assert.Equal("sensor-2 timeout", state.LastError);
+        Assert.Equal(15d, state.ReadFailureRatePercent);
+        Assert.Equal(0, state.ConsecutiveReadFailures);
     }
 
     [Fact]

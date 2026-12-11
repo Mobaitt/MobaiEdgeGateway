@@ -1,0 +1,14 @@
+{
+  "coordinatorUrl": "https://coordinator.example/api/gateway-management/updates",
+  "gatewayId": "replace-with-registered-gateway-id",
+  "agentToken": "replace-with-a-dedicated-token-of-at-least-32-characters",
+  "signingKeys": {
+    "primary": "/etc/mobai-edge-gateway/release-public.pem"
+  },
+  "allowedRegistries": [
+    "registry.example.com"
+  ],
+  "deploymentScriptPath": "/opt/mobai-edge-gateway-updater/deploy.sh",
+  "pollIntervalSeconds": 30,
+  "commandTimeoutSeconds": 1800
+}

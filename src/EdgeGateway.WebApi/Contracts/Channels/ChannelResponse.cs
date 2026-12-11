@@ -62,6 +62,14 @@ public class ChannelResponse
 
     public bool IsEnabled { get; set; }
 
+    public int SendIntervalMs { get; set; }
+
+    public int SendTimeoutMs { get; set; }
+
+    public bool EnableOfflineStorage { get; set; }
+
+    public int MaxRetries { get; set; }
+
     /// <summary>已绑定的数据点数量</summary>
     public int MappedDataPointCount { get; set; }
 

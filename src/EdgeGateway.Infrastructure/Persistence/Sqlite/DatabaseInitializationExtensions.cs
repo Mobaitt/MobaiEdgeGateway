@@ -1,4 +1,5 @@
 using EdgeGateway.Domain.Rules;
+using EdgeGateway.Application.Abstractions.Persistence;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Metadata;
 using Microsoft.Extensions.DependencyInjection;
@@ -17,6 +18,9 @@ public static class DatabaseInitializationExtensions
 
         await db.Database.EnsureCreatedAsync();
 
+        var reliableMessageStore = scope.ServiceProvider.GetRequiredService<IReliableMessageStore>();
+        await reliableMessageStore.InitializeAsync();
+
         // EnsureCreated 不会为已存在的旧数据库补建新表。
         await db.Database.ExecuteSqlRawAsync(
             """
@@ -33,6 +37,78 @@ public static class DatabaseInitializationExtensions
                 ON "DataPointTemplates" ("Name");
             """);
 
+        // EnsureCreated does not add new tables to an existing database.
+        await db.Database.ExecuteSqlRawAsync(
+            """
+            CREATE TABLE IF NOT EXISTS "Connections" (
+                "Id" INTEGER NOT NULL CONSTRAINT "PK_Connections" PRIMARY KEY AUTOINCREMENT,
+                "Name" TEXT NOT NULL,
+                "Protocol" INTEGER NOT NULL,
+                "IsEnabled" INTEGER NOT NULL DEFAULT 1,
+                "TimeoutMs" INTEGER NOT NULL DEFAULT 5000,
+                "ConfigurationVersion" INTEGER NOT NULL DEFAULT 1,
+                "ModbusMode" INTEGER NOT NULL DEFAULT 0,
+                "Address" TEXT NOT NULL,
+                "Port" INTEGER NULL,
+                "ModbusBaudRate" INTEGER NOT NULL DEFAULT 9600,
+                "ModbusDataBits" INTEGER NOT NULL DEFAULT 8,
+                "ModbusParity" INTEGER NOT NULL DEFAULT 0,
+                "ModbusStopBits" INTEGER NOT NULL DEFAULT 1,
+                "CreatedAt" TEXT NOT NULL,
+                "UpdatedAt" TEXT NOT NULL
+            );
+            """);
+
+        await db.Database.ExecuteSqlRawAsync(
+            """
+            CREATE TABLE IF NOT EXISTS "ManagedGateways" (
+                "GatewayId" TEXT NOT NULL CONSTRAINT "PK_ManagedGateways" PRIMARY KEY,
+                "Name" TEXT NOT NULL,
+                "Version" TEXT NOT NULL,
+                "LastHeartbeatAt" TEXT NOT NULL,
+                "TotalDevices" INTEGER NOT NULL,
+                "EnabledDevices" INTEGER NOT NULL,
+                "TotalChannels" INTEGER NOT NULL,
+                "EnabledChannels" INTEGER NOT NULL,
+                "TotalDataPoints" INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS "IX_ManagedGateways_LastHeartbeatAt"
+                ON "ManagedGateways" ("LastHeartbeatAt");
+            """);
+
+        await db.Database.ExecuteSqlRawAsync(
+            """
+            CREATE TABLE IF NOT EXISTS "GatewayUpdateReleases" (
+                "ReleaseId" TEXT NOT NULL CONSTRAINT "PK_GatewayUpdateReleases" PRIMARY KEY,
+                "Version" TEXT NOT NULL,
+                "ImageReference" TEXT NOT NULL,
+                "Digest" TEXT NOT NULL,
+                "ReleaseNotes" TEXT NOT NULL,
+                "CreatedAt" TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS "GatewayUpdateAssignments" (
+                "GatewayId" TEXT NOT NULL CONSTRAINT "PK_GatewayUpdateAssignments" PRIMARY KEY,
+                "ReleaseId" TEXT NOT NULL,
+                "SignedPayloadBase64" TEXT NOT NULL,
+                "SignatureBase64" TEXT NOT NULL,
+                "Status" TEXT NOT NULL,
+                "StatusMessage" TEXT NULL,
+                "UpdatedAt" TEXT NOT NULL,
+                CONSTRAINT "FK_GatewayUpdateAssignments_GatewayUpdateReleases_ReleaseId"
+                    FOREIGN KEY ("ReleaseId") REFERENCES "GatewayUpdateReleases" ("ReleaseId") ON DELETE CASCADE
+            );
+            CREATE INDEX IF NOT EXISTS "IX_GatewayUpdateAssignments_ReleaseId"
+                ON "GatewayUpdateAssignments" ("ReleaseId");
+            """);
+
+        // Remove the retired data-pipeline feature and its persisted drafts/releases/audit data.
+        await db.Database.ExecuteSqlRawAsync(
+            """
+            DROP TABLE IF EXISTS "DataPipelineAudits";
+            DROP TABLE IF EXISTS "DataPipelineReleases";
+            DROP TABLE IF EXISTS "DataPipelines";
+            """);
+
         // 保留历史特殊迁移，处理旧字段升级为新结构。
         await MigrateDataPointIdColumnAsync(db);
 
@@ -40,12 +116,43 @@ public static class DatabaseInitializationExtensions
 
         // 根据实体定义自动补齐缺失列。
         await SyncEntityColumnsAsync(db);
+        await MigrateStableDriverIdsAsync(db);
+        await db.Database.ExecuteSqlRawAsync(
+            "CREATE INDEX IF NOT EXISTS \"IX_Devices_ConnectionId\" ON \"Devices\" (\"ConnectionId\")");
+        await ConnectionMigration.ApplyAsync(db);
         await ModbusAddressMigration.ApplyAsync(db);
         await ModbusBitAddressMigration.ApplyAsync(db);
         await MigratePointTransformsAsync(db);
 
         var seeder = scope.ServiceProvider.GetRequiredService<DatabaseSeeder>();
         await seeder.InitializeTestDataAsync();
+    }
+
+    private static async Task MigrateStableDriverIdsAsync(GatewayDbContext db)
+    {
+        await db.Database.ExecuteSqlRawAsync(
+            """
+            UPDATE "Devices"
+            SET "DriverId" = CASE
+                WHEN "Protocol" = 0 THEN 'simulator'
+                WHEN "Protocol" = 1 AND "ModbusMode" = 1 THEN 'modbus.rtu'
+                WHEN "Protocol" = 1 THEN 'modbus.tcp'
+                WHEN "Protocol" = 2 THEN 'opcua.client'
+                WHEN "Protocol" = 4 THEN 's7.client'
+                WHEN "Protocol" = 5 THEN 'mqtt.client'
+                ELSE ''
+            END
+            WHERE COALESCE("DriverId", '') = '';
+
+            UPDATE "Connections"
+            SET "DriverId" = CASE
+                WHEN "Protocol" = 1 AND "ModbusMode" = 1 THEN 'modbus.rtu'
+                WHEN "Protocol" = 1 THEN 'modbus.tcp'
+                WHEN "Protocol" = 5 THEN 'mqtt.client'
+                ELSE ''
+            END
+            WHERE COALESCE("DriverId", '') = '';
+            """);
     }
 
     /// <summary>
@@ -132,7 +239,9 @@ public static class DatabaseInitializationExtensions
                     continue;
 
                 var sql = BuildAddColumnSql(tableName, columnName, property);
-                await db.Database.ExecuteSqlRawAsync(sql);
+                // ExecuteSqlRaw treats braces as composite-format placeholders even when
+                // no parameters are supplied. Escape literal braces in defaults such as "{}".
+                await db.Database.ExecuteSqlRawAsync(sql.Replace("{", "{{").Replace("}", "}}"));
 
                 Console.WriteLine($"数据库字段已补齐：{tableName}.{columnName}");
             }

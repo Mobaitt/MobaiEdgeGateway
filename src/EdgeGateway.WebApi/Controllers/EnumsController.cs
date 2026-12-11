@@ -2,6 +2,8 @@ using EdgeGateway.Domain.Channels;
 using EdgeGateway.Domain.DataPoints;
 using EdgeGateway.Domain.Devices;
 using EdgeGateway.Domain.Modbus;
+using EdgeGateway.WebApi.Security;
+using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 
 namespace EdgeGateway.WebApi.Controllers;
@@ -10,6 +12,7 @@ namespace EdgeGateway.WebApi.Controllers;
 /// 枚举选项接口 - 提供前端下拉选择所需的数据
 /// </summary>
 [ApiController]
+[Authorize(Policy = GatewayPermissions.DeviceRead)]
 [Route("api/[controller]")]
 [Produces("application/json")]
 public class EnumsController : ControllerBase
@@ -29,7 +32,7 @@ public class EnumsController : ControllerBase
                 desc = GetProtocolDescription(p)
             })
             // 过滤掉没有实现的
-            .Where(p => ((List<int>)[1, 0]).Contains(p.value))
+            .Where(p => ((List<int>)[1, 0, 2, 5]).Contains(p.value))
             .ToList();
 
         return Ok(new { data = options, message = "success" });
@@ -113,6 +116,7 @@ public class EnumsController : ControllerBase
             CollectionProtocol.Modbus => "Modbus TCP/RTU 工业协议",
             CollectionProtocol.OpcUa => "OPC UA 工业自动化",
             CollectionProtocol.S7 => "西门子 S7 PLC",
+            CollectionProtocol.Mqtt => "MQTT Broker 订阅",
             CollectionProtocol.Simulator => "模拟器（测试用）",
             _ => protocol.ToString()
         };

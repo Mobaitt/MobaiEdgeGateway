@@ -60,6 +60,7 @@ public class DatabaseSeeder
                     Code = $"MODBUS_DEVICE_{i:D3}",
                     Description = $"Modbus 测试设备{i:D3} (端口:{port})",
                     Protocol = CollectionProtocol.Simulator,
+                    DriverId = "simulator",
                     Address = "127.0.0.1",
                     Port = port,
                     PollingIntervalMs = 1000,

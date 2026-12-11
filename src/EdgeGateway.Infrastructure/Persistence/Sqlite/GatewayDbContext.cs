@@ -1,7 +1,9 @@
 using EdgeGateway.Application.Exceptions;
 using EdgeGateway.Domain.Channels;
+using EdgeGateway.Domain.Connections;
 using EdgeGateway.Domain.DataPoints;
 using EdgeGateway.Domain.Devices;
+using EdgeGateway.Domain.Gateways;
 using EdgeGateway.Domain.Modbus;
 using EdgeGateway.Domain.Rules;
 using Microsoft.Data.Sqlite;
@@ -19,6 +21,8 @@ public class GatewayDbContext : DbContext
     /// <summary>设备表</summary>
     public DbSet<Device> Devices => Set<Device>();
 
+    public DbSet<Connection> Connections => Set<Connection>();
+
     /// <summary>数据点表</summary>
     public DbSet<DataPoint> DataPoints => Set<DataPoint>();
 
@@ -33,6 +37,12 @@ public class GatewayDbContext : DbContext
 
     public DbSet<DataPointTemplate> DataPointTemplates => Set<DataPointTemplate>();
 
+    public DbSet<ManagedGateway> ManagedGateways => Set<ManagedGateway>();
+
+    public DbSet<GatewayUpdateRelease> GatewayUpdateReleases => Set<GatewayUpdateRelease>();
+
+    public DbSet<GatewayUpdateAssignment> GatewayUpdateAssignments => Set<GatewayUpdateAssignment>();
+
     public override async Task<int> SaveChangesAsync(bool acceptAllChangesOnSuccess, CancellationToken cancellationToken = default)
     {
         try { return await base.SaveChangesAsync(acceptAllChangesOnSuccess, cancellationToken); }
@@ -46,6 +56,47 @@ public class GatewayDbContext : DbContext
     {
         base.OnModelCreating(modelBuilder);
 
+        modelBuilder.Entity<ManagedGateway>(entity =>
+        {
+            entity.ToTable("ManagedGateways");
+            entity.HasKey(gateway => gateway.GatewayId);
+            entity.Property(gateway => gateway.GatewayId).HasMaxLength(128).IsRequired();
+            entity.Property(gateway => gateway.Name).HasMaxLength(128).IsRequired();
+            entity.Property(gateway => gateway.Version).HasMaxLength(64).IsRequired();
+            entity.Property(gateway => gateway.LastHeartbeatAt).IsRequired();
+            entity.HasIndex(gateway => gateway.LastHeartbeatAt);
+        });
+
+        modelBuilder.Entity<GatewayUpdateRelease>(entity =>
+        {
+            entity.ToTable("GatewayUpdateReleases");
+            entity.HasKey(release => release.ReleaseId);
+            entity.Property(release => release.ReleaseId).HasMaxLength(32).IsRequired();
+            entity.Property(release => release.Version).HasMaxLength(64).IsRequired();
+            entity.Property(release => release.ImageReference).HasMaxLength(512).IsRequired();
+            entity.Property(release => release.Digest).HasMaxLength(71).IsRequired();
+            entity.Property(release => release.ReleaseNotes).HasMaxLength(1000).IsRequired();
+            entity.Property(release => release.CreatedAt).IsRequired();
+        });
+
+        modelBuilder.Entity<GatewayUpdateAssignment>(entity =>
+        {
+            entity.ToTable("GatewayUpdateAssignments");
+            entity.HasKey(assignment => assignment.GatewayId);
+            entity.Property(assignment => assignment.GatewayId).HasMaxLength(128).IsRequired();
+            entity.Property(assignment => assignment.ReleaseId).HasMaxLength(32).IsRequired();
+            entity.Property(assignment => assignment.SignedPayloadBase64).IsRequired();
+            entity.Property(assignment => assignment.SignatureBase64).IsRequired();
+            entity.Property(assignment => assignment.Status).HasMaxLength(32).IsRequired();
+            entity.Property(assignment => assignment.StatusMessage).HasMaxLength(500);
+            entity.Property(assignment => assignment.UpdatedAt).IsRequired();
+            entity.HasIndex(assignment => assignment.ReleaseId);
+            entity.HasOne(assignment => assignment.Release)
+                .WithMany(release => release.Assignments)
+                .HasForeignKey(assignment => assignment.ReleaseId)
+                .OnDelete(DeleteBehavior.Cascade);
+        });
+
         // ============ 设备表配置 ============
         modelBuilder.Entity<Device>(entity =>
         {
@@ -54,18 +105,41 @@ public class GatewayDbContext : DbContext
             entity.Property(e => e.Name).IsRequired().HasMaxLength(100);
             entity.Property(e => e.Code).IsRequired().HasMaxLength(50);
             entity.Property(e => e.Address).IsRequired().HasMaxLength(200);
+            entity.Property(e => e.DriverId).IsRequired().HasMaxLength(100).HasDefaultValue(string.Empty);
             entity.Property(e => e.ModbusMode).HasDefaultValue(ModbusConnectionMode.Tcp);
             entity.Property(e => e.ModbusBaudRate).HasDefaultValue(9600);
             entity.Property(e => e.ModbusDataBits).HasDefaultValue(8);
             entity.Property(e => e.ModbusParity).HasDefaultValue(ModbusParity.None);
             entity.Property(e => e.ModbusStopBits).HasDefaultValue(ModbusStopBits.One);
             entity.HasIndex(e => e.Code).IsUnique();
+            entity.HasIndex(e => e.ConnectionId);
+
+            entity.HasOne(e => e.Connection)
+                .WithMany(c => c.Devices)
+                .HasForeignKey(e => e.ConnectionId)
+                .OnDelete(DeleteBehavior.Restrict);
 
             // 一个设备有多个数据点
             entity.HasMany(e => e.DataPoints)
                   .WithOne(dp => dp.Device)
                   .HasForeignKey(dp => dp.DeviceId)
                   .OnDelete(DeleteBehavior.Cascade);
+        });
+
+        modelBuilder.Entity<Connection>(entity =>
+        {
+            entity.ToTable("Connections");
+            entity.HasKey(e => e.Id);
+            entity.Property(e => e.Name).IsRequired().HasMaxLength(150);
+            entity.Property(e => e.Address).IsRequired().HasMaxLength(200);
+            entity.Property(e => e.DriverId).IsRequired().HasMaxLength(100).HasDefaultValue(string.Empty);
+            entity.Property(e => e.TimeoutMs).HasDefaultValue(5000);
+            entity.Property(e => e.ConfigurationVersion).HasDefaultValue(1);
+            entity.Property(e => e.ConfigurationJson).IsRequired().HasDefaultValue("{}");
+            entity.Property(e => e.ModbusBaudRate).HasDefaultValue(9600);
+            entity.Property(e => e.ModbusDataBits).HasDefaultValue(8);
+            entity.Property(e => e.ModbusParity).HasDefaultValue(ModbusParity.None);
+            entity.Property(e => e.ModbusStopBits).HasDefaultValue(ModbusStopBits.One);
         });
 
         // ============ 数据点表配置 ============
@@ -98,6 +172,10 @@ public class GatewayDbContext : DbContext
             entity.Property(e => e.Name).IsRequired().HasMaxLength(100);
             entity.Property(e => e.Code).IsRequired().HasMaxLength(50);
             entity.Property(e => e.Endpoint).IsRequired().HasMaxLength(500);
+            entity.Property(e => e.SendIntervalMs).HasDefaultValue(0);
+            entity.Property(e => e.SendTimeoutMs).HasDefaultValue(5000);
+            entity.Property(e => e.EnableOfflineStorage).HasDefaultValue(false);
+            entity.Property(e => e.MaxRetries).HasDefaultValue(10);
             entity.HasIndex(e => e.Code).IsUnique();
 
             // 通道与数据点映射：一个通道对应多条映射记录

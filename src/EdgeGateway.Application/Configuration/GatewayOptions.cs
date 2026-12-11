@@ -5,6 +5,9 @@ namespace EdgeGateway.Application.Configuration;
 /// </summary>
 public class GatewayOptions
 {
+    /// <summary>网关实例身份；部署多个实例时必须为每个实例配置唯一 ID。</summary>
+    public GatewayIdentityOptions Identity { get; set; } = new();
+
     /// <summary>
     /// 采集配置
     /// </summary>
@@ -14,6 +17,9 @@ public class GatewayOptions
     /// 发送配置
     /// </summary>
     public SendOptions Send { get; set; } = new();
+
+    /// <summary>持久化遥测队列配置。</summary>
+    public ReliableQueueOptions ReliableQueue { get; set; } = new();
 
     /// <summary>
     /// 规则引擎配置
@@ -29,6 +35,16 @@ public class GatewayOptions
     /// 演示模式配置
     /// </summary>
     public DemoModeOptions DemoMode { get; set; } = new();
+}
+
+/// <summary>单个边缘网关实例的稳定标识。</summary>
+public class GatewayIdentityOptions
+{
+    /// <summary>该实例的唯一标识，兼容默认值以维持旧 MQTT payload 行为。</summary>
+    public string Id { get; set; } = "edge-gateway-001";
+
+    /// <summary>运维展示名称。</summary>
+    public string Name { get; set; } = "Mobai Edge Gateway";
 }
 
 /// <summary>
@@ -106,6 +122,37 @@ public class SendOptions
     /// 说明：限制并发发送数量，防止并发过高影响性能
     /// </summary>
     public int MaxConcurrentChannels { get; set; } = 10;
+}
+
+/// <summary>独立 SQLite 可靠消息队列配置。</summary>
+public class ReliableQueueOptions
+{
+    /// <summary>所有状态消息的最大 Payload 总量，默认 512 MiB。</summary>
+    public long MaxPayloadBytes { get; set; } = 512L * 1024 * 1024;
+
+    /// <summary>待发送消息有效期。</summary>
+    public int MessageTtlHours { get; set; } = 24;
+
+    /// <summary>在途消息租约时长；进程崩溃后超过此时间可重新领取。</summary>
+    public int LeaseSeconds { get; set; } = 60;
+
+    /// <summary>死信及已完成消息保留天数。</summary>
+    public int TerminalRetentionDays { get; set; } = 7;
+
+    /// <summary>队列轮询间隔。</summary>
+    public int PollIntervalMs { get; set; } = 500;
+
+    /// <summary>过期消息清理间隔。</summary>
+    public int MaintenanceIntervalMinutes { get; set; } = 5;
+
+    /// <summary>WAL checkpoint 间隔。</summary>
+    public int CheckpointIntervalMinutes { get; set; } = 60;
+
+    /// <summary>指数退避起始毫秒。</summary>
+    public int RetryBaseDelayMs { get; set; } = 1000;
+
+    /// <summary>指数退避最大毫秒。</summary>
+    public int RetryMaxDelayMs { get; set; } = 60000;
 }
 
 /// <summary>
