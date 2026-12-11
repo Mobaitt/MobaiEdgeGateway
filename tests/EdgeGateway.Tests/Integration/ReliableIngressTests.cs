@@ -1,10 +1,12 @@
 // 业务说明：验证可靠遥测快照直接进入 SQLite 通道入口，不经过可覆盖的 LatestOnly 内存队列，并检查停机排空边界。
 using EdgeGateway.Application.Abstractions.Persistence;
+using EdgeGateway.Application.Abstractions.Sending;
 using EdgeGateway.Application.Collection.Models;
 using EdgeGateway.Application.Sending.Models;
 using EdgeGateway.Domain.Channels;
 using EdgeGateway.Domain.DataPoints;
 using Microsoft.Extensions.DependencyInjection;
+using EdgeGateway.Infrastructure.Communication;
 using Xunit;
 
 namespace EdgeGateway.Tests.Integration;
@@ -12,6 +14,112 @@ namespace EdgeGateway.Tests.Integration;
 /// <summary>验证可靠遥测在通道入口和发送服务停机期间的接受语义。</summary>
 public sealed class ReliableIngressTests
 {
+    [Fact]
+    public async Task PartialChannelRejectionDoesNotRetryAlreadyAcceptedChannel()
+    {
+        var store = new ChannelSelectiveFailureStore();
+        var strategy = new CountingSendStrategy();
+        await using var context = await GatewayTestContext.CreateAsync(services =>
+        {
+            services.AddSingleton<IReliableMessageStore>(store);
+            services.AddSingleton(strategy);
+        });
+        var point = await context.AddPointAsync();
+        context.Services.GetRequiredService<SendStrategyRegistry>()
+            .Register<CountingSendStrategy>(SendProtocol.Mqtt)
+            .Register<CountingSendStrategy>(SendProtocol.LocalFile);
+
+        var reliable = new Channel
+        {
+            Code = "partial-reliable",
+            Name = "Partial reliable",
+            Protocol = SendProtocol.Mqtt,
+            IsEnabled = true,
+            EnableOfflineStorage = true,
+            MqttQos = 1
+        };
+        var latest = new Channel
+        {
+            Code = "partial-latest",
+            Name = "Partial latest",
+            Protocol = SendProtocol.LocalFile,
+            Endpoint = "unused",
+            IsEnabled = true
+        };
+        context.Db.Channels.AddRange(reliable, latest);
+        await context.Db.SaveChangesAsync();
+        store.RejectedChannelId = reliable.Id;
+        context.Db.ChannelDataPointMappings.AddRange(
+            new ChannelDataPointMapping { ChannelId = reliable.Id, DataPointId = point.Id, IsEnabled = true },
+            new ChannelDataPointMapping { ChannelId = latest.Id, DataPointId = point.Id, IsEnabled = true });
+        await context.Db.SaveChangesAsync();
+        await context.Sender.InitializeChannelsAsync();
+
+        var results = await context.Sender.DispatchWithResultAsync([new CollectedData
+        {
+            DataPointId = point.Id,
+            DeviceId = point.DeviceId,
+            Tag = point.Tag,
+            DataPointName = point.Name,
+            Value = 31,
+            Quality = DataQuality.Good,
+            Timestamp = DateTime.UtcNow
+        }]);
+
+        Assert.Equal(IngressStatus.Rejected, Assert.Single(results, result => result.ChannelId == reliable.Id).Status);
+        Assert.Equal(IngressStatus.Accepted, Assert.Single(results, result => result.ChannelId == latest.Id).Status);
+        await strategy.Sent.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        Assert.Equal(1, strategy.SendCount);
+        Assert.Empty(store.Messages);
+    }
+
+    [Fact]
+    public async Task DisposeDefersQueueCheckpointWhileAChannelStillOwnsTheStore()
+    {
+        var store = new TrackingReliableStore();
+        var strategy = new FailingDisposeStrategy();
+        var context = await GatewayTestContext.CreateAsync(services =>
+        {
+            services.AddSingleton<IReliableMessageStore>(store);
+            services.AddSingleton(strategy);
+        });
+        try
+        {
+            var point = await context.AddPointAsync();
+            context.Services.GetRequiredService<SendStrategyRegistry>().Register<FailingDisposeStrategy>(SendProtocol.Mqtt);
+            context.Db.Channels.Add(new Channel
+            {
+                Code = "store-owner",
+                Name = "Store owner",
+                Protocol = SendProtocol.Mqtt,
+                IsEnabled = true,
+                EnableOfflineStorage = true,
+                MqttQos = 1
+            });
+            await context.Db.SaveChangesAsync();
+            context.Db.ChannelDataPointMappings.Add(new ChannelDataPointMapping
+            {
+                ChannelId = context.Db.Channels.Local.Single().Id,
+                DataPointId = point.Id,
+                IsEnabled = true
+            });
+            await context.Db.SaveChangesAsync();
+            await context.Sender.InitializeChannelsAsync();
+            var cleanupCountAfterInitialization = store.CleanupCount;
+
+            await Assert.ThrowsAsync<AggregateException>(() => context.Sender.DisposeAllAsync());
+
+            Assert.True(context.Sender.IsChannelRuntimeRunning(context.Db.Channels.Local.Single().Id));
+            Assert.Equal(cleanupCountAfterInitialization, store.CleanupCount);
+            Assert.Equal(0, store.CheckpointCount);
+        }
+        finally
+        {
+            try { await context.DisposeAsync(); }
+            catch (AggregateException) { /* The test intentionally keeps a failed strategy registered and verifies safe deferral. */ }
+        }
+    }
+
     [Fact]
     public async Task ReliableSnapshotsDoNotDisappearWhenManyArriveBeforeWorkerRuns()
     {
@@ -189,5 +297,81 @@ public sealed class ReliableIngressTests
         public Task CleanupAsync(DateTimeOffset now, TimeSpan terminalRetention, CancellationToken cancellationToken = default) => Task.CompletedTask;
         public Task<ReliableQueueStatistics> GetStatisticsAsync(CancellationToken cancellationToken = default) => Task.FromResult(new ReliableQueueStatistics(_messages.Count, 0, 0, 0, 0));
         public Task CheckpointAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
+    }
+
+    /// <summary>只拒绝指定通道的持久化请求，用于核实其余已接受路由不会被重复提交。</summary>
+    private sealed class ChannelSelectiveFailureStore : IReliableMessageStore
+    {
+        public int RejectedChannelId { get; set; }
+        public IReadOnlyList<ReliableQueueMessage> Messages { get; private set; } = [];
+        public Task InitializeAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
+        public Task<bool> EnqueueAsync(ReliableQueueMessage message, long maxStorageBytes, TimeSpan terminalRetention, CancellationToken cancellationToken = default)
+        {
+            if (message.ChannelId == RejectedChannelId)
+                throw new IOException("测试模拟该通道的 SQLite 持久化失败");
+            Messages = Messages.Append(message).ToArray();
+            return Task.FromResult(true);
+        }
+        public Task<ReliableQueueMessage?> ClaimNextAsync(int channelId, DateTimeOffset now, DateTimeOffset leaseUntil, int maxRetries, CancellationToken cancellationToken = default) => Task.FromResult<ReliableQueueMessage?>(null);
+        public Task MarkAcknowledgedAsync(string messageId, DateTimeOffset acknowledgedAt, CancellationToken cancellationToken = default) => Task.CompletedTask;
+        public Task MarkExpiredAsync(string messageId, string reason, CancellationToken cancellationToken = default) => Task.CompletedTask;
+        public Task ScheduleRetryAsync(string messageId, int retryCount, int maxRetries, DateTimeOffset nextRetryAt, string error, CancellationToken cancellationToken = default) => Task.CompletedTask;
+        public Task ExpireChannelAsync(int channelId, string reason, CancellationToken cancellationToken = default) => Task.CompletedTask;
+        public Task CleanupAsync(DateTimeOffset now, TimeSpan terminalRetention, CancellationToken cancellationToken = default) => Task.CompletedTask;
+        public Task<ReliableQueueStatistics> GetStatisticsAsync(CancellationToken cancellationToken = default) => Task.FromResult(new ReliableQueueStatistics(Messages.Count, 0, 0, 0, 0));
+        public Task CheckpointAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
+    }
+
+    /// <summary>记录非可靠通道的实际发送次数，确认部分拒绝不会触发已接受路由的隐式重放。</summary>
+    private sealed class CountingSendStrategy : ISendStrategy
+    {
+        private int _sendCount;
+        public int SendCount => Volatile.Read(ref _sendCount);
+        public TaskCompletionSource Sent { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public string ProtocolName => "IngressTest";
+        public Task InitializeAsync(Channel channel, CancellationToken cancellationToken = default) => Task.CompletedTask;
+        public Task<SendResult> SendAsync(SendPackage package, CancellationToken cancellationToken = default)
+        {
+            Interlocked.Increment(ref _sendCount);
+            Sent.TrySetResult();
+            return Task.FromResult(SendResult.Success(package.DataList.Count()));
+        }
+        public Task DisposeAsync() => Task.CompletedTask;
+    }
+
+    /// <summary>记录存储维护调用，确保仍被发送运行时占用时跳过清理与 checkpoint。</summary>
+    private sealed class TrackingReliableStore : IReliableMessageStore
+    {
+        private int _cleanupCount;
+        private int _checkpointCount;
+        public int CleanupCount => Volatile.Read(ref _cleanupCount);
+        public int CheckpointCount => Volatile.Read(ref _checkpointCount);
+        public Task InitializeAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
+        public Task<bool> EnqueueAsync(ReliableQueueMessage message, long maxStorageBytes, TimeSpan terminalRetention, CancellationToken cancellationToken = default) => Task.FromResult(true);
+        public Task<ReliableQueueMessage?> ClaimNextAsync(int channelId, DateTimeOffset now, DateTimeOffset leaseUntil, int maxRetries, CancellationToken cancellationToken = default) => Task.FromResult<ReliableQueueMessage?>(null);
+        public Task MarkAcknowledgedAsync(string messageId, DateTimeOffset acknowledgedAt, CancellationToken cancellationToken = default) => Task.CompletedTask;
+        public Task MarkExpiredAsync(string messageId, string reason, CancellationToken cancellationToken = default) => Task.CompletedTask;
+        public Task ScheduleRetryAsync(string messageId, int retryCount, int maxRetries, DateTimeOffset nextRetryAt, string error, CancellationToken cancellationToken = default) => Task.CompletedTask;
+        public Task ExpireChannelAsync(int channelId, string reason, CancellationToken cancellationToken = default) => Task.CompletedTask;
+        public Task CleanupAsync(DateTimeOffset now, TimeSpan terminalRetention, CancellationToken cancellationToken = default)
+        {
+            Interlocked.Increment(ref _cleanupCount);
+            return Task.CompletedTask;
+        }
+        public Task<ReliableQueueStatistics> GetStatisticsAsync(CancellationToken cancellationToken = default) => Task.FromResult(new ReliableQueueStatistics(0, 0, 0, 0, 0));
+        public Task CheckpointAsync(CancellationToken cancellationToken = default)
+        {
+            Interlocked.Increment(ref _checkpointCount);
+            return Task.CompletedTask;
+        }
+    }
+
+    /// <summary>模拟第三方策略清理失败，确认拥有存储的通道保持隔离而不被提前移除。</summary>
+    private sealed class FailingDisposeStrategy : ISendStrategy
+    {
+        public string ProtocolName => "FailingDispose";
+        public Task InitializeAsync(Channel channel, CancellationToken cancellationToken = default) => Task.CompletedTask;
+        public Task<SendResult> SendAsync(SendPackage package, CancellationToken cancellationToken = default) => Task.FromResult(SendResult.Success(package.DataList.Count()));
+        public Task DisposeAsync() => Task.FromException(new InvalidOperationException("测试模拟策略资源未能关闭"));
     }
 }

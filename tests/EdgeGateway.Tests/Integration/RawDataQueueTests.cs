@@ -9,6 +9,38 @@ namespace EdgeGateway.Tests.Integration;
 public sealed class RawDataQueueTests
 {
     [Fact]
+    public async Task NormalCompletionDrainsEveryAcceptedSampleWithoutCancellingProcessingToken()
+    {
+        var firstStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseConsumer = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var processed = 0;
+        var channel = new RawDataBus().CreateDeviceChannel(32, async envelope =>
+        {
+            if (Interlocked.Increment(ref processed) == 1)
+            {
+                firstStarted.TrySetResult();
+                await releaseConsumer.Task.WaitAsync(envelope.CancellationToken);
+            }
+        });
+
+        await channel.EnqueueBatchAsync(
+            Enumerable.Range(0, 3).Select(CreateSample).ToArray(),
+            3,
+            5,
+            CancellationToken.None,
+            TimeSpan.FromSeconds(1));
+        await firstStarted.Task.WaitAsync(TimeSpan.FromSeconds(2));
+
+        var draining = channel.CompleteAsync(cancelPendingProcessing: false);
+        Assert.False(draining.IsCompleted);
+        releaseConsumer.TrySetResult();
+        await draining.WaitAsync(TimeSpan.FromSeconds(2));
+
+        Assert.Equal(3, channel.AcceptedCount);
+        Assert.Equal(3, channel.ProcessedCount);
+    }
+
+    [Fact]
     public async Task FullRawQueue_UsesBoundedBackpressureAndReportsRejectedSamples()
     {
         var consumerStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);

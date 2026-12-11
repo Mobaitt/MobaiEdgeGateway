@@ -6,6 +6,7 @@ using EdgeGateway.Application.Exceptions;
 using EdgeGateway.Domain.DataPoints;
 using EdgeGateway.Domain.Devices;
 using EdgeGateway.Domain.Modbus;
+using System.Globalization;
 using System.Net.Sockets;
 using Microsoft.Extensions.Logging;
 
@@ -57,6 +58,8 @@ public class DataPointControlService
 
         if (!dataPoint.IsControllable)
             throw new InvalidOperationException("The target data point is not controllable");
+
+        ValidateControlValue(dataPoint, value);
 
         var device = await _deviceRepository.GetByIdAsync(deviceId)
             ?? throw new GatewayNotFoundException($"Device ID={deviceId} was not found");
@@ -194,6 +197,26 @@ public class DataPointControlService
     private static int GetConnectionVersion(Device device) =>
         device.Connection?.ConfigurationVersion ??
         (device.Protocol == CollectionProtocol.Modbus ? Math.Max(device.Id, 1) : 0);
+
+    /// <summary>在建立设备连接前拒绝空值及不能安全表示的浮点目标值，避免无效写入到达驱动。</summary>
+    private static void ValidateControlValue(DataPoint point, object? value)
+    {
+        if (value is null)
+            throw new InvalidOperationException("Write value cannot be null.");
+
+        if (point.DataType == DataValueType.Float32)
+        {
+            var normalized = Convert.ToSingle(value, CultureInfo.InvariantCulture);
+            if (!float.IsFinite(normalized))
+                throw new InvalidOperationException("Float32 control values must be finite and within the supported range.");
+        }
+        else if (point.DataType == DataValueType.Float64)
+        {
+            var normalized = Convert.ToDouble(value, CultureInfo.InvariantCulture);
+            if (!double.IsFinite(normalized))
+                throw new InvalidOperationException("Float64 control values must be finite.");
+        }
+    }
 
     /// <summary>控制开始时复制设备与点位映射，供进入物理通信前检测配置重载。</summary>
     private sealed record ControlTargetSnapshot(

@@ -1,6 +1,7 @@
 // 业务说明：验证遥测可靠队列的事务接受、稳定消息标识幂等和实际磁盘配额拒绝规则。
 using EdgeGateway.Application.Sending.Models;
 using EdgeGateway.Infrastructure.Persistence.Sqlite;
+using Microsoft.Data.Sqlite;
 using Xunit;
 
 namespace EdgeGateway.Tests.Unit;
@@ -42,6 +43,40 @@ public sealed class SqliteReliableMessageStoreTests
     }
 
     [Fact]
+    public async Task SqliteWriterConflictRejectsAcceptanceAndAllowsRetryAfterRecovery()
+    {
+        var path = CreateDatabasePath();
+        var store = new SqliteReliableMessageStore(path);
+        await store.InitializeAsync();
+
+        await using var competingConnection = new SqliteConnection(new SqliteConnectionStringBuilder
+        {
+            DataSource = path,
+            Cache = SqliteCacheMode.Shared,
+            Pooling = false
+        }.ToString());
+        await competingConnection.OpenAsync();
+        await using (var transaction = await competingConnection.BeginTransactionAsync())
+        {
+            await using var lockCommand = competingConnection.CreateCommand();
+            lockCommand.Transaction = (SqliteTransaction)transaction;
+            lockCommand.CommandText = "INSERT INTO ReliableChannelState (ChannelId, ChannelVersion, Generation) VALUES (999, 'lock-holder', 1)";
+            await lockCommand.ExecuteNonQueryAsync();
+
+            await Assert.ThrowsAsync<SqliteException>(() => store.EnqueueAsync(
+                CreateMessage("blocked-by-sqlite-lock", "v1", "{\"value\":1}"),
+                1_000_000,
+                TimeSpan.FromDays(7)).WaitAsync(TimeSpan.FromSeconds(10)));
+        }
+
+        Assert.True(await store.EnqueueAsync(
+            CreateMessage("blocked-by-sqlite-lock", "v1", "{\"value\":1}"),
+            1_000_000,
+            TimeSpan.FromDays(7)));
+        Assert.Equal(1, (await store.GetStatisticsAsync()).PendingCount);
+    }
+
+    [Fact]
     public async Task ConcurrentStoresTreatSameMessageIdAsOneIdempotentAcceptance()
     {
         var path = CreateDatabasePath();
@@ -63,6 +98,93 @@ public sealed class SqliteReliableMessageStoreTests
             foreach (var file in Directory.GetFiles(Path.GetDirectoryName(path)!, Path.GetFileName(path) + "*"))
                 File.Delete(file);
         }
+    }
+
+    [Fact]
+    public async Task ExpiredLeaseTokenCannotAcknowledgeOrRetryReplacementClaim()
+    {
+        var path = CreateDatabasePath();
+        var store = new SqliteReliableMessageStore(path);
+        await store.InitializeAsync();
+        var version = await store.ActivateChannelGenerationAsync(4, "destination-a");
+        var message = CreateMessage("lease-token-message", "destination-a", "{\"value\":9}");
+        message.ChannelGeneration = version;
+        Assert.True(await store.EnqueueAsync(message, 1_000_000, TimeSpan.FromDays(7)));
+        var now = DateTimeOffset.UtcNow.AddSeconds(1);
+
+        var firstLease = await store.ClaimNextAsync(4, "destination-a", version, now, now.AddSeconds(1), 3);
+        Assert.NotNull(firstLease);
+        Assert.False(string.IsNullOrWhiteSpace(firstLease.LeaseToken));
+
+        var replacementLease = await store.ClaimNextAsync(4, "destination-a", version, now.AddSeconds(2), now.AddSeconds(32), 3);
+        Assert.NotNull(replacementLease);
+        Assert.NotEqual(firstLease.LeaseToken, replacementLease.LeaseToken);
+
+        Assert.False(await store.MarkAcknowledgedAsync(firstLease, now.AddSeconds(3)));
+        Assert.False(await store.ScheduleRetryAsync(firstLease, 2, 3, now.AddSeconds(4), "late worker"));
+        Assert.True(await store.MarkAcknowledgedAsync(replacementLease, now.AddSeconds(5)));
+        Assert.Null(await store.ClaimNextAsync(4, "destination-a", version, now.AddSeconds(6), now.AddSeconds(36), 3));
+    }
+
+    [Fact]
+    public async Task ConfigurationGenerationQuarantinesOldMessagesAndDistinguishesAtoBtoA()
+    {
+        var path = CreateDatabasePath();
+        var store = new SqliteReliableMessageStore(path);
+        await store.InitializeAsync();
+        var now = DateTimeOffset.UtcNow;
+
+        var generationA = await store.ActivateChannelGenerationAsync(4, "destination-a");
+        Assert.Equal(1, generationA);
+        var oldMessage = CreateMessage("old-destination", "destination-a", "{\"value\":1}");
+        oldMessage.ChannelGeneration = generationA;
+        Assert.True(await store.EnqueueAsync(oldMessage, 1_000_000, TimeSpan.FromDays(7)));
+
+        var generationB = await store.ActivateChannelGenerationAsync(4, "destination-b");
+        Assert.Equal(2, generationB);
+        Assert.Null(await store.ClaimNextAsync(4, "destination-b", generationB, now, now.AddSeconds(30), 3));
+        Assert.Null(await store.ClaimNextAsync(4, "destination-a", generationA, now, now.AddSeconds(30), 3));
+
+        var newMessage = CreateMessage("new-destination", "destination-b", "{\"value\":2}");
+        newMessage.ChannelGeneration = generationB;
+        Assert.True(await store.EnqueueAsync(newMessage, 1_000_000, TimeSpan.FromDays(7)));
+        var claimAt = DateTimeOffset.UtcNow.AddSeconds(1);
+        Assert.Null(await store.ClaimNextAsync(4, "destination-a", generationA, claimAt, claimAt.AddSeconds(30), 3));
+        var claimed = await store.ClaimNextAsync(4, "destination-b", generationB, claimAt, claimAt.AddSeconds(30), 3);
+        Assert.Equal("new-destination", claimed?.MessageId);
+
+        var generationAAgain = await store.ActivateChannelGenerationAsync(4, "destination-a");
+        Assert.Equal(3, generationAAgain);
+    }
+
+    [Fact]
+    public async Task InitializeMigratesPreviousQueueSchemaBeforeCreatingGenerationIndex()
+    {
+        var path = CreateDatabasePath();
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        var createdAt = DateTimeOffset.UtcNow.AddSeconds(-1);
+        await using (var connection = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = path }.ToString()))
+        {
+            await connection.OpenAsync();
+            await using var command = connection.CreateCommand();
+            command.CommandText =
+                "CREATE TABLE \"ReliableMessages\" (\"MessageId\" TEXT PRIMARY KEY, \"ChannelId\" INTEGER NOT NULL, \"ChannelVersion\" TEXT NOT NULL, \"Payload\" TEXT NOT NULL, \"PayloadBytes\" INTEGER NOT NULL, \"Status\" TEXT NOT NULL, \"RetryCount\" INTEGER NOT NULL DEFAULT 0, \"CreatedAt\" TEXT NOT NULL, \"ExpiresAt\" TEXT NOT NULL, \"LeaseUntil\" TEXT NULL, \"NextRetryAt\" TEXT NULL, \"AcknowledgedAt\" TEXT NULL, \"LastError\" TEXT NULL);";
+            await command.ExecuteNonQueryAsync();
+            await using var seed = connection.CreateCommand();
+            seed.CommandText = "INSERT INTO ReliableMessages (MessageId, ChannelId, ChannelVersion, Payload, PayloadBytes, Status, RetryCount, CreatedAt, ExpiresAt, NextRetryAt) VALUES ('legacy-pending', 4, 'legacy-version', '{\"value\":3}', 11, 'Pending', 0, $createdAt, $expiresAt, $createdAt)";
+            seed.Parameters.AddWithValue("$createdAt", createdAt.ToString("O", System.Globalization.CultureInfo.InvariantCulture));
+            seed.Parameters.AddWithValue("$expiresAt", createdAt.AddHours(1).ToString("O", System.Globalization.CultureInfo.InvariantCulture));
+            await seed.ExecuteNonQueryAsync();
+        }
+
+        var store = new SqliteReliableMessageStore(path);
+        await store.InitializeAsync();
+        var generation = await store.ActivateChannelGenerationAsync(4, "legacy-version");
+        Assert.Equal(1, generation);
+        var recovered = await store.ClaimNextAsync(4, "legacy-version", generation, DateTimeOffset.UtcNow, DateTimeOffset.UtcNow.AddSeconds(30), 3);
+        Assert.NotNull(recovered);
+        Assert.Equal("legacy-pending", recovered.MessageId);
+        Assert.Equal("{\"value\":3}", recovered.Payload);
     }
 
     private static string CreateDatabasePath() =>

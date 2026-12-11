@@ -287,7 +287,7 @@ internal sealed class GatewayUpdateAgent(HttpClient httpClient, UpdaterOptions o
         throw new InvalidOperationException($"Deployment failed (exit {deployment.ExitCode}): {error}");
     }
 
-    private GatewayUpdateManifestPayload VerifyAndValidate(GatewayUpdateEnvelope envelope)
+    internal GatewayUpdateManifestPayload VerifyAndValidate(GatewayUpdateEnvelope envelope)
     {
         if (envelope.Status is not ("Pending" or "Downloading" or "Verifying" or "Applying"))
             throw new InvalidOperationException($"Coordinator returned a non-actionable update state '{envelope.Status}'.");

@@ -58,9 +58,23 @@ internal sealed class GatewayTestContext : IAsyncDisposable
 
     public async ValueTask DisposeAsync()
     {
-        await Sender.DisposeAllAsync();
-        Scope.Dispose();
-        await Services.DisposeAsync();
-        await _connection.DisposeAsync();
+        Exception? shutdownFailure = null;
+        try
+        {
+            await Sender.DisposeAllAsync();
+        }
+        catch (Exception exception)
+        {
+            shutdownFailure = exception;
+        }
+        finally
+        {
+            Scope.Dispose();
+            await Services.DisposeAsync();
+            await _connection.DisposeAsync();
+        }
+
+        if (shutdownFailure is not null)
+            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(shutdownFailure).Throw();
     }
 }

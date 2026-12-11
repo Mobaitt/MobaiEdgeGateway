@@ -142,6 +142,43 @@ public class ChannelLifecycleTests
         }
     }
 
+    [Fact]
+    public async Task ShutdownCancelsAndJoinsScheduledChannelInitialization()
+    {
+        var fast = new FastIngressStrategy();
+        var slow = new SlowInitializationStrategy();
+        await using var context = await GatewayTestContext.CreateAsync(services =>
+        {
+            services.AddSingleton(fast);
+            services.AddSingleton(slow);
+        });
+        context.Services.GetRequiredService<SendStrategyRegistry>()
+            .Register<FastIngressStrategy>(SendProtocol.Mqtt)
+            .Register<SlowInitializationStrategy>(SendProtocol.Http);
+
+        var point = await context.AddPointAsync();
+        var fastChannel = new Channel { Code = "fast-shutdown", Name = "Fast shutdown", Protocol = SendProtocol.Mqtt, IsEnabled = true };
+        var slowChannel = new Channel { Code = "slow-shutdown", Name = "Slow shutdown", Protocol = SendProtocol.Http, IsEnabled = false };
+        context.Db.Channels.AddRange(fastChannel, slowChannel);
+        await context.Db.SaveChangesAsync();
+        context.Db.ChannelDataPointMappings.AddRange(
+            new ChannelDataPointMapping { ChannelId = fastChannel.Id, DataPointId = point.Id, IsEnabled = true },
+            new ChannelDataPointMapping { ChannelId = slowChannel.Id, DataPointId = point.Id, IsEnabled = true });
+        await context.Db.SaveChangesAsync();
+        await context.Sender.InitializeChannelsAsync();
+
+        slowChannel.IsEnabled = true;
+        await context.Db.SaveChangesAsync();
+        await context.Sender.RefreshChannelsCacheForceAsync();
+        var snapshot = new CollectedData { DataPointId = point.Id, Tag = point.Tag, Value = 8, Quality = DataQuality.Good };
+        await context.Sender.DispatchWithResultAsync([snapshot]).WaitAsync(TimeSpan.FromSeconds(2));
+        await slow.InitializeStarted.Task.WaitAsync(TimeSpan.FromSeconds(2));
+
+        await context.Sender.DisposeAllAsync().WaitAsync(TimeSpan.FromSeconds(2));
+
+        Assert.True(slow.Disposed);
+    }
+
     private static async Task<(Channel, CollectedData)> AddChannelAsync(GatewayTestContext context, SendProtocol protocol)
     {
         var point = await context.AddPointAsync();
@@ -237,6 +274,7 @@ public class ChannelLifecycleTests
     {
         public TaskCompletionSource InitializeStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public TaskCompletionSource ReleaseInitialize { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public bool Disposed { get; private set; }
         public string ProtocolName => "Http";
         public async Task InitializeAsync(Channel channel, CancellationToken cancellationToken = default)
         {
@@ -245,6 +283,10 @@ public class ChannelLifecycleTests
         }
         public Task<SendResult> SendAsync(SendPackage package, CancellationToken cancellationToken = default) =>
             Task.FromResult(SendResult.Success(package.DataList.Count()));
-        public Task DisposeAsync() => Task.CompletedTask;
+        public Task DisposeAsync()
+        {
+            Disposed = true;
+            return Task.CompletedTask;
+        }
     }
 }

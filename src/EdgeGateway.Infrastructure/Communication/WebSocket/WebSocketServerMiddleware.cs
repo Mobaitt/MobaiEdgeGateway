@@ -1,6 +1,7 @@
 // 业务说明：本通信适配模块负责WebSocket 实时数据连接与发送的协议交互，把设备或目标端的数据格式转换为网关统一契约。
 using EdgeGateway.Domain.Channels;
 using EdgeGateway.Infrastructure.Persistence.Sqlite;
+using Microsoft.AspNetCore.Authentication;
 using System.Net.WebSockets;
 using System.Text;
 using System.Text.Json;
@@ -85,7 +86,9 @@ public class WebSocketServerMiddleware
                     return;
                 }
 
-                await HandleWebSocketRequestAsync(context, connectionManager);
+                var sessionExpiresAt = context.Features.Get<IAuthenticateResultFeature>()?
+                    .AuthenticateResult?.Properties?.ExpiresUtc;
+                await HandleWebSocketRequestAsync(context, connectionManager, sessionExpiresAt);
                 return;
             }
             else
@@ -147,7 +150,10 @@ public class WebSocketServerMiddleware
         return uri.GetLeftPart(UriPartial.Authority).TrimEnd('/');
     }
 
-    private async Task HandleWebSocketRequestAsync(HttpContext context, WebSocketConnectionManager connectionManager)
+    private async Task HandleWebSocketRequestAsync(
+        HttpContext context,
+        WebSocketConnectionManager connectionManager,
+        DateTimeOffset? sessionExpiresAt)
     {
         var clientId = Guid.NewGuid().ToString("N")[..8];
         System.Net.WebSockets.WebSocket? webSocket = null;
@@ -210,7 +216,7 @@ public class WebSocketServerMiddleware
             }
 
             // 启动接收循环，处理客户端消息
-            await ReceiveLoopAsync(client, connectionManager, _logger, context);
+            await ReceiveLoopAsync(client, connectionManager, _logger, context, sessionExpiresAt);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
@@ -272,10 +278,21 @@ public class WebSocketServerMiddleware
     /// <summary>
     /// 接收循环 - 处理客户端发送的消息
     /// </summary>
-    private async Task ReceiveLoopAsync(WebSocketClient client, WebSocketConnectionManager connectionManager, ILogger logger, HttpContext context)
+    private async Task ReceiveLoopAsync(
+        WebSocketClient client,
+        WebSocketConnectionManager connectionManager,
+        ILogger logger,
+        HttpContext context,
+        DateTimeOffset? sessionExpiresAt)
     {
         var buffer = new byte[4096];
         using var messageBuffer = new MemoryStream();
+        using var receiveCancellation = CancellationTokenSource.CreateLinkedTokenSource(context.RequestAborted);
+        if (sessionExpiresAt is { } expiresAt)
+        {
+            var remainingSession = expiresAt - DateTimeOffset.UtcNow;
+            receiveCancellation.CancelAfter(remainingSession > TimeSpan.Zero ? remainingSession : TimeSpan.Zero);
+        }
 
         try
         {
@@ -283,7 +300,7 @@ public class WebSocketServerMiddleware
             {
                 var result = await client.WebSocket.ReceiveAsync(
                     new ArraySegment<byte>(buffer),
-                    context.RequestAborted);
+                    receiveCancellation.Token);
 
                 if (result.MessageType == WebSocketMessageType.Close)
                 {
@@ -313,6 +330,24 @@ public class WebSocketServerMiddleware
         catch (OperationCanceledException) when (context.RequestAborted.IsCancellationRequested)
         {
             logger.LogInformation("客户端 {ClientId} 请求已取消，连接关闭", client.ClientId);
+        }
+        catch (OperationCanceledException) when (sessionExpiresAt is { } expiredAt && DateTimeOffset.UtcNow >= expiredAt)
+        {
+            logger.LogInformation("客户端 {ClientId} 的认证会话已过期，关闭 WebSocket 连接", client.ClientId);
+            if (client.WebSocket.State == WebSocketState.Open)
+            {
+                try
+                {
+                    await client.WebSocket.CloseOutputAsync(
+                        WebSocketCloseStatus.PolicyViolation,
+                        "Authentication session expired.",
+                        CancellationToken.None);
+                }
+                catch (WebSocketException exception)
+                {
+                    logger.LogDebug(exception, "认证过期时 WebSocket 已无法发送关闭帧：{ClientId}", client.ClientId);
+                }
+            }
         }
         catch (WebSocketException ex) when (ex.WebSocketErrorCode == WebSocketError.ConnectionClosedPrematurely)
         {

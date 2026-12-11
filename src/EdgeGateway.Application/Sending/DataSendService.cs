@@ -31,7 +31,8 @@ public sealed class DataSendService
     private readonly AsyncKeyedLock<int> _channelIngressLocks = new();
     private readonly ConcurrentDictionary<int, ChannelSendRuntime> _runtimes = new();
     private readonly ConcurrentDictionary<int, DateTimeOffset> _channelInitializationRetryAfter = new();
-    private readonly ConcurrentDictionary<int, byte> _scheduledChannelInitializations = new();
+    private readonly ConcurrentDictionary<int, ActiveChannelGeneration> _activeChannelGenerations = new();
+    private readonly ConcurrentDictionary<int, Task> _scheduledChannelInitializations = new();
     private readonly SemaphoreSlim _cacheRefreshLock = new(1, 1);
     private readonly SemaphoreSlim _sendConcurrencyLimiter;
     private readonly object _cacheSync = new();
@@ -132,7 +133,8 @@ public sealed class DataSendService
     public async Task DisableChannelAsync(int channelId)
     {
         using var channelLock = await _channelLocks.LockAsync(channelId);
-        RemoveChannelFromCache(channelId);
+        using (await _channelIngressLocks.LockAsync(channelId))
+            RemoveChannelFromCache(channelId);
         await StopChannelRuntimeLockedAsync(channelId);
     }
 
@@ -207,10 +209,21 @@ public sealed class DataSendService
         using var channelLock = await _channelIngressLocks.LockAsync(channel.Id, cancellationToken);
         cancellationToken.ThrowIfCancellationRequested();
 
-        // A refresh or channel change may have replaced this cached configuration while this dispatch waited.
+        // 内容指纹判断配置语义，避免对象重建造成误拒绝；通道代际则隔离 A→B→A。
         var currentSnapshot = Volatile.Read(ref _channelCache);
-        if (!ReferenceEquals(currentSnapshot.Find(channel.Id), channel))
+        var currentChannel = currentSnapshot.Find(channel.Id);
+        var version = ChannelConfigurationVersion.Compute(channel);
+        if (currentChannel is null ||
+            !string.Equals(ChannelConfigurationVersion.Compute(currentChannel), version, StringComparison.Ordinal))
             return new IngressResult(channel.Id, IngressStatus.Rejected, package.MessageId, "通道配置已变更，快照未进入新配置");
+
+        if (!_activeChannelGenerations.TryGetValue(channel.Id, out var activeGeneration) ||
+            !string.Equals(activeGeneration.Version, version, StringComparison.Ordinal))
+        {
+            // 缓存中出现新启用的通道时，先启动它的运行时；本次快照明确拒绝并由后续快照接收。
+            ScheduleChannelInitialization(channel.Id);
+            return new IngressResult(channel.Id, IngressStatus.Rejected, package.MessageId, "通道运行时正在初始化");
+        }
 
         if (channel.EnableOfflineStorage)
         {
@@ -220,7 +233,8 @@ public sealed class DataSendService
             {
                 MessageId = package.MessageId,
                 ChannelId = channel.Id,
-                ChannelVersion = ChannelConfigurationVersion.Compute(channel),
+                ChannelVersion = version,
+                ChannelGeneration = activeGeneration.Generation,
                 Payload = JsonSerializer.Serialize(channelData.Select(ReliableTelemetrySample.From)),
                 CreatedAt = createdAt,
                 ExpiresAt = createdAt.AddHours(ttlHours)
@@ -348,7 +362,13 @@ public sealed class DataSendService
             }
 
             _channelInitializationRetryAfter.TryRemove(channelId, out _);
-            var runtime = CreateChannelSendRuntime(channel, strategy);
+            var version = ChannelConfigurationVersion.Compute(channel);
+            using var ingressLock = await _channelIngressLocks.LockAsync(channelId, cancellationToken);
+            var generation = await _reliableMessageStore.ActivateChannelGenerationAsync(channelId, version, cancellationToken);
+            _activeChannelGenerations[channelId] = new ActiveChannelGeneration(version, generation);
+            ReplaceChannelCache(channel);
+
+            var runtime = CreateChannelSendRuntime(channel, strategy, generation);
             if (!TryRegisterRuntime(channel.Id, runtime))
             {
                 await runtime.StopAsync(TimeSpan.FromSeconds(30));
@@ -366,11 +386,17 @@ public sealed class DataSendService
 
     private void ScheduleChannelInitialization(int channelId)
     {
-        if (IsDisposed ||
-            (_channelInitializationRetryAfter.TryGetValue(channelId, out var retryAfter) &&
-             retryAfter > _timeProvider.GetUtcNow()) ||
-            !_scheduledChannelInitializations.TryAdd(channelId, 0))
+        if (_channelInitializationRetryAfter.TryGetValue(channelId, out var retryAfter) &&
+            retryAfter > _timeProvider.GetUtcNow())
             return;
+
+        var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        lock (_disposeSync)
+        {
+            // 在关闭屏障下登记后台任务，确保关闭快照不会漏掉已获准启动的初始化。
+            if (_disposed != 0 || !_scheduledChannelInitializations.TryAdd(channelId, completion.Task))
+                return;
+        }
 
         var lifetimeToken = _serviceLifetimeCancellation.Token;
         _ = Task.Run(async () =>
@@ -390,7 +416,8 @@ public sealed class DataSendService
             }
             finally
             {
-                _scheduledChannelInitializations.TryRemove(channelId, out _);
+                _scheduledChannelInitializations.TryRemove(new KeyValuePair<int, Task>(channelId, completion.Task));
+                completion.TrySetResult();
             }
         });
     }
@@ -407,10 +434,10 @@ public sealed class DataSendService
         }
     }
 
-    private ChannelSendRuntime CreateChannelSendRuntime(Channel channel, ISendStrategy strategy) =>
+    private ChannelSendRuntime CreateChannelSendRuntime(Channel channel, ISendStrategy strategy, long channelGeneration) =>
         new(channel.Id, channel.Name, strategy, _logger, channel.SendIntervalMs, channel.SendTimeoutMs,
             _sendConcurrencyLimiter, _timeProvider, channel, channel.EnableOfflineStorage,
-            ChannelConfigurationVersion.Compute(channel), _reliableMessageStore, _reliableQueueOptions);
+            ChannelConfigurationVersion.Compute(channel), _reliableMessageStore, _reliableQueueOptions, channelGeneration);
 
     /// <summary>
     /// 清理指定通道中不再有效的可靠发送消息。
@@ -490,6 +517,7 @@ public sealed class DataSendService
     private async Task RefreshChannelsCacheAsync(bool force = false, CancellationToken cancellationToken = default)
     {
         await _cacheRefreshLock.WaitAsync(cancellationToken);
+        var reinitializeChannelIds = new List<int>();
         try
         {
             while (true)
@@ -506,15 +534,35 @@ public sealed class DataSendService
                     channels = (await channelRepository.GetEnabledWithMappingsAsync()).ToArray();
                 }
 
-                lock (_cacheSync)
+                var currentIds = Volatile.Read(ref _channelCache).Channels.Select(channel => channel.Id);
+                var synchronizationIds = currentIds.Concat(channels.Select(channel => channel.Id)).Distinct().Order().ToArray();
+                var ingressLocks = new List<IDisposable>(synchronizationIds.Length);
+                try
                 {
-                    var currentSnapshot = Volatile.Read(ref _channelCache);
-                    if (currentSnapshot.Version != observedSnapshot.Version)
-                        continue;
+                    foreach (var channelId in synchronizationIds)
+                        ingressLocks.Add(await _channelIngressLocks.LockAsync(channelId, cancellationToken));
 
-                    Volatile.Write(ref _channelCache,
-                        new ChannelCacheSnapshot(channels, DateTime.UtcNow, currentSnapshot.Version + 1));
-                    return;
+                    lock (_cacheSync)
+                    {
+                        var currentSnapshot = Volatile.Read(ref _channelCache);
+                        if (currentSnapshot.Version != observedSnapshot.Version)
+                            continue;
+
+                        Volatile.Write(ref _channelCache,
+                            new ChannelCacheSnapshot(channels, DateTime.UtcNow, currentSnapshot.Version + 1));
+                        reinitializeChannelIds = channels
+                            .Where(channel => _runtimes.ContainsKey(channel.Id))
+                            .Where(channel => !_activeChannelGenerations.TryGetValue(channel.Id, out var active) ||
+                                              !string.Equals(active.Version, ChannelConfigurationVersion.Compute(channel), StringComparison.Ordinal))
+                            .Select(channel => channel.Id)
+                            .ToList();
+                        break;
+                    }
+                }
+                finally
+                {
+                    for (var index = ingressLocks.Count - 1; index >= 0; index--)
+                        ingressLocks[index].Dispose();
                 }
             }
         }
@@ -522,6 +570,10 @@ public sealed class DataSendService
         {
             _cacheRefreshLock.Release();
         }
+
+        // 配置刷新会先使入口识别到新指纹并拒绝旧代际入队，再由生命周期锁串行重建目标运行时。
+        foreach (var channelId in reinitializeChannelIds)
+            await InitializeChannelRuntimeAsync(channelId, cancellationToken);
     }
 
     private void RemoveChannelFromCache(int channelId)
@@ -535,6 +587,29 @@ public sealed class DataSendService
 
             Volatile.Write(ref _channelCache,
                 new ChannelCacheSnapshot(channels, currentSnapshot.UpdatedAtUtc, currentSnapshot.Version + 1));
+        }
+    }
+
+    /// <summary>在线程已持有该通道入口锁时发布新配置快照，作为入队与代际切换的线性化边界。</summary>
+    private void ReplaceChannelCache(Channel channel)
+    {
+        lock (_cacheSync)
+        {
+            var currentSnapshot = Volatile.Read(ref _channelCache);
+            var replaced = false;
+            var channels = currentSnapshot.Channels.Select(existing =>
+            {
+                if (existing.Id != channel.Id)
+                    return existing;
+
+                replaced = true;
+                return channel;
+            }).ToList();
+            if (!replaced)
+                channels.Add(channel);
+
+            Volatile.Write(ref _channelCache,
+                new ChannelCacheSnapshot(channels.ToArray(), DateTime.UtcNow, currentSnapshot.Version + 1));
         }
     }
 
@@ -632,9 +707,10 @@ public sealed class DataSendService
     public async Task DisposeAllAsync()
     {
         var shutdownStartedAt = _timeProvider.GetTimestamp();
-        var shutdownIncomplete = false;
+        var shutdownFailures = new List<Exception>();
         var ownsDisposal = false;
         int[] channelIds;
+        Task[] scheduledInitializations;
         lock (_disposeSync)
         {
             if (_disposed == 0)
@@ -647,9 +723,13 @@ public sealed class DataSendService
                     .Concat(_scheduledChannelInitializations.Keys)
                     .Distinct()
                     .ToArray();
+                scheduledInitializations = _scheduledChannelInitializations.Values.ToArray();
             }
             else
+            {
                 channelIds = [];
+                scheduledInitializations = [];
+            }
         }
 
         if (!ownsDisposal)
@@ -663,31 +743,126 @@ public sealed class DataSendService
             Task producersDrained;
             lock (_disposeSync)
                 producersDrained = _activeIngress == 0 ? Task.CompletedTask : _ingressDrained.Task;
-            await producersDrained.WaitAsync(TimeSpan.FromSeconds(30)).ConfigureAwait(false);
+            try
+            {
+                await producersDrained.WaitAsync(TimeSpan.FromSeconds(30)).ConfigureAwait(false);
+            }
+            catch (TimeoutException exception)
+            {
+                shutdownFailures.Add(new TimeoutException($"仍有 {_activeIngress} 个发送入口未退出。", exception));
+                _logger.LogError(exception, "发送入口在 30 秒内未完全排空；继续清理不依赖入口完成的资源");
+            }
+
             _serviceLifetimeCancellation.Cancel();
-            await Task.WhenAll(channelIds.Select(StopChannelRuntimeAsync));
-            await _queueMaintenanceTask;
-            var retention = TimeSpan.FromDays(Math.Clamp(_reliableQueueOptions.TerminalRetentionDays, 1, 365));
-            await _reliableMessageStore.CleanupAsync(_timeProvider.GetUtcNow(), retention);
-            await _reliableMessageStore.CheckpointAsync();
-            _sendConcurrencyLimiter.Dispose();
+            if (scheduledInitializations.Length > 0)
+            {
+                try
+                {
+                    // 初始化可能持有通道锁或访问持久队列；先等待取消收敛，再清理队列存储。
+                    await Task.WhenAll(scheduledInitializations).WaitAsync(TimeSpan.FromSeconds(10)).ConfigureAwait(false);
+                }
+                catch (Exception exception)
+                {
+                    shutdownFailures.Add(exception);
+                    _logger.LogError(exception, "后台发送通道初始化未能在关闭预算内退出");
+                }
+            }
+
+            foreach (var channelId in channelIds)
+            {
+                using var channelStopTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(35));
+                try
+                {
+                    await StopChannelRuntimeAsync(channelId, channelStopTimeout.Token).ConfigureAwait(false);
+                }
+                catch (Exception exception)
+                {
+                    shutdownFailures.Add(exception);
+                    _logger.LogError(exception, "发送通道 ID={ChannelId} 未能在关闭预算内完成停止；其资源保持隔离", channelId);
+                }
+            }
+
+            try
+            {
+                await _queueMaintenanceTask.WaitAsync(TimeSpan.FromSeconds(10)).ConfigureAwait(false);
+            }
+            catch (Exception exception)
+            {
+                shutdownFailures.Add(exception);
+                _logger.LogError(exception, "可靠队列维护任务未能在关闭预算内结束");
+            }
+
+            bool ingressStopped;
+            int activeInitializations;
+            lock (_disposeSync)
+            {
+                ingressStopped = _activeIngress == 0;
+                activeInitializations = _initializingChannelIds.Count;
+            }
+            activeInitializations += _scheduledChannelInitializations.Count;
+            var maintenanceStopped = _queueMaintenanceTask.IsCompletedSuccessfully;
+            var storageWritersStopped = ingressStopped && maintenanceStopped && _runtimes.IsEmpty &&
+                                        activeInitializations == 0;
+            if (storageWritersStopped)
+            {
+                var retention = TimeSpan.FromDays(Math.Clamp(_reliableQueueOptions.TerminalRetentionDays, 1, 365));
+                try
+                {
+                    await _reliableMessageStore.CleanupAsync(_timeProvider.GetUtcNow(), retention).ConfigureAwait(false);
+                }
+                catch (Exception exception)
+                {
+                    shutdownFailures.Add(exception);
+                    _logger.LogError(exception, "可靠队列关闭清理失败");
+                }
+
+                try
+                {
+                    await _reliableMessageStore.CheckpointAsync().ConfigureAwait(false);
+                }
+                catch (Exception exception)
+                {
+                    shutdownFailures.Add(exception);
+                    _logger.LogError(exception, "可靠队列关闭 checkpoint 失败");
+                }
+            }
+            else
+            {
+                shutdownFailures.Add(new InvalidOperationException(
+                    $"可靠队列关闭清理与 checkpoint 已延后：入口已排空={ingressStopped}，维护任务已停止={maintenanceStopped}，活动运行通道={_runtimes.Count}，初始化任务={activeInitializations}。"));
+                _logger.LogError(
+                    "可靠队列关闭清理和 checkpoint 已延后：入口={IngressDrained}，维护任务={MaintenanceStopped}，运行通道={ActiveRuntimes}，初始化任务={ActiveInitializations}",
+                    ingressStopped,
+                    maintenanceStopped,
+                    _runtimes.Count,
+                    activeInitializations);
+            }
+
+            // 仍有入口或隔离 Worker 时，SemaphoreSlim 仍可能被使用，不在其所有权未归还时释放。
+            if (storageWritersStopped)
+            {
+                _sendConcurrencyLimiter.Dispose();
+                _serviceLifetimeCancellation.Dispose();
+            }
+
+            if (shutdownFailures.Count > 0)
+                throw new AggregateException("发送服务关闭存在未完成阶段。", shutdownFailures);
         }
         catch (Exception exception)
         {
-            shutdownIncomplete = true;
             _disposeCompletion.TrySetException(exception);
             throw;
         }
         finally
         {
-            GatewayInstrumentation.RecordShutdown(_timeProvider.GetElapsedTime(shutdownStartedAt), shutdownIncomplete);
+            GatewayInstrumentation.RecordShutdown(_timeProvider.GetElapsedTime(shutdownStartedAt), shutdownFailures.Count > 0);
         }
         _disposeCompletion.TrySetResult();
     }
 
-    private async Task StopChannelRuntimeAsync(int channelId)
+    private async Task StopChannelRuntimeAsync(int channelId, CancellationToken cancellationToken = default)
     {
-        using var channelLock = await _channelLocks.LockAsync(channelId);
+        using var channelLock = await _channelLocks.LockAsync(channelId, cancellationToken);
         await StopChannelRuntimeLockedAsync(channelId);
     }
 
@@ -703,4 +878,6 @@ public sealed class DataSendService
         /// </summary>
         public Channel? Find(int channelId) => Channels.FirstOrDefault(channel => channel.Id == channelId);
     }
+
+    private sealed record ActiveChannelGeneration(string Version, long Generation);
 }

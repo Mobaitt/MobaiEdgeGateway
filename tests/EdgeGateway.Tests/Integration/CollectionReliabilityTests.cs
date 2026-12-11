@@ -30,6 +30,52 @@ namespace EdgeGateway.Tests;
 
 public class CollectionReliabilityTests
 {
+    [Fact]
+    public async Task ShutdownBarrierRejectsNewDeviceRuntimeAndControlReadback()
+    {
+        var strategy = new BarrierCollectionStrategy();
+        await using var context = await GatewayTestContext.CreateAsync(services => services.AddSingleton(strategy));
+        var point = await context.AddPointAsync();
+        context.Services.GetRequiredService<CollectionStrategyRegistry>().Register<BarrierCollectionStrategy>(CollectionProtocol.Simulator);
+
+        context.Collection.BeginShutdown();
+        await context.Collection.StartDeviceTaskByIdAsync(point.DeviceId);
+
+        Assert.False(context.Collection.IsDeviceCollecting(point.DeviceId));
+        Assert.Equal(0, strategy.ConnectCount);
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            context.Collection.OverrideDataPointValueAsync(point, (short)7, point.Device!.Code));
+    }
+
+    [Fact]
+    public async Task ShutdownWaitsForControlReadbackAcceptedBeforeBarrier()
+    {
+        var rules = new BlockingFirstRuleEngine();
+        await using var context = await GatewayTestContext.CreateAsync(services =>
+        {
+            services.RemoveAll<IRuleEngine>();
+            services.AddSingleton<IRuleEngine>(rules);
+        });
+        var point = await context.AddPointAsync();
+
+        var acceptedControl = context.Collection.OverrideDataPointValueAsync(point, (short)19, point.Device!.Code);
+        await rules.FirstExecutionStarted.Task.WaitAsync(TimeSpan.FromSeconds(3));
+
+        context.Collection.BeginShutdown();
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            context.Collection.OverrideDataPointValueAsync(point, (short)20, point.Device.Code));
+
+        var stop = context.Collection.StopAllAsync();
+        Assert.False(stop.IsCompleted);
+
+        rules.ReleaseFirstExecution.TrySetResult();
+        await acceptedControl.WaitAsync(TimeSpan.FromSeconds(3));
+        await stop.WaitAsync(TimeSpan.FromSeconds(3));
+
+        var snapshot = Assert.Single(context.Collection.GetDeviceSnapshotData(point.DeviceId));
+        Assert.Equal((short)19, snapshot.Value);
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -222,6 +268,23 @@ public class CollectionReliabilityTests
         public Task RefreshRulesCacheAsync() => Task.CompletedTask;
         public void InvalidateDataPointRulesCache(int dataPointId) { }
         public void InvalidateDeviceRulesCache(int deviceId) { }
+    }
+
+    /// <summary>用于确认关闭屏障建立后设备策略不会被解析或连接的测试驱动。</summary>
+    private sealed class BarrierCollectionStrategy : ICollectionStrategy
+    {
+        private int _connectCount;
+        public int ConnectCount => Volatile.Read(ref _connectCount);
+        public string ProtocolName => "Simulator";
+        public bool IsConnected => false;
+        public Task ConnectAsync(Device device, CancellationToken cancellationToken = default)
+        {
+            Interlocked.Increment(ref _connectCount);
+            return Task.CompletedTask;
+        }
+        public Task DisconnectAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
+        public Task<object?> WriteAsync(DataPoint point, object? value, CancellationToken cancellationToken = default) => Task.FromResult(value);
+        public Task ReadAsync(IEnumerable<DataPoint> points, Func<CollectedData, Task> callback, CancellationToken cancellationToken = default) => Task.CompletedTask;
     }
 
     /// <summary>持续返回正常设备采样，并以屏障暴露第二轮通信完成时点。</summary>

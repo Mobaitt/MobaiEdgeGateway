@@ -157,6 +157,50 @@ public sealed class ModbusConnectionRuntimeTests
         await replacement.DisposeAsync();
     }
 
+    [Fact]
+    public async Task PhysicalCloseTimeoutNotifiesAllWaitersAndAllowsAcquireAfterLateClose()
+    {
+        var runtime = new ModbusConnectionRuntime(TimeSpan.FromMilliseconds(100));
+        var lease = await runtime.AcquireAsync(CreateRtuDevice(30, "COM8"), CancellationToken.None);
+        var operationStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseOperation = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var activeOperation = lease.ExecuteAsync(async _ =>
+        {
+            operationStarted.TrySetResult();
+            await releaseOperation.Task;
+            return true;
+        }, CancellationToken.None);
+        await operationStarted.Task;
+
+        var closing = lease.DisposeAsync().AsTask();
+        var waitingAcquires = Enumerable.Range(0, 5)
+            .Select(id => runtime.AcquireAsync(CreateRtuDevice(40 + id, "COM8"), CancellationToken.None))
+            .ToArray();
+
+        await Assert.ThrowsAsync<TimeoutException>(() => closing.WaitAsync(TimeSpan.FromSeconds(2)));
+        foreach (var waitingAcquire in waitingAcquires)
+            await Assert.ThrowsAsync<IOException>(() => waitingAcquire.WaitAsync(TimeSpan.FromSeconds(1)));
+
+        releaseOperation.TrySetResult();
+        await activeOperation.WaitAsync(TimeSpan.FromSeconds(2));
+
+        ModbusConnectionRuntime.Lease? replacement = null;
+        for (var attempt = 0; attempt < 100 && replacement is null; attempt++)
+        {
+            try
+            {
+                replacement = await runtime.AcquireAsync(CreateRtuDevice(50, "COM8"), CancellationToken.None);
+            }
+            catch (IOException) when (attempt < 99)
+            {
+                await Task.Delay(10);
+            }
+        }
+
+        Assert.NotNull(replacement);
+        await replacement.DisposeAsync();
+    }
+
     private static Device CreateRtuDevice(int id, string address, int baudRate = 9600)
     {
         var connection = new Connection

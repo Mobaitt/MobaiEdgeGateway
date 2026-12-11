@@ -1,5 +1,6 @@
 // 业务说明：统一记录跨采集、排队、协议和关闭流程的低基数指标，避免运行状态分散后无法关联诊断。
 using System.Diagnostics.Metrics;
+using System.Diagnostics;
 using EdgeGateway.Application.Sending.Models;
 
 namespace EdgeGateway.Application.Diagnostics;
@@ -16,17 +17,29 @@ public static class GatewayInstrumentation
     private static readonly Counter<long> Terminal = Meter.CreateCounter<long>("gateway.delivery.terminal", "{message}");
     private static readonly Counter<long> ProcessingFailures = Meter.CreateCounter<long>("gateway.processing.failures", "{sample}");
     private static readonly Counter<long> RawIngressRejected = Meter.CreateCounter<long>("gateway.raw_ingress.rejected", "{sample}");
+    private static readonly Counter<long> RawIngressAccepted = Meter.CreateCounter<long>("gateway.raw_ingress.accepted", "{sample}");
+    private static readonly Counter<long> StaleSnapshotsRejected = Meter.CreateCounter<long>("gateway.snapshot.stale_rejected", "{sample}");
+    private static readonly Counter<long> ChannelQuarantined = Meter.CreateCounter<long>("gateway.send.channel.quarantined", "{channel}");
+    private static readonly Counter<long> LeaseConflicts = Meter.CreateCounter<long>("gateway.delivery.lease.conflict", "{message}");
     private static readonly Counter<long> ShutdownIncomplete = Meter.CreateCounter<long>("gateway.shutdown.incomplete", "{shutdown}");
+    private static readonly Counter<long> ShutdownPhaseOutcomes = Meter.CreateCounter<long>("gateway.shutdown.phase", "{phase}");
+    private static readonly Counter<long> ChannelGenerationTransitions = Meter.CreateCounter<long>("gateway.channel.generation.transition", "{transition}");
+    private static readonly Counter<long> ConnectionCloseFaults = Meter.CreateCounter<long>("gateway.connection.close_fault", "{connection}");
     private static readonly Histogram<double> ProcessingDuration = Meter.CreateHistogram<double>("gateway.processing.duration", "s");
     private static readonly Histogram<double> ConnectionWaitDuration = Meter.CreateHistogram<double>("gateway.connection.wait.duration", "s");
     private static readonly Histogram<double> ShutdownDuration = Meter.CreateHistogram<double>("gateway.shutdown.duration", "s");
+    private static readonly Histogram<double> ShutdownPhaseDuration = Meter.CreateHistogram<double>("gateway.shutdown.phase.duration", "s");
+    private static readonly Histogram<double> SendPermitWaitDuration = Meter.CreateHistogram<double>("gateway.send.permit_wait.duration", "s");
     private static long _queueDepth;
+    private static long _rawQueueDepth;
     private static long _storageBytes;
     private static long _storageQuotaBytes;
     private static double _oldestPendingAgeSeconds;
 
     private static readonly ObservableGauge<long> QueueDepth = Meter.CreateObservableGauge(
         "gateway.queue.depth", () => Volatile.Read(ref _queueDepth), "{message}");
+    private static readonly ObservableGauge<long> RawQueueDepth = Meter.CreateObservableGauge(
+        "gateway.raw_queue.depth", () => Volatile.Read(ref _rawQueueDepth), "{sample}");
     private static readonly ObservableGauge<double> OldestPendingAge = Meter.CreateObservableGauge(
         "gateway.queue.oldest_age", () => Volatile.Read(ref _oldestPendingAgeSeconds), "s");
     private static readonly ObservableGauge<long> StorageBytes = Meter.CreateObservableGauge(
@@ -80,9 +93,45 @@ public static class GatewayInstrumentation
             RawIngressRejected.Add(count);
     }
 
+    /// <summary>记录采样进入和离开有界设备队列的数量及当前待处理深度。</summary>
+    public static void RecordRawQueueDepthAdded() => Interlocked.Increment(ref _rawQueueDepth);
+    public static void RecordRawSampleAccepted() => RawIngressAccepted.Add(1);
+
+    public static void RecordRawSampleDequeued()
+    {
+        if (Interlocked.Decrement(ref _rawQueueDepth) < 0)
+            Interlocked.Exchange(ref _rawQueueDepth, 0);
+    }
+
+    /// <summary>记录因会话、配置或采样顺序过旧而被拒绝发布的快照。</summary>
+    public static void RecordStaleSnapshotRejected() => StaleSnapshotsRejected.Add(1);
+
+    /// <summary>记录因发送 Worker 超时而保留资源所有权并进入隔离的通道次数。</summary>
+    public static void RecordChannelQuarantined() => ChannelQuarantined.Add(1);
+
+    /// <summary>记录旧租约无法确认、重试或终结当前消息的冲突。</summary>
+    public static void RecordLeaseConflict() => LeaseConflicts.Add(1);
+
+    /// <summary>记录发送任务等待全局并发许可的耗时。</summary>
+    public static void RecordSendPermitWait(TimeSpan elapsed) =>
+        SendPermitWaitDuration.Record(Math.Max(0, elapsed.TotalSeconds));
+
     /// <summary>记录共享物理连接等待时间。</summary>
     public static void RecordConnectionWait(TimeSpan elapsed) =>
         ConnectionWaitDuration.Record(Math.Max(0, elapsed.TotalSeconds));
+
+    /// <summary>记录低基数通道代际变化和物理连接关闭隔离事件。</summary>
+    public static void RecordChannelGenerationTransition() => ChannelGenerationTransitions.Add(1);
+    public static void RecordConnectionCloseFault() => ConnectionCloseFaults.Add(1);
+
+    /// <summary>记录固定关闭阶段的结果和耗时，便于区分失败阶段与整体关闭时长。</summary>
+    public static void RecordShutdownPhase(string phase, TimeSpan elapsed, bool succeeded)
+    {
+        var outcome = succeeded ? "completed" : "incomplete";
+        var tags = new TagList { { "phase", phase }, { "outcome", outcome } };
+        ShutdownPhaseOutcomes.Add(1, tags);
+        ShutdownPhaseDuration.Record(Math.Max(0, elapsed.TotalSeconds), tags);
+    }
 
     /// <summary>记录发送运行时排空耗时，以及未完成关闭的次数。</summary>
     public static void RecordShutdown(TimeSpan elapsed, bool incomplete)

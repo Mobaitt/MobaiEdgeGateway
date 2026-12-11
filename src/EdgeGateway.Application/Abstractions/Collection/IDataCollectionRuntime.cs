@@ -20,10 +20,12 @@ public interface IDataCollectionRuntime
         string deviceCode,
         DataQuality? quality = null);
     Task StartAllAsync(CancellationToken cancellationToken);
+    /// <summary>先于宿主取消令牌建立关闭屏障，拒绝新的采集运行时和控制回读。</summary>
+    void BeginShutdown();
     Task StopDeviceAsync(int deviceId, CancellationToken cancellationToken = default);
     Task StopAllAsync(CancellationToken cancellationToken = default, bool preserveSnapshotsForShutdown = false);
     Task ReloadDeviceAsync(int deviceId, CancellationToken cancellationToken);
     Task RefreshDeviceDataPointsAsync(int deviceId, CancellationToken cancellationToken = default);
-    Task StopAggregatorAsync(bool flushFinalSnapshot = false);
+    Task StopAggregatorAsync(bool flushFinalSnapshot = false, CancellationToken cancellationToken = default);
     Task StartDeviceTaskByIdAsync(int deviceId, CancellationToken cancellationToken = default);
 }

@@ -12,13 +12,16 @@ internal sealed class DataProcessingEngine(IRuleEngine ruleEngine)
     /// <summary>
     /// 执行采集数据质量检查、规则计算和处理结果发布。
     /// </summary>
-    public async Task<DataProcessingResult> ProcessAsync(CollectedData data, CancellationToken cancellationToken)
+    public async Task<DataProcessingResult> ProcessAsync(
+        CollectedData data,
+        CancellationToken cancellationToken,
+        Func<Action, bool> tryCommitSideEffect)
     {
         var startedAt = Stopwatch.GetTimestamp();
         var failed = false;
         try
         {
-            var result = await ruleEngine.ExecuteRulesAsync(data, cancellationToken);
+            var result = await ruleEngine.ExecuteRulesAsync(data, cancellationToken, tryCommitSideEffect);
             if (result.ShouldReject)
             {
                 return new DataProcessingResult(

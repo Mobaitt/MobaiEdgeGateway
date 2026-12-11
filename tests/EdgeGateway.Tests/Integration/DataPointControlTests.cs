@@ -78,6 +78,26 @@ public class DataPointControlTests
         Assert.Equal(1, strategy.WriteAttempts);
     }
 
+    [Theory]
+    [InlineData(float.NaN)]
+    [InlineData(float.PositiveInfinity)]
+    [InlineData(float.NegativeInfinity)]
+    public async Task NonFiniteFloatControlValueIsRejectedBeforeConnecting(float value)
+    {
+        var strategy = new FailedReadBackStrategy();
+        await using var context = await GatewayTestContext.CreateAsync(services => services.AddSingleton(strategy));
+        var point = await context.AddPointAsync();
+        point.DataType = DataValueType.Float32;
+        await context.Db.SaveChangesAsync();
+        context.Services.GetRequiredService<CollectionStrategyRegistry>().Register<FailedReadBackStrategy>(CollectionProtocol.Simulator);
+        var control = context.Scope.ServiceProvider.GetRequiredService<DataPointControlService>();
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => control.ControlAsync(point.DeviceId, point.Id, value));
+
+        Assert.Equal(0, strategy.ConnectCount);
+        Assert.Equal(0, strategy.WriteAttempts);
+    }
+
     [Fact]
     public async Task ConfigurationChangedDuringConnect_IsRejectedBeforePhysicalWrite()
     {
@@ -130,12 +150,14 @@ public class DataPointControlTests
         public bool Uncertain { get; init; }
         public Action? OnConnect { get; set; }
         public bool Written { get; private set; }
+        public int ConnectCount { get; private set; }
         public int WriteAttempts { get; private set; }
         public bool Disconnected { get; private set; }
         public string ProtocolName => "Simulator";
         public bool IsConnected => true;
         public Task ConnectAsync(Device device, CancellationToken cancellationToken = default)
         {
+            ConnectCount++;
             OnConnect?.Invoke();
             return Task.CompletedTask;
         }

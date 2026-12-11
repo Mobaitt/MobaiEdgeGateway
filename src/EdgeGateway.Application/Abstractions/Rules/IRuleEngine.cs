@@ -27,6 +27,13 @@ public interface IRuleEngine
     /// <returns>规则执行结果</returns>
     Task<RuleExecutionResult> ExecuteRulesAsync(CollectedData data, CancellationToken cancellationToken = default);
 
+    /// <summary>仅在采样仍是该点位最新事件时提交规则引擎内部状态。</summary>
+    async Task<RuleExecutionResult> ExecuteRulesAsync(
+        CollectedData data,
+        CancellationToken cancellationToken,
+        Func<Action, bool> tryCommitSideEffect) =>
+        await ExecuteRulesAsync(data, cancellationToken);
+
     /// <summary>
     /// 批量执行规则
     /// </summary>

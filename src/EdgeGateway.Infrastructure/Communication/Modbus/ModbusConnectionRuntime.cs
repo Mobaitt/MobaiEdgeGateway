@@ -12,6 +12,12 @@ public sealed class ModbusConnectionRuntime
 {
     private readonly object _sync = new();
     private readonly Dictionary<string, RuntimeEntry> _entries = new(StringComparer.Ordinal);
+    private readonly TimeSpan _physicalCloseTimeout;
+
+    public ModbusConnectionRuntime(TimeSpan? physicalCloseTimeout = null)
+    {
+        _physicalCloseTimeout = physicalCloseTimeout ?? TimeSpan.FromSeconds(5);
+    }
 
     internal async Task<Lease> AcquireAsync(Device device, CancellationToken cancellationToken)
     {
@@ -24,6 +30,7 @@ public sealed class ModbusConnectionRuntime
             while (true)
             {
                 Task? closingTask = null;
+                Task? closeFaultTask = null;
                 lock (_sync)
                 {
                     if (_entries.TryGetValue(key, out var existing))
@@ -31,7 +38,10 @@ public sealed class ModbusConnectionRuntime
                         if (existing.IsFaulted)
                             throw new IOException($"Modbus 物理连接 {connection.Address} 关闭失败，已隔离以防同一串口重复打开。");
                         if (existing.IsClosing)
+                        {
                             closingTask = existing.Closed.Task;
+                            closeFaultTask = existing.CloseFaulted.Task;
+                        }
                         else
                         {
                             if (!SamePhysicalConfiguration(existing.Connection, connection))
@@ -58,7 +68,7 @@ public sealed class ModbusConnectionRuntime
                 if (closingTask is not null)
                 {
                     waitStartedAt ??= Stopwatch.GetTimestamp();
-                    await closingTask.WaitAsync(cancellationToken).ConfigureAwait(false);
+                    await Task.WhenAny(closingTask, closeFaultTask!).WaitAsync(cancellationToken).ConfigureAwait(false);
                 }
             }
         }
@@ -92,13 +102,13 @@ public sealed class ModbusConnectionRuntime
         try
         {
             // 关闭占用物理总线的最终任务不接收调用者令牌，但调用者等待最长五秒。
-            await closeTask.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+            await closeTask.WaitAsync(_physicalCloseTimeout).ConfigureAwait(false);
             CompletePhysicalClose(entry);
         }
         catch (TimeoutException)
         {
             MarkPhysicalCloseFaulted(entry);
-            _ = CompleteCloseAfterPhysicalOperationAsync(entry, closeTask);
+            ScheduleLateCloseCompletion(entry, closeTask);
             throw;
         }
         catch
@@ -122,6 +132,18 @@ public sealed class ModbusConnectionRuntime
         }
     }
 
+    private void ScheduleLateCloseCompletion(RuntimeEntry entry, Task operation)
+    {
+        lock (_sync)
+        {
+            if (entry.LateCloseCompletion is not null)
+                return;
+
+            // 后台收尾任务只负责观察迟到的物理关闭；任务引用保存在隔离条目上，避免无主清理。
+            entry.LateCloseCompletion = Task.Run(() => CompleteCloseAfterPhysicalOperationAsync(entry, operation));
+        }
+    }
+
     private void CompletePhysicalClose(RuntimeEntry entry)
     {
         lock (_sync)
@@ -135,8 +157,15 @@ public sealed class ModbusConnectionRuntime
 
     private void MarkPhysicalCloseFaulted(RuntimeEntry entry)
     {
+        var newlyFaulted = false;
         lock (_sync)
+        {
+            newlyFaulted = !entry.IsFaulted;
             entry.IsFaulted = true;
+            entry.CloseFaulted.TrySetResult();
+        }
+        if (newlyFaulted)
+            GatewayInstrumentation.RecordConnectionCloseFault();
     }
 
     private static string BuildRuntimeKey(Connection connection, int deviceId) =>
@@ -266,6 +295,8 @@ public sealed class ModbusConnectionRuntime
         public ModbusSession Session { get; } = new();
         public ConnectionRequestScheduler Scheduler { get; } = new();
         public TaskCompletionSource Closed { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource CloseFaulted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public Task? LateCloseCompletion { get; set; }
         public int ReferenceCount { get; set; } = 1;
         public bool IsClosing { get; set; }
         public bool IsFaulted { get; set; }

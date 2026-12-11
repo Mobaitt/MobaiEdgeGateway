@@ -26,6 +26,7 @@
   <ItemGroup>
     <ProjectReference Include="..\..\src\EdgeGateway.Application\EdgeGateway.Application.csproj" />
     <ProjectReference Include="..\..\src\EdgeGateway.Host\EdgeGateway.Host.csproj" />
+    <ProjectReference Include="..\..\src\EdgeGateway.Updater\EdgeGateway.Updater.csproj" />
     <ProjectReference Include="..\..\src\EdgeGateway.WebApi\EdgeGateway.WebApi.csproj" />
     <ProjectReference Include="..\EdgeGateway.CrashHarness\EdgeGateway.CrashHarness.csproj" ReferenceOutputAssembly="false" SetConfiguration="Configuration=$(Configuration)" />
   </ItemGroup>

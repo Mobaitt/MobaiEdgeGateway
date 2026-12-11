@@ -1,5 +1,6 @@
 // 业务说明：本运行时模块负责设备采集、数据处理与实时快照的调度和状态维护，协调异步任务并保证配置变更与设备生命周期一致。
 using System.Runtime.ExceptionServices;
+using System.Collections.Concurrent;
 using System.Threading.Channels;
 using EdgeGateway.Runtime.Collection;
 using EdgeGateway.Application.Collection.Models;
@@ -24,8 +25,7 @@ internal sealed class RawDataBus
 
 internal sealed record RawSampleEnvelope(
     int DeviceId,
-    long SessionVersion,
-    long ConfigurationVersion,
+    SampleVersion Version,
     CollectedData Data,
     CancellationToken CancellationToken);
 /// <summary>
@@ -38,6 +38,13 @@ internal sealed class RawDataChannel
     private readonly Func<RawSampleEnvelope, Task> _consumer;
     private readonly CancellationTokenSource _processingCancellation = new();
     private readonly Task _worker;
+    private readonly SemaphoreSlim _writerLock = new(1, 1);
+    private readonly ConcurrentQueue<Exception> _processingErrors = new();
+    private readonly object _completionSync = new();
+    private Task? _completionTask;
+    private long _nextLocalSequence;
+    private long _acceptedCount;
+    private long _processedCount;
 
     public RawDataChannel(int deviceId, int capacity, Func<RawSampleEnvelope, Task> consumer)
     {
@@ -54,6 +61,8 @@ internal sealed class RawDataChannel
     }
 
     public int DeviceId { get; }
+    public long AcceptedCount => Interlocked.Read(ref _acceptedCount);
+    public long ProcessedCount => Interlocked.Read(ref _processedCount);
 
     /// <summary>
     /// 将单条原始采集样本排入设备处理通道。
@@ -62,9 +71,10 @@ internal sealed class RawDataChannel
         CollectedData data,
         long sessionVersion,
         long configurationVersion,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        Func<long>? nextSequence = null)
     {
-        await PublishBatchAsync([data], sessionVersion, configurationVersion, cancellationToken);
+        await PublishBatchAsync([data], sessionVersion, configurationVersion, cancellationToken, nextSequence);
     }
 
     /// <summary>
@@ -74,34 +84,46 @@ internal sealed class RawDataChannel
         IReadOnlyList<CollectedData> values,
         long sessionVersion,
         long configurationVersion,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        Func<long>? nextSequence = null)
     {
+        await _writerLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         var completions = new List<Task>(values.Count);
         Exception? publishException = null;
-
-        foreach (var value in values)
-        {
-            var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-            try
-            {
-                await _channel.Writer.WriteAsync(
-                    new PendingRawSample(
-                        new RawSampleEnvelope(DeviceId, sessionVersion, configurationVersion, value, _processingCancellation.Token),
-                        completion),
-                    cancellationToken);
-                completions.Add(completion.Task);
-            }
-            catch (Exception exception)
-            {
-                publishException = exception;
-                break;
-            }
-        }
-
         try
         {
-            await Task.WhenAll(completions);
+            var sequenceFactory = nextSequence ?? (() => Interlocked.Increment(ref _nextLocalSequence));
+            var envelopes = values.Select(value => new RawSampleEnvelope(
+                DeviceId,
+                new SampleVersion(sessionVersion, configurationVersion, sequenceFactory()),
+                value,
+                _processingCancellation.Token)).ToArray();
+
+            foreach (var envelope in envelopes)
+            {
+                var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                GatewayInstrumentation.RecordRawQueueDepthAdded();
+                try
+                {
+                    await _channel.Writer.WriteAsync(new PendingRawSample(envelope, completion), cancellationToken);
+                    Interlocked.Increment(ref _acceptedCount);
+                    GatewayInstrumentation.RecordRawSampleAccepted();
+                    completions.Add(completion.Task);
+                }
+                catch (Exception exception)
+                {
+                    GatewayInstrumentation.RecordRawSampleDequeued();
+                    publishException = exception;
+                    break;
+                }
+            }
         }
+        finally
+        {
+            _writerLock.Release();
+        }
+
+        try { await Task.WhenAll(completions).ConfigureAwait(false); }
         catch when (publishException is not null)
         {
             // Prefer the enqueue/cancellation error while observing any already-published items.
@@ -117,27 +139,48 @@ internal sealed class RawDataChannel
         long sessionVersion,
         long configurationVersion,
         CancellationToken admissionToken,
-        TimeSpan admissionTimeout)
+        TimeSpan admissionTimeout,
+        Func<long>? nextSequence = null)
     {
         var accepted = 0;
         using var timeout = new CancellationTokenSource(admissionTimeout);
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(admissionToken, timeout.Token);
+        await _writerLock.WaitAsync(linked.Token).ConfigureAwait(false);
         try
         {
-            foreach (var value in values)
+            var sequenceFactory = nextSequence ?? (() => Interlocked.Increment(ref _nextLocalSequence));
+            var envelopes = values.Select(value => new RawSampleEnvelope(
+                DeviceId,
+                new SampleVersion(sessionVersion, configurationVersion, sequenceFactory()),
+                value,
+                _processingCancellation.Token)).ToArray();
+            foreach (var envelope in envelopes)
             {
-                await _channel.Writer.WriteAsync(
-                    new PendingRawSample(
-                        new RawSampleEnvelope(DeviceId, sessionVersion, configurationVersion, value, _processingCancellation.Token),
-                        null),
-                    linked.Token);
+                GatewayInstrumentation.RecordRawQueueDepthAdded();
+                try
+                {
+                    await _channel.Writer.WriteAsync(
+                        new PendingRawSample(envelope, null),
+                        linked.Token);
+                }
+                catch
+                {
+                    GatewayInstrumentation.RecordRawSampleDequeued();
+                    throw;
+                }
                 accepted++;
+                Interlocked.Increment(ref _acceptedCount);
+                GatewayInstrumentation.RecordRawSampleAccepted();
             }
         }
         catch (OperationCanceledException) when (timeout.IsCancellationRequested && !admissionToken.IsCancellationRequested)
         {
             GatewayInstrumentation.RecordRawIngressRejected(values.Count - accepted);
             throw new RawDataAdmissionTimeoutException(DeviceId, accepted, values.Count, admissionTimeout);
+        }
+        finally
+        {
+            _writerLock.Release();
         }
 
         return accepted;
@@ -146,24 +189,42 @@ internal sealed class RawDataChannel
     /// <summary>
     /// 结束设备原始样本通道并让消费者完成剩余处理。
     /// </summary>
-    public async Task CompleteAsync(bool cancelPendingProcessing = false)
+    public Task CompleteAsync(bool cancelPendingProcessing = false)
     {
-        if (cancelPendingProcessing)
-            await _processingCancellation.CancelAsync();
-        _channel.Writer.TryComplete();
+        lock (_completionSync)
+            return _completionTask ??= CompleteCoreAsync(cancelPendingProcessing);
+    }
+
+    private async Task CompleteCoreAsync(bool cancelPendingProcessing)
+    {
+        await _writerLock.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            if (cancelPendingProcessing)
+                await _processingCancellation.CancelAsync().ConfigureAwait(false);
+            _channel.Writer.TryComplete();
+        }
+        finally
+        {
+            _writerLock.Release();
+        }
         await _worker.ConfigureAwait(false);
         _processingCancellation.Dispose();
+        if (!_processingErrors.IsEmpty)
+            throw new AggregateException($"设备 {DeviceId} 原始采样处理中有失败项。", _processingErrors);
     }
 
     private async Task ProcessQueueAsync()
     {
         await foreach (var pending in _channel.Reader.ReadAllAsync().ConfigureAwait(false))
         {
+            GatewayInstrumentation.RecordRawSampleDequeued();
             try
             {
                 pending.Envelope.CancellationToken.ThrowIfCancellationRequested();
                 await _consumer(pending.Envelope).ConfigureAwait(false);
                 pending.Completion?.TrySetResult();
+                Interlocked.Increment(ref _processedCount);
             }
             catch (OperationCanceledException exception)
             {
@@ -174,7 +235,7 @@ internal sealed class RawDataChannel
                 if (pending.Completion is not null)
                     pending.Completion.TrySetException(exception);
                 else
-                    System.Diagnostics.Trace.TraceError("设备 {0} 的已接收原始样本处理失败：{1}", DeviceId, exception);
+                    _processingErrors.Enqueue(exception);
             }
         }
     }

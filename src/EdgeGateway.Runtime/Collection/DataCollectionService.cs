@@ -5,6 +5,7 @@ using EdgeGateway.Application.Abstractions.Rules;
 using EdgeGateway.Application.Collection.Models;
 using EdgeGateway.Application.Common.Concurrency;
 using EdgeGateway.Application.Configuration;
+using EdgeGateway.Application.Diagnostics;
 using EdgeGateway.Application.Devices.Runtime;
 using EdgeGateway.Application.Sending;
 using EdgeGateway.Application.Sending.Models;
@@ -46,7 +47,11 @@ public class DataCollectionService : IDataCollectionRuntime
     private readonly AsyncKeyedLock<int> _deviceDataPointRefreshLocks = new();
     private readonly SnapshotStore _snapshotStore = new();
     private readonly object _shutdownSync = new();
+    private readonly SemaphoreSlim _aggregatorStopLock = new(1, 1);
+    private TaskCompletionSource _controlWritesDrained = CompletedControlWrites();
+    private int _activeControlWrites;
     private long _nextSessionVersion;
+    private long _nextSampleSequence;
     private int _isStopping;
 
     private readonly int _aggregateWindowMs;
@@ -127,26 +132,37 @@ public class DataCollectionService : IDataCollectionRuntime
     /// </summary>
     public Task StartAggregatorAsync(CancellationToken cancellationToken)
     {
-        var aggregatorCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        _aggregatorCts = aggregatorCancellation;
-        _aggregatorTask = Task.Run(async () =>
+        lock (_shutdownSync)
         {
-            try
-            {
-                // 聚合器按固定时间窗批量下发最新快照，避免每个采样点都立即触发发送。
-                while (!aggregatorCancellation.Token.IsCancellationRequested)
-                {
-                    await Task.Delay(_aggregateWindowMs, aggregatorCancellation.Token);
-                    await FlushSnapshotAsync(aggregatorCancellation.Token);
-                }
-            }
-            catch (OperationCanceledException)
-            {
-                _logger.LogDebug("数据聚合器已停止");
-            }
-        }, aggregatorCancellation.Token);
+            if (_isStopping != 0 || _aggregatorTask != null)
+                return Task.CompletedTask;
 
-        _logger.LogInformation("数据聚合器已启动，窗口间隔：{WindowMs}ms", _aggregateWindowMs);
+            var aggregatorCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            _aggregatorCts = aggregatorCancellation;
+            _aggregatorTask = Task.Run(async () =>
+            {
+                try
+                {
+                    // 聚合器按固定时间窗批量下发最新快照，避免每个采样点都立即触发发送。
+                    while (!aggregatorCancellation.Token.IsCancellationRequested)
+                    {
+                        await Task.Delay(_aggregateWindowMs, aggregatorCancellation.Token);
+                        await FlushSnapshotAsync(aggregatorCancellation.Token);
+                    }
+                }
+                catch (OperationCanceledException) when (aggregatorCancellation.IsCancellationRequested)
+                {
+                    _logger.LogDebug("数据聚合器已停止");
+                }
+                catch (Exception exception)
+                {
+                    _logger.LogError(exception, "数据聚合器异常退出");
+                    throw;
+                }
+            }, CancellationToken.None);
+
+            _logger.LogInformation("数据聚合器已启动，窗口间隔：{WindowMs}ms", _aggregateWindowMs);
+        }
         return Task.CompletedTask;
     }
 
@@ -210,7 +226,8 @@ public class DataCollectionService : IDataCollectionRuntime
             var data = new CollectedData { DataPointId = point.Id, DeviceId = runtime.DeviceId, Tag = point.Tag, DataPointName = point.Name,
                 DeviceName = point.Device?.Code ?? "", Unit = point.Unit, Value = null, Quality = DataQuality.Bad,
                 Timestamp = UtcNow, ErrorMessage = error };
-            TryPublishSnapshot(data, runtime, configurationVersion, DateTime.MinValue);
+            var version = new SampleVersion(runtime.SessionVersion, configurationVersion, NextSampleSequence());
+            TryPublishSnapshot(data, runtime, version, DateTime.MinValue);
         }
     }
 
@@ -219,6 +236,22 @@ public class DataCollectionService : IDataCollectionRuntime
     /// </summary>
     public Task OverrideDataPointValueAsync(DataPoint dataPoint, object? value, string deviceCode, DataQuality? quality = null)
     {
+        DeviceRuntime? runtime;
+        long configurationVersion;
+        lock (_shutdownSync)
+        {
+            if (_isStopping != 0)
+                throw new InvalidOperationException("网关正在关闭，已拒绝新的点位控制回读。");
+
+            configurationVersion = GetDeviceDataPointConfiguration(dataPoint.DeviceId).Version;
+            _deviceTasks.TryGetValue(dataPoint.DeviceId, out runtime);
+            if (runtime?.IsStopping == true)
+                throw new InvalidOperationException("设备采集会话正在停止，无法提交点位控制回读。");
+
+            if (_activeControlWrites++ == 0)
+                _controlWritesDrained = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        }
+
         var collectedData = new CollectedData
         {
             DataPointId = dataPoint.Id,
@@ -232,7 +265,36 @@ public class DataCollectionService : IDataCollectionRuntime
             Timestamp = UtcNow
         };
 
-        return SetDataSnapshotAsync(collectedData, replaceExisting: true);
+        return CompleteControlWriteAsync(collectedData, runtime, configurationVersion);
+    }
+
+    private async Task CompleteControlWriteAsync(CollectedData collectedData, DeviceRuntime? runtime, long configurationVersion)
+    {
+        try
+        {
+            if (runtime is not null)
+            {
+                // 控制回读与轮询样本共用设备单读队列，保持同一设备内事件顺序并等待回读结果落入快照。
+                await runtime.RawDataChannel.PublishAsync(
+                    collectedData,
+                    runtime.SessionVersion,
+                    configurationVersion,
+                    CancellationToken.None,
+                    NextSampleSequence);
+                return;
+            }
+
+            var version = new SampleVersion(0, configurationVersion, NextSampleSequence());
+            await SetDataSnapshotAsync(collectedData, version, replaceExisting: true, configurationVersion: configurationVersion);
+        }
+        finally
+        {
+            lock (_shutdownSync)
+            {
+                if (--_activeControlWrites == 0)
+                    _controlWritesDrained.TrySetResult();
+            }
+        }
     }
 
     /// <summary>
@@ -240,6 +302,9 @@ public class DataCollectionService : IDataCollectionRuntime
     /// </summary>
     public async Task StartAllAsync(CancellationToken cancellationToken)
     {
+        if (Volatile.Read(ref _isStopping) != 0)
+            throw new InvalidOperationException("网关关闭屏障已建立，不能启动设备采集。");
+
         _applicationCancellationToken = cancellationToken;
         using var scope = _serviceProvider.CreateScope();
         var deviceRepo = scope.ServiceProvider.GetRequiredService<IDeviceRepository>();
@@ -344,10 +409,6 @@ public class DataCollectionService : IDataCollectionRuntime
         var cts = CancellationTokenSource.CreateLinkedTokenSource(parentToken);
         var runtime = new DeviceRuntime(device.Id, Interlocked.Increment(ref _nextSessionVersion), cts);
         var state = _runtimeStateStore.GetOrAddState(device.Id, device.Name);
-        ReplaceDeviceDataPoints(device.Id, device.DataPoints
-            .Where(dp => dp.IsEnabled)
-            .ToList());
-
         lock (_shutdownSync)
         {
             if (_isStopping != 0)
@@ -356,20 +417,21 @@ public class DataCollectionService : IDataCollectionRuntime
                 return;
             }
 
+            ReplaceDeviceDataPoints(device.Id, device.DataPoints.Where(dp => dp.IsEnabled).ToList());
+            runtime.RawDataChannel = _rawDataBus.CreateDeviceChannel(device.Id, async envelope =>
+            {
+                if (envelope.DeviceId != runtime.DeviceId || envelope.Version.SessionVersion != runtime.SessionVersion)
+                    return;
+
+                await SetDataSnapshotAsync(
+                    envelope.Data,
+                    envelope.Version,
+                    runtime: runtime,
+                    configurationVersion: envelope.Version.ConfigurationVersion,
+                    cancellationToken: envelope.CancellationToken);
+            });
             _deviceTasks[device.Id] = runtime;
         }
-
-        runtime.RawDataChannel = _rawDataBus.CreateDeviceChannel(device.Id, async envelope =>
-        {
-            if (envelope.DeviceId != runtime.DeviceId || envelope.SessionVersion != runtime.SessionVersion)
-                return;
-
-            await SetDataSnapshotAsync(
-                envelope.Data,
-                runtime: runtime,
-                configurationVersion: envelope.ConfigurationVersion,
-                cancellationToken: envelope.CancellationToken);
-        });
 
         var runTask = Task.Run(async () =>
         {
@@ -548,7 +610,8 @@ public class DataCollectionService : IDataCollectionRuntime
                                     runtime.SessionVersion,
                                     readConfiguration.Version,
                                     cts.Token,
-                                    TimeSpan.FromSeconds(2));
+                                    TimeSpan.FromSeconds(2),
+                                    NextSampleSequence);
 
                                 if (!result.ConnectionHealthy)
                                 {
@@ -670,6 +733,7 @@ public class DataCollectionService : IDataCollectionRuntime
                 }
                 catch (Exception ex)
                 {
+                    runtime.ProcessingFailure = ex;
                     _logger.LogWarning(ex, "设备 [{DeviceName}] 原始数据队列关闭失败", device.Name);
                 }
 
@@ -765,10 +829,14 @@ public class DataCollectionService : IDataCollectionRuntime
         catch (Exception ex)
         {
             _logger.LogError(ex, "设备 ID={DeviceId} 采集任务退出时发生错误", deviceId);
+            throw new InvalidOperationException($"设备 ID={deviceId} 的采集任务未能正常排空。", ex);
         }
 
         if (_deviceTasks.TryGetValue(deviceId, out var current) && ReferenceEquals(current, runtime))
             _deviceTasks.TryRemove(deviceId, out _);
+
+        if (runtime.ProcessingFailure is not null)
+            throw new InvalidOperationException($"设备 ID={deviceId} 的已接受样本存在处理失败。", runtime.ProcessingFailure);
     }
 
     /// <summary>
@@ -776,14 +844,50 @@ public class DataCollectionService : IDataCollectionRuntime
     /// </summary>
     public async Task StopAllAsync(CancellationToken cancellationToken = default, bool preserveSnapshotsForShutdown = false)
     {
+        BeginShutdown();
+
+        var shutdownFailures = new List<Exception>();
+        Task controlWritesDrained;
         lock (_shutdownSync)
-            _isStopping = 1;
+            controlWritesDrained = _controlWritesDrained.Task;
+
+        try
+        {
+            await controlWritesDrained.WaitAsync(TimeSpan.FromSeconds(10), cancellationToken);
+        }
+        catch (Exception exception)
+        {
+            shutdownFailures.Add(exception);
+            _logger.LogError(exception, "正在执行的点位控制回读未能在关闭预算内排空；继续停止设备采集");
+        }
 
         var stopTasks = _deviceTasks.Keys
             .Select(deviceId => StopDeviceCoreAsync(deviceId, cancellationToken, preserveSnapshotsForShutdown))
             .ToArray();
-        await Task.WhenAll(stopTasks);
+        try
+        {
+            await Task.WhenAll(stopTasks);
+        }
+        catch (Exception exception)
+        {
+            shutdownFailures.Add(exception);
+        }
+
+        if (shutdownFailures.Count > 0)
+            throw new AggregateException("设备采集关闭存在未完成阶段。", shutdownFailures);
+
         _logger.LogInformation("所有采集任务已停止");
+    }
+
+    /// <summary>在线程安全边界内拒绝新的采集运行时，并为当前会话固定正常关闭时的队列排空策略。</summary>
+    public void BeginShutdown()
+    {
+        lock (_shutdownSync)
+        {
+            _isStopping = 1;
+            foreach (var runtime in _deviceTasks.Values)
+                runtime.PreserveAcceptedSamples = true;
+        }
     }
 
     /// <summary>
@@ -812,6 +916,9 @@ public class DataCollectionService : IDataCollectionRuntime
     /// </summary>
     public async Task RefreshDeviceDataPointsAsync(int deviceId, CancellationToken cancellationToken = default)
     {
+        if (Volatile.Read(ref _isStopping) != 0)
+            throw new InvalidOperationException("网关关闭屏障已建立，不能刷新点位配置。");
+
         using var refreshLock = await _deviceDataPointRefreshLocks.LockAsync(deviceId, cancellationToken);
         using var scope = _serviceProvider.CreateScope();
         var deviceRepo = scope.ServiceProvider.GetRequiredService<IDeviceRepository>();
@@ -819,10 +926,16 @@ public class DataCollectionService : IDataCollectionRuntime
 
         if (device == null)
         {
-            lock (_snapshotStore.SyncRoot)
+            lock (_shutdownSync)
             {
-                _deviceDataPoints.TryRemove(deviceId, out _);
-                ClearDeviceSnapshotData(deviceId);
+                if (_isStopping != 0)
+                    throw new InvalidOperationException("网关关闭屏障已建立，不能刷新点位配置。");
+
+                lock (_snapshotStore.SyncRoot)
+                {
+                    _deviceDataPoints.TryRemove(deviceId, out _);
+                    ClearDeviceSnapshotData(deviceId);
+                }
             }
             return;
         }
@@ -830,11 +943,17 @@ public class DataCollectionService : IDataCollectionRuntime
         var enabledPoints = device.DataPoints
             .Where(dp => dp.IsEnabled)
             .ToList();
-        lock (_snapshotStore.SyncRoot)
+        lock (_shutdownSync)
         {
-            ReconcileDeviceDataPoints(deviceId, enabledPoints);
-            var version = GetDeviceDataPointConfiguration(deviceId).Version + 1;
-            _deviceDataPoints[deviceId] = new DeviceDataPointConfiguration(version, enabledPoints.Select(CloneDataPointConfiguration).ToArray());
+            if (_isStopping != 0)
+                throw new InvalidOperationException("网关关闭屏障已建立，不能刷新点位配置。");
+
+            lock (_snapshotStore.SyncRoot)
+            {
+                ReconcileDeviceDataPoints(deviceId, enabledPoints);
+                var version = GetDeviceDataPointConfiguration(deviceId).Version + 1;
+                _deviceDataPoints[deviceId] = new DeviceDataPointConfiguration(version, enabledPoints.Select(CloneDataPointConfiguration).ToArray());
+            }
         }
 
         if (device.IsEnabled && !IsDeviceCollecting(deviceId))
@@ -849,39 +968,63 @@ public class DataCollectionService : IDataCollectionRuntime
     /// <summary>
     /// 停止数据聚合任务并结束尚未完成的聚合周期。
     /// </summary>
-    public async Task StopAggregatorAsync(bool flushFinalSnapshot = false)
+    public async Task StopAggregatorAsync(bool flushFinalSnapshot = false, CancellationToken cancellationToken = default)
     {
-        var aggregatorCts = Interlocked.Exchange(ref _aggregatorCts, null);
-        if (aggregatorCts != null)
+        await _aggregatorStopLock.WaitAsync(cancellationToken);
+        try
         {
-            await aggregatorCts.CancelAsync();
-
-            if (_aggregatorTask != null)
+            var aggregatorCts = Volatile.Read(ref _aggregatorCts);
+            var aggregatorTask = Volatile.Read(ref _aggregatorTask);
+            if (aggregatorCts != null)
             {
-                try
+                await aggregatorCts.CancelAsync();
+                Exception? aggregatorFailure = null;
+                if (aggregatorTask != null)
                 {
-                    await _aggregatorTask;
+                    try
+                    {
+                        await aggregatorTask.WaitAsync(cancellationToken);
+                    }
+                    catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                    {
+                        throw;
+                    }
+                    catch (Exception exception)
+                    {
+                        aggregatorFailure = exception;
+                    }
                 }
-                catch (OperationCanceledException)
+
+                if (aggregatorTask is null || aggregatorTask.IsCompleted)
                 {
+                    if (ReferenceEquals(Interlocked.CompareExchange(ref _aggregatorCts, null, aggregatorCts), aggregatorCts))
+                        aggregatorCts.Dispose();
+                    _ = Interlocked.CompareExchange(ref _aggregatorTask, null, aggregatorTask);
                 }
+
+                if (aggregatorFailure is not null)
+                    throw new InvalidOperationException("数据聚合器未能正常结束。", aggregatorFailure);
+
+                if (aggregatorTask is null || aggregatorTask.IsCompleted)
+                    _logger.LogInformation("数据聚合器已停止");
             }
-            aggregatorCts.Dispose();
-            _aggregatorTask = null;
 
-            _logger.LogInformation("数据聚合器已停止");
+            if (!flushFinalSnapshot)
+                return;
+
+            using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            cts.CancelAfter(TimeSpan.FromSeconds(10));
+            if (!await FlushSnapshotAsync(cts.Token))
+                throw new InvalidOperationException("网关关闭时最终快照未被发送通道接受；快照仍保留在运行时内存中。");
+
+            var removed = _snapshotStore.ClearAll();
+            _deviceDataPoints.Clear();
+            _logger.LogInformation("网关最终快照已完成通道接受，随后清理 {Count} 个缓存点位", removed);
         }
-
-        if (!flushFinalSnapshot)
-            return;
-
-        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-        if (!await FlushSnapshotAsync(cts.Token))
-            throw new InvalidOperationException("网关关闭时最终快照未被发送通道接受；快照仍保留在运行时内存中。");
-
-        var removed = _snapshotStore.ClearAll();
-        _deviceDataPoints.Clear();
-        _logger.LogInformation("网关最终快照已完成通道接受，随后清理 {Count} 个缓存点位", removed);
+        finally
+        {
+            _aggregatorStopLock.Release();
+        }
     }
 
     /// <summary>
@@ -940,6 +1083,7 @@ public class DataCollectionService : IDataCollectionRuntime
 
     private async Task SetDataSnapshotAsync(
         CollectedData collectedData,
+        SampleVersion version,
         bool replaceExisting = false,
         DeviceRuntime? runtime = null,
         long? configurationVersion = null,
@@ -947,7 +1091,7 @@ public class DataCollectionService : IDataCollectionRuntime
     {
         if (collectedData.Quality != DataQuality.Good || collectedData.Value == null)
         {
-            TryPublishSnapshot(collectedData, runtime, configurationVersion, DateTime.MinValue);
+            TryPublishSnapshot(collectedData, runtime, version, DateTime.MinValue);
             return;
         }
 
@@ -955,7 +1099,14 @@ public class DataCollectionService : IDataCollectionRuntime
 
         if (!replaceExisting || collectedData.Quality == DataQuality.Good)
         {
-            var processingResult = await _processingEngine.ProcessAsync(collectedData, cancellationToken);
+            var processingResult = await _processingEngine.ProcessAsync(
+                collectedData,
+                cancellationToken,
+                sideEffect => _snapshotStore.TryApplyForNewerVersion(
+                    collectedData.DataPointId,
+                    version,
+                    () => IsCurrentConfiguration(runtime, configurationVersion, version, collectedData.DeviceId),
+                    sideEffect));
             if (processingResult.Disposition == DataProcessingDisposition.Rejected)
             {
                 // 拒绝只阻止下发，页面保留质量状态，但不展示未经允许使用的值。
@@ -964,7 +1115,7 @@ public class DataCollectionService : IDataCollectionRuntime
                     ? DataQuality.Rejected
                     : processingResult.Quality;
                 observedData.ErrorMessage = processingResult.ErrorMessage;
-                TryPublishRejectedSnapshot(observedData, runtime, configurationVersion);
+                TryPublishRejectedSnapshot(observedData, runtime, version, configurationVersion);
                 _logger.LogDebug("数据点 {Tag} 被规则拒绝：{Error}", collectedData.Tag, processingResult.ErrorMessage);
                 return;
             }
@@ -975,7 +1126,7 @@ public class DataCollectionService : IDataCollectionRuntime
                 observedData.Value = null;
                 observedData.Quality = DataQuality.Bad;
                 observedData.ErrorMessage = processingResult.ErrorMessage;
-                TryPublishSnapshot(observedData, runtime, configurationVersion, DateTime.MinValue);
+                TryPublishSnapshot(observedData, runtime, version, DateTime.MinValue);
                 return;
             }
 
@@ -988,59 +1139,72 @@ public class DataCollectionService : IDataCollectionRuntime
                 collectedData.Quality = processingResult.Quality;
         }
 
-        TryPublishSnapshot(collectedData, runtime, configurationVersion, UtcNow);
+        TryPublishSnapshot(collectedData, runtime, version, UtcNow);
     }
 
     private bool TryPublishSnapshot(
         CollectedData data,
         DeviceRuntime? runtime,
-        long? configurationVersion,
+        SampleVersion version,
         DateTime lastUpdateTime)
     {
         lock (_snapshotStore.SyncRoot)
         {
-            if (!IsCurrentConfiguration(runtime, configurationVersion))
+            if (!IsCurrentConfiguration(runtime, null, version, data.DeviceId))
                 return false;
 
-            SetLatestObservedSnapshot(data);
-            _snapshotStore.Publish(CloneCollectedData(data), lastUpdateTime);
-            return true;
+            var accepted = _snapshotStore.TryPublish(CloneCollectedData(data), lastUpdateTime, version);
+            if (!accepted)
+                GatewayInstrumentation.RecordStaleSnapshotRejected();
+            return accepted;
         }
     }
 
-    private bool TryPublishRejectedSnapshot(CollectedData data, DeviceRuntime? runtime, long? configurationVersion)
+    private bool TryPublishRejectedSnapshot(CollectedData data, DeviceRuntime? runtime, SampleVersion version, long? configurationVersion)
     {
         lock (_snapshotStore.SyncRoot)
         {
-            if (!IsCurrentConfiguration(runtime, configurationVersion))
+            if (!IsCurrentConfiguration(runtime, configurationVersion, version, data.DeviceId))
                 return false;
 
-            SetLatestObservedSnapshot(data);
-            return true;
+            var accepted = _snapshotStore.TryPublishObserved(
+                CloneCollectedData(data),
+                data.Value != null ? UtcNow : DateTime.MinValue,
+                version);
+            if (!accepted)
+                GatewayInstrumentation.RecordStaleSnapshotRejected();
+            return accepted;
         }
     }
 
-    private bool IsCurrentConfiguration(DeviceRuntime? runtime, long? configurationVersion)
+    private bool IsCurrentConfiguration(DeviceRuntime? runtime, long? configurationVersion, SampleVersion version, int deviceId)
     {
+        var currentConfigurationVersion = GetDeviceDataPointConfiguration(deviceId).Version;
+        if (currentConfigurationVersion != version.ConfigurationVersion ||
+            (configurationVersion.HasValue && currentConfigurationVersion != configurationVersion.Value))
+            return false;
+
         if (runtime == null)
-            return true;
+            return version.SessionVersion == 0 && !_deviceTasks.ContainsKey(deviceId);
 
         if ((runtime.IsStopping && !runtime.PreserveAcceptedSamples) ||
             !_deviceTasks.TryGetValue(runtime.DeviceId, out var currentRuntime) ||
-            !ReferenceEquals(currentRuntime, runtime))
+            !ReferenceEquals(currentRuntime, runtime) ||
+            runtime.SessionVersion != version.SessionVersion)
         {
             return false;
         }
 
-        return configurationVersion == null ||
-               GetDeviceDataPointConfiguration(runtime.DeviceId).Version == configurationVersion.Value;
+        return true;
     }
 
-    private void SetLatestObservedSnapshot(CollectedData collectedData)
+    private long NextSampleSequence() => Interlocked.Increment(ref _nextSampleSequence);
+
+    private static TaskCompletionSource CompletedControlWrites()
     {
-        _snapshotStore.PublishObserved(
-            CloneCollectedData(collectedData),
-            collectedData.Value != null ? UtcNow : DateTime.MinValue);
+        var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        completion.SetResult();
+        return completion;
     }
 
     private static CollectedData CloneCollectedData(CollectedData data) => new()
@@ -1104,6 +1268,7 @@ public class DataCollectionService : IDataCollectionRuntime
         public Task Completion { get; set; } = Task.CompletedTask;
         public RawDataChannel RawDataChannel { get; set; } = null!;
         public bool PreserveAcceptedSamples { get; set; }
+        public Exception? ProcessingFailure { get; set; }
         public bool IsStopping => Volatile.Read(ref _isStopping) != 0;
         /// <summary>
         /// 通知设备采集任务退出当前循环并进入释放流程。

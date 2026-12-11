@@ -3,6 +3,7 @@ using EdgeGateway.Application.Abstractions.Sending;
 using EdgeGateway.Application.Abstractions.Persistence;
 using EdgeGateway.Application.Collection.Models;
 using EdgeGateway.Application.Configuration;
+using EdgeGateway.Application.Diagnostics;
 using EdgeGateway.Application.Sending.Models;
 using EdgeGateway.Domain.Channels;
 using System.Threading.Channels;
@@ -32,11 +33,16 @@ internal sealed class ChannelSendRuntime
     private readonly ReliableQueueOptions _reliableQueueOptions;
     private readonly ChannelEntity? _channel;
     private readonly string _channelVersion;
+    private readonly long _channelGeneration;
     private readonly CancellationTokenSource _shutdown = new();
     private readonly System.Threading.Channels.Channel<SendPackage> _queue;
     private readonly Task _worker;
+    private readonly object _stopSync = new();
+    private Task<Exception?>? _stopTask;
     private long _droppedSnapshots;
     private int _strategyDisposed;
+    private int _quarantined;
+    private int _shutdownDisposed;
 
     public ChannelSendRuntime(
         int channelId,
@@ -51,7 +57,8 @@ internal sealed class ChannelSendRuntime
         bool enableOfflineStorage = false,
         string channelVersion = "",
         IReliableMessageStore? reliableMessageStore = null,
-        ReliableQueueOptions? reliableQueueOptions = null)
+        ReliableQueueOptions? reliableQueueOptions = null,
+        long channelGeneration = 1)
     {
         _channelId = channelId;
         _channelName = channelName;
@@ -63,6 +70,7 @@ internal sealed class ChannelSendRuntime
         _timeProvider = timeProvider;
         _channel = channel;
         _channelVersion = channelVersion;
+        _channelGeneration = channelGeneration;
         _reliableMessageStore = reliableMessageStore;
         _reliableQueueOptions = reliableQueueOptions ?? new ReliableQueueOptions();
         _queue = System.Threading.Channels.Channel.CreateBounded<SendPackage>(new BoundedChannelOptions(1)
@@ -104,31 +112,48 @@ internal sealed class ChannelSendRuntime
     /// </summary>
     public async Task StopAsync(TimeSpan timeout)
     {
+        Task<Exception?> stopTask;
+        lock (_stopSync)
+            stopTask = _stopTask ??= StopCoreAsync();
+
+        try
+        {
+            var failure = await stopTask.WaitAsync(timeout).ConfigureAwait(false);
+            if (failure is not null)
+                System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(failure).Throw();
+        }
+        catch (TimeoutException)
+        {
+            // 超时只说明调用方的等待预算用尽；旧 Worker 仍保留连接、许可和注册表所有权。
+            if (Interlocked.Exchange(ref _quarantined, 1) == 0)
+                GatewayInstrumentation.RecordChannelQuarantined();
+            throw;
+        }
+    }
+
+    private async Task<Exception?> StopCoreAsync()
+    {
         _queue.Writer.TryComplete();
         _shutdown.Cancel();
         try
         {
-            await _worker.WaitAsync(timeout).ConfigureAwait(false);
+            await _worker.ConfigureAwait(false);
+            await DisposeStrategyOnceAsync().ConfigureAwait(false);
+            return null;
         }
-        catch (TimeoutException)
+        catch (Exception exception)
         {
-            // 超时只结束当前等待；底层网络调用可能仍在执行，不能并发释放它正在使用的策略。
-            _ = DisposeAfterWorkerStopsAsync();
-            throw;
+            _logger.LogError(exception, "通道 [{ChannelName}] Worker 或策略释放时发生错误", _channelName);
+            return exception;
         }
-
-        await DisposeStrategyOnceAsync().ConfigureAwait(false);
-        _shutdown.Dispose();
-    }
-
-    private async Task DisposeAfterWorkerStopsAsync()
-    {
-        try { await _worker.ConfigureAwait(false); }
-        catch (Exception exception) { _logger.LogError(exception, "通道 [{ChannelName}] Worker 异常退出", _channelName); }
         finally
         {
-            await DisposeStrategyOnceAsync().ConfigureAwait(false);
-            _shutdown.Dispose();
+            if (_worker.IsCompleted)
+            {
+                if (Interlocked.Exchange(ref _shutdownDisposed, 1) == 0)
+                    _shutdown.Dispose();
+                Interlocked.Exchange(ref _quarantined, 0);
+            }
         }
     }
 
@@ -154,7 +179,7 @@ internal sealed class ChannelSendRuntime
             {
                 if (latestPackage is not null && !ReferenceEquals(latestPackage, lastSentPackage))
                 {
-                    lastSendStartedAt = await SendPackageAsync(latestPackage).ConfigureAwait(false);
+                    lastSendStartedAt = await SendPackageAsync(latestPackage, CancellationToken.None).ConfigureAwait(false);
                     lastSentPackage = latestPackage;
                 }
 
@@ -170,8 +195,12 @@ internal sealed class ChannelSendRuntime
                 (lastSendStartedAt is null ||
                  (_sendIntervalMs <= 0 && !ReferenceEquals(latestPackage, lastSentPackage))))
             {
-                lastSendStartedAt = await SendPackageAsync(latestPackage).ConfigureAwait(false);
-                lastSentPackage = latestPackage;
+                var sendStartedAt = await SendPackageAsync(latestPackage, _shutdown.Token).ConfigureAwait(false);
+                if (sendStartedAt.HasValue)
+                {
+                    lastSendStartedAt = sendStartedAt;
+                    lastSentPackage = latestPackage;
+                }
                 continue;
             }
 
@@ -181,8 +210,12 @@ internal sealed class ChannelSendRuntime
                 var delay = nextSendAt - _timeProvider.GetUtcNow();
                 if (delay <= TimeSpan.Zero)
                 {
-                    lastSendStartedAt = await SendPackageAsync(latestPackage).ConfigureAwait(false);
-                    lastSentPackage = latestPackage;
+                    var sendStartedAt = await SendPackageAsync(latestPackage, _shutdown.Token).ConfigureAwait(false);
+                    if (sendStartedAt.HasValue)
+                    {
+                        lastSendStartedAt = sendStartedAt;
+                        lastSentPackage = latestPackage;
+                    }
                     continue;
                 }
 
@@ -198,7 +231,7 @@ internal sealed class ChannelSendRuntime
                             latestPackage = finalPackage;
 
                         if (latestPackage is not null && !ReferenceEquals(latestPackage, lastSentPackage))
-                            await SendPackageAsync(latestPackage).ConfigureAwait(false);
+                            await SendPackageAsync(latestPackage, CancellationToken.None).ConfigureAwait(false);
 
                         return;
                     }
@@ -218,8 +251,12 @@ internal sealed class ChannelSendRuntime
 
                 if (!_shutdown.IsCancellationRequested)
                 {
-                    lastSendStartedAt = await SendPackageAsync(latestPackage).ConfigureAwait(false);
-                    lastSentPackage = latestPackage;
+                    var sendStartedAt = await SendPackageAsync(latestPackage, _shutdown.Token).ConfigureAwait(false);
+                    if (sendStartedAt.HasValue)
+                    {
+                        lastSendStartedAt = sendStartedAt;
+                        lastSentPackage = latestPackage;
+                    }
                 }
 
                 continue;
@@ -229,7 +266,7 @@ internal sealed class ChannelSendRuntime
             if (!await pendingRead.ConfigureAwait(false))
             {
                 if (latestPackage is not null && !ReferenceEquals(latestPackage, lastSentPackage))
-                    await SendPackageAsync(latestPackage).ConfigureAwait(false);
+                    await SendPackageAsync(latestPackage, CancellationToken.None).ConfigureAwait(false);
 
                 return;
             }
@@ -238,13 +275,16 @@ internal sealed class ChannelSendRuntime
         }
     }
 
-    private async Task<DateTimeOffset> SendPackageAsync(SendPackage package)
+    private async Task<DateTimeOffset?> SendPackageAsync(SendPackage package, CancellationToken cancellationToken)
     {
-        await _sendConcurrencyLimiter.WaitAsync().ConfigureAwait(false);
+        if (!await TryAcquireSendPermitAsync(cancellationToken).ConfigureAwait(false))
+            return null;
+
         var sendStartedAt = _timeProvider.GetUtcNow();
         try
         {
             using var timeout = new CancellationTokenSource(TimeSpan.FromMilliseconds(_sendTimeoutMs), _timeProvider);
+            // 已进入发送的快照由发送超时约束；停止令牌只中断等待许可，不能提前取消正在使用连接的驱动调用。
             var result = await _strategy.SendAsync(package, timeout.Token).ConfigureAwait(false);
             if (!result.IsSuccess)
                 _logger.LogWarning("通道 [{ChannelName}] 发送失败：{Error}", _channelName, result.ErrorMessage);
@@ -263,6 +303,27 @@ internal sealed class ChannelSendRuntime
         }
 
         return sendStartedAt;
+    }
+
+    private async Task<bool> TryAcquireSendPermitAsync(CancellationToken cancellationToken)
+    {
+        var startedAt = _timeProvider.GetTimestamp();
+        try
+        {
+            var waitLimit = TimeSpan.FromMilliseconds(Math.Clamp(_sendTimeoutMs, 100, 5000));
+            var acquired = await _sendConcurrencyLimiter.WaitAsync(waitLimit, cancellationToken).ConfigureAwait(false);
+            if (!acquired)
+                _logger.LogWarning("通道 [{ChannelName}] 等待全局发送许可超时", _channelName);
+            return acquired;
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            return false;
+        }
+        finally
+        {
+            GatewayInstrumentation.RecordSendPermitWait(_timeProvider.GetElapsedTime(startedAt));
+        }
     }
 
     private async Task ProcessReliableQueueAsync()
@@ -289,13 +350,30 @@ internal sealed class ChannelSendRuntime
                         await Task.Delay(delay, _timeProvider, _shutdown.Token);
                 }
 
-                var now = _timeProvider.GetUtcNow();
-                var message = await _reliableMessageStore.ClaimNextAsync(
-                    _channelId,
-                    now,
-                    now.AddSeconds(Math.Clamp(leaseSeconds, 15, 600)),
-                    Math.Clamp(_channel.MaxRetries, 0, 100),
-                    _shutdown.Token);
+                if (!await TryAcquireSendPermitAsync(_shutdown.Token).ConfigureAwait(false))
+                {
+                    await Task.Delay(TimeSpan.FromMilliseconds(pollMs), _timeProvider, _shutdown.Token);
+                    continue;
+                }
+
+                ReliableQueueMessage? message = null;
+                try
+                {
+                    var now = _timeProvider.GetUtcNow();
+                    message = await _reliableMessageStore.ClaimNextAsync(
+                        _channelId,
+                        _channelVersion,
+                        _channelGeneration,
+                        now,
+                        now.AddSeconds(Math.Clamp(leaseSeconds, 15, 600)),
+                        Math.Clamp(_channel.MaxRetries, 0, 100),
+                        _shutdown.Token);
+                }
+                finally
+                {
+                    if (message is null)
+                        _sendConcurrencyLimiter.Release();
+                }
 
                 if (message is null)
                 {
@@ -303,61 +381,68 @@ internal sealed class ChannelSendRuntime
                     continue;
                 }
 
-                if (!string.Equals(message.ChannelVersion, _channelVersion, StringComparison.Ordinal))
-                {
-                    await _reliableMessageStore.MarkExpiredAsync(
-                        message.MessageId,
-                        "Channel configuration changed; queued payload was not sent to the new destination",
-                        _shutdown.Token);
-                    continue;
-                }
-
-                List<ReliableTelemetrySample>? samples;
                 try
                 {
-                    samples = JsonSerializer.Deserialize<List<ReliableTelemetrySample>>(message.Payload);
-                }
-                catch (JsonException exception)
-                {
-                    _logger.LogError(exception, "可靠消息 {MessageId} 的负载无法解析，转入过期状态", message.MessageId);
-                    await _reliableMessageStore.MarkExpiredAsync(message.MessageId, "Stored telemetry payload is invalid", _shutdown.Token);
-                    continue;
-                }
+                    if (!string.Equals(message.ChannelVersion, _channelVersion, StringComparison.Ordinal))
+                    {
+                        await _reliableMessageStore.MarkExpiredAsync(
+                            message,
+                            "Channel configuration changed; queued payload was not sent to the new destination",
+                            _shutdown.Token);
+                        continue;
+                    }
 
-                if (samples is null)
-                {
-                    await _reliableMessageStore.MarkExpiredAsync(message.MessageId, "Stored telemetry payload is empty", _shutdown.Token);
-                    continue;
-                }
+                    List<ReliableTelemetrySample>? samples;
+                    try
+                    {
+                        samples = JsonSerializer.Deserialize<List<ReliableTelemetrySample>>(message.Payload);
+                    }
+                    catch (JsonException exception)
+                    {
+                        _logger.LogError(exception, "可靠消息 {MessageId} 的负载无法解析，转入终态隔离", message.MessageId);
+                        await _reliableMessageStore.MarkExpiredAsync(message, "Stored telemetry payload is invalid", _shutdown.Token);
+                        continue;
+                    }
 
-                var package = new SendPackage
-                {
-                    Channel = _channel,
-                    MessageId = message.MessageId,
-                    DataList = samples.Select(sample => sample.ToCollectedData()).ToList(),
-                    Mappings = _channel.DataPointMappings
-                };
-                var attempt = await SendReliablePackageAsync(package);
-                lastSendStartedAt = attempt.StartedAt;
-                if (attempt.Result.IsSuccess)
-                {
-                    await _reliableMessageStore.MarkAcknowledgedAsync(
-                        message.MessageId,
-                        _timeProvider.GetUtcNow(),
+                    if (samples is null)
+                    {
+                        await _reliableMessageStore.MarkExpiredAsync(message, "Stored telemetry payload is empty", _shutdown.Token);
+                        continue;
+                    }
+
+                    var package = new SendPackage
+                    {
+                        Channel = _channel,
+                        MessageId = message.MessageId,
+                        DataList = samples.Select(sample => sample.ToCollectedData()).ToList(),
+                        Mappings = _channel.DataPointMappings
+                    };
+                    var attempt = await SendReliablePackageAsync(package, _shutdown.Token);
+                    lastSendStartedAt = attempt.StartedAt;
+                    if (attempt.Result.IsSuccess)
+                    {
+                        await _reliableMessageStore.MarkAcknowledgedAsync(
+                            message,
+                            _timeProvider.GetUtcNow(),
+                            _shutdown.Token);
+                        continue;
+                    }
+
+                    var retryCount = message.RetryCount + 1;
+                    var maxRetries = Math.Clamp(_channel.MaxRetries, 0, 100);
+                    var retryAt = _timeProvider.GetUtcNow().Add(GetRetryDelay(retryCount));
+                    await _reliableMessageStore.ScheduleRetryAsync(
+                        message,
+                        retryCount,
+                        maxRetries,
+                        retryAt,
+                        SanitizeError(attempt.Result.ErrorMessage ?? "Delivery failed"),
                         _shutdown.Token);
-                    continue;
                 }
-
-                var retryCount = message.RetryCount + 1;
-                var maxRetries = Math.Clamp(_channel.MaxRetries, 0, 100);
-                var retryAt = _timeProvider.GetUtcNow().Add(GetRetryDelay(retryCount));
-                await _reliableMessageStore.ScheduleRetryAsync(
-                    message.MessageId,
-                    retryCount,
-                    maxRetries,
-                    retryAt,
-                    SanitizeError(attempt.Result.ErrorMessage ?? "Delivery failed"),
-                    _shutdown.Token);
+                finally
+                {
+                    _sendConcurrencyLimiter.Release();
+                }
             }
             catch (OperationCanceledException) when (_shutdown.IsCancellationRequested)
             {
@@ -378,14 +463,14 @@ internal sealed class ChannelSendRuntime
         }
     }
 
-    private async Task<(DateTimeOffset StartedAt, SendResult Result)> SendReliablePackageAsync(SendPackage package)
+    private async Task<(DateTimeOffset StartedAt, SendResult Result)> SendReliablePackageAsync(SendPackage package, CancellationToken shutdownToken)
     {
-        await _sendConcurrencyLimiter.WaitAsync();
         var startedAt = _timeProvider.GetUtcNow();
         try
         {
             using var timeout = new CancellationTokenSource(TimeSpan.FromMilliseconds(_sendTimeoutMs), _timeProvider);
-            var result = await _strategy.SendAsync(package, timeout.Token);
+            using var linked = CancellationTokenSource.CreateLinkedTokenSource(shutdownToken, timeout.Token);
+            var result = await _strategy.SendAsync(package, linked.Token);
             if (!result.IsSuccess)
                 _logger.LogWarning("可靠消息发送失败，通道 [{ChannelName}]：{Error}", _channelName, result.ErrorMessage);
 
@@ -400,10 +485,6 @@ internal sealed class ChannelSendRuntime
         {
             _logger.LogError(exception, "可靠消息发送异常，通道 [{ChannelName}]", _channelName);
             return (startedAt, SendResult.Failure(exception.Message));
-        }
-        finally
-        {
-            _sendConcurrencyLimiter.Release();
         }
     }
 

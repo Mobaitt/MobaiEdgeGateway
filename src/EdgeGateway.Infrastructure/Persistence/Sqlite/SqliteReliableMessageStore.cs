@@ -39,6 +39,7 @@ public sealed class SqliteReliableMessageStore : IReliableMessageStore
                 "MessageId" TEXT NOT NULL PRIMARY KEY,
                 "ChannelId" INTEGER NOT NULL,
                 "ChannelVersion" TEXT NOT NULL,
+                "ChannelGeneration" INTEGER NOT NULL DEFAULT 1,
                 "Payload" TEXT NOT NULL,
                 "PayloadBytes" INTEGER NOT NULL,
                 "Status" TEXT NOT NULL,
@@ -46,17 +47,98 @@ public sealed class SqliteReliableMessageStore : IReliableMessageStore
                 "CreatedAt" TEXT NOT NULL,
                 "ExpiresAt" TEXT NOT NULL,
                 "LeaseUntil" TEXT NULL,
+                "LeaseToken" TEXT NULL,
                 "NextRetryAt" TEXT NULL,
                 "AcknowledgedAt" TEXT NULL,
                 "LastError" TEXT NULL
             );
-            CREATE INDEX IF NOT EXISTS "IX_ReliableMessages_Schedule"
-                ON "ReliableMessages" ("ChannelId", "Status", "NextRetryAt", "CreatedAt");
             CREATE INDEX IF NOT EXISTS "IX_ReliableMessages_Lease"
                 ON "ReliableMessages" ("Status", "LeaseUntil");
             CREATE INDEX IF NOT EXISTS "IX_ReliableMessages_Expiry"
                 ON "ReliableMessages" ("Status", "ExpiresAt");
+            CREATE TABLE IF NOT EXISTS "ReliableChannelState" (
+                "ChannelId" INTEGER NOT NULL PRIMARY KEY,
+                "ChannelVersion" TEXT NOT NULL,
+                "Generation" INTEGER NOT NULL
+            );
             """, cancellationToken);
+        await EnsureColumnAsync(connection, "ReliableMessages", "ChannelGeneration", "INTEGER NOT NULL DEFAULT 1", cancellationToken);
+        await EnsureColumnAsync(connection, "ReliableMessages", "LeaseToken", "TEXT NULL", cancellationToken);
+        await ExecuteAsync(connection, null,
+            "DROP INDEX IF EXISTS \"IX_ReliableMessages_Schedule\"; CREATE INDEX \"IX_ReliableMessages_Schedule\" ON \"ReliableMessages\" (\"ChannelId\", \"ChannelGeneration\", \"ChannelVersion\", \"Status\", \"NextRetryAt\", \"CreatedAt\");",
+            cancellationToken);
+    }
+
+    public async Task<long> ActivateChannelGenerationAsync(int channelId, string channelVersion, CancellationToken cancellationToken = default)
+    {
+        await _writeLock.WaitAsync(cancellationToken);
+        try
+        {
+            await using var connection = await OpenConnectionAsync(cancellationToken);
+            await using var transaction = connection.BeginTransaction();
+            long generation;
+            var transitioned = false;
+            string? currentVersion = null;
+            await using (var select = connection.CreateCommand())
+            {
+                select.Transaction = transaction;
+                select.CommandText = "SELECT \"ChannelVersion\", \"Generation\" FROM \"ReliableChannelState\" WHERE \"ChannelId\" = $channelId";
+                select.Parameters.AddWithValue("$channelId", channelId);
+                await using var reader = await select.ExecuteReaderAsync(cancellationToken);
+                if (await reader.ReadAsync(cancellationToken))
+                {
+                    currentVersion = reader.GetString(0);
+                    generation = reader.GetInt64(1);
+                }
+                else
+                {
+                    generation = 1;
+                }
+            }
+
+            if (currentVersion is null)
+            {
+                await using var insert = connection.CreateCommand();
+                insert.Transaction = transaction;
+                insert.CommandText = "INSERT INTO \"ReliableChannelState\" (\"ChannelId\", \"ChannelVersion\", \"Generation\") VALUES ($channelId, $version, $generation)";
+                insert.Parameters.AddWithValue("$channelId", channelId);
+                insert.Parameters.AddWithValue("$version", channelVersion);
+                insert.Parameters.AddWithValue("$generation", generation);
+                await insert.ExecuteNonQueryAsync(cancellationToken);
+            }
+            else if (!string.Equals(currentVersion, channelVersion, StringComparison.Ordinal))
+            {
+                generation = checked(generation + 1);
+                transitioned = true;
+                await using var update = connection.CreateCommand();
+                update.Transaction = transaction;
+                update.CommandText = "UPDATE \"ReliableChannelState\" SET \"ChannelVersion\" = $version, \"Generation\" = $generation WHERE \"ChannelId\" = $channelId";
+                update.Parameters.AddWithValue("$channelId", channelId);
+                update.Parameters.AddWithValue("$version", channelVersion);
+                update.Parameters.AddWithValue("$generation", generation);
+                await update.ExecuteNonQueryAsync(cancellationToken);
+            }
+
+            // 新代际不接管旧目标的负载；旧消息留在可审计终态，禁止自动跨目标重放。
+            await using (var quarantine = connection.CreateCommand())
+            {
+                quarantine.Transaction = transaction;
+                quarantine.CommandText =
+                    "UPDATE \"ReliableMessages\" SET \"Status\" = 'DeadLetter', \"LeaseUntil\" = NULL, \"LeaseToken\" = NULL, \"NextRetryAt\" = NULL, \"LastError\" = 'Channel configuration generation superseded; manual review required' WHERE \"ChannelId\" = $channelId AND (\"ChannelGeneration\" <> $generation OR \"ChannelVersion\" <> $version) AND \"Status\" NOT IN ('Acknowledged', 'DeadLetter', 'Expired')";
+                quarantine.Parameters.AddWithValue("$channelId", channelId);
+                quarantine.Parameters.AddWithValue("$generation", generation);
+                quarantine.Parameters.AddWithValue("$version", channelVersion);
+                var terminalized = await quarantine.ExecuteNonQueryAsync(cancellationToken);
+                if (terminalized > 0)
+                    GatewayInstrumentation.RecordDeliveryTerminal(terminalized);
+            }
+
+            await transaction.CommitAsync(cancellationToken);
+            if (transitioned)
+                GatewayInstrumentation.RecordChannelGenerationTransition();
+            return generation;
+        }
+        finally { _writeLock.Release(); }
     }
 
     public async Task<bool> EnqueueAsync(
@@ -77,14 +159,15 @@ public sealed class SqliteReliableMessageStore : IReliableMessageStore
             await using (var existingCommand = connection.CreateCommand())
             {
                 existingCommand.Transaction = transaction;
-                existingCommand.CommandText = "SELECT \"ChannelId\", \"ChannelVersion\", \"Payload\" FROM \"ReliableMessages\" WHERE \"MessageId\" = $messageId";
+                existingCommand.CommandText = "SELECT \"ChannelId\", \"ChannelVersion\", \"ChannelGeneration\", \"Payload\" FROM \"ReliableMessages\" WHERE \"MessageId\" = $messageId";
                 existingCommand.Parameters.AddWithValue("$messageId", message.MessageId);
                 await using var existingReader = await existingCommand.ExecuteReaderAsync(cancellationToken);
                 if (await existingReader.ReadAsync(cancellationToken))
                 {
                     var matches = existingReader.GetInt32(0) == message.ChannelId &&
                                   string.Equals(existingReader.GetString(1), message.ChannelVersion, StringComparison.Ordinal) &&
-                                  string.Equals(existingReader.GetString(2), message.Payload, StringComparison.Ordinal);
+                                  existingReader.GetInt64(2) == message.ChannelGeneration &&
+                                  string.Equals(existingReader.GetString(3), message.Payload, StringComparison.Ordinal);
                     await existingReader.DisposeAsync();
                     if (!matches)
                         throw new InvalidOperationException($"可靠消息 ID {message.MessageId} 已被不同通道配置或负载占用。");
@@ -113,12 +196,13 @@ public sealed class SqliteReliableMessageStore : IReliableMessageStore
             command.CommandText =
                 """
                 INSERT INTO "ReliableMessages"
-                    ("MessageId", "ChannelId", "ChannelVersion", "Payload", "PayloadBytes", "Status", "RetryCount", "CreatedAt", "ExpiresAt", "NextRetryAt")
-                VALUES ($messageId, $channelId, $channelVersion, $payload, $payloadBytes, 'Pending', 0, $createdAt, $expiresAt, $createdAt);
+                    ("MessageId", "ChannelId", "ChannelVersion", "ChannelGeneration", "Payload", "PayloadBytes", "Status", "RetryCount", "CreatedAt", "ExpiresAt", "NextRetryAt")
+                VALUES ($messageId, $channelId, $channelVersion, $channelGeneration, $payload, $payloadBytes, 'Pending', 0, $createdAt, $expiresAt, $createdAt);
                 """;
             command.Parameters.AddWithValue("$messageId", message.MessageId);
             command.Parameters.AddWithValue("$channelId", message.ChannelId);
             command.Parameters.AddWithValue("$channelVersion", message.ChannelVersion);
+            command.Parameters.AddWithValue("$channelGeneration", message.ChannelGeneration);
             command.Parameters.AddWithValue("$payload", message.Payload);
             command.Parameters.AddWithValue("$payloadBytes", payloadBytes);
             command.Parameters.AddWithValue("$createdAt", Format(message.CreatedAt));
@@ -139,16 +223,37 @@ public sealed class SqliteReliableMessageStore : IReliableMessageStore
         DateTimeOffset leaseUntil,
         int maxRetries,
         CancellationToken cancellationToken = default)
+        => await ClaimNextCoreAsync(channelId, null, null, now, leaseUntil, maxRetries, cancellationToken);
+
+    public Task<ReliableQueueMessage?> ClaimNextAsync(
+        int channelId,
+        string channelVersion,
+        long channelGeneration,
+        DateTimeOffset now,
+        DateTimeOffset leaseUntil,
+        int maxRetries,
+        CancellationToken cancellationToken = default) =>
+        ClaimNextCoreAsync(channelId, channelVersion, channelGeneration, now, leaseUntil, maxRetries, cancellationToken);
+
+    private async Task<ReliableQueueMessage?> ClaimNextCoreAsync(
+        int channelId,
+        string? channelVersion,
+        long? channelGeneration,
+        DateTimeOffset now,
+        DateTimeOffset leaseUntil,
+        int maxRetries,
+        CancellationToken cancellationToken)
     {
         await _writeLock.WaitAsync(cancellationToken);
         try
         {
             await using var connection = await OpenConnectionAsync(cancellationToken);
             await using var transaction = connection.BeginTransaction();
-            await RecoverExpiredLeasesAsync(connection, transaction, channelId, now, maxRetries, cancellationToken);
-            await ExpireDueMessagesAsync(connection, transaction, channelId, now, cancellationToken);
+            await RecoverExpiredLeasesAsync(connection, transaction, channelId, channelGeneration, now, maxRetries, cancellationToken);
+            await ExpireDueMessagesAsync(connection, transaction, channelId, now, cancellationToken, channelGeneration);
 
             string? messageId;
+            var leaseToken = Guid.NewGuid().ToString("N");
             await using (var select = connection.CreateCommand())
             {
                 select.Transaction = transaction;
@@ -159,11 +264,15 @@ public sealed class SqliteReliableMessageStore : IReliableMessageStore
                       AND "Status" IN ('Pending', 'Retry')
                       AND "NextRetryAt" <= $now
                       AND "ExpiresAt" > $now
+                      AND ($channelVersion IS NULL OR "ChannelVersion" = $channelVersion)
+                      AND ($channelGeneration IS NULL OR "ChannelGeneration" = $channelGeneration)
                     ORDER BY "CreatedAt", "MessageId"
                     LIMIT 1;
                     """;
                 select.Parameters.AddWithValue("$channelId", channelId);
                 select.Parameters.AddWithValue("$now", Format(now));
+                select.Parameters.AddWithValue("$channelVersion", (object?)channelVersion ?? DBNull.Value);
+                select.Parameters.AddWithValue("$channelGeneration", (object?)channelGeneration ?? DBNull.Value);
                 messageId = await select.ExecuteScalarAsync(cancellationToken) as string;
             }
 
@@ -179,11 +288,16 @@ public sealed class SqliteReliableMessageStore : IReliableMessageStore
                 claim.CommandText =
                     """
                     UPDATE "ReliableMessages"
-                    SET "Status" = 'Sending', "LeaseUntil" = $leaseUntil, "NextRetryAt" = NULL
-                    WHERE "MessageId" = $messageId AND "Status" IN ('Pending', 'Retry');
+                    SET "Status" = 'Sending', "LeaseUntil" = $leaseUntil, "LeaseToken" = $leaseToken, "NextRetryAt" = NULL
+                    WHERE "MessageId" = $messageId AND "Status" IN ('Pending', 'Retry')
+                      AND ($channelVersion IS NULL OR "ChannelVersion" = $channelVersion)
+                      AND ($channelGeneration IS NULL OR "ChannelGeneration" = $channelGeneration);
                     """;
                 claim.Parameters.AddWithValue("$leaseUntil", Format(leaseUntil));
                 claim.Parameters.AddWithValue("$messageId", messageId);
+                claim.Parameters.AddWithValue("$leaseToken", leaseToken);
+                claim.Parameters.AddWithValue("$channelVersion", (object?)channelVersion ?? DBNull.Value);
+                claim.Parameters.AddWithValue("$channelGeneration", (object?)channelGeneration ?? DBNull.Value);
                 if (await claim.ExecuteNonQueryAsync(cancellationToken) != 1)
                 {
                     await transaction.CommitAsync(cancellationToken);
@@ -196,7 +310,7 @@ public sealed class SqliteReliableMessageStore : IReliableMessageStore
             {
                 read.Transaction = transaction;
                 read.CommandText =
-                    "SELECT \"ChannelId\", \"ChannelVersion\", \"Payload\", \"RetryCount\", \"CreatedAt\", \"ExpiresAt\" FROM \"ReliableMessages\" WHERE \"MessageId\" = $messageId";
+                    "SELECT \"ChannelId\", \"ChannelVersion\", \"ChannelGeneration\", \"Payload\", \"RetryCount\", \"CreatedAt\", \"ExpiresAt\" FROM \"ReliableMessages\" WHERE \"MessageId\" = $messageId";
                 read.Parameters.AddWithValue("$messageId", messageId);
                 await using var reader = await read.ExecuteReaderAsync(cancellationToken);
                 await reader.ReadAsync(cancellationToken);
@@ -205,11 +319,13 @@ public sealed class SqliteReliableMessageStore : IReliableMessageStore
                     MessageId = messageId,
                     ChannelId = reader.GetInt32(0),
                     ChannelVersion = reader.GetString(1),
-                    Payload = reader.GetString(2),
-                    RetryCount = reader.GetInt32(3),
-                    CreatedAt = Parse(reader.GetString(4)),
-                    ExpiresAt = Parse(reader.GetString(5)),
+                    ChannelGeneration = reader.GetInt64(2),
+                    Payload = reader.GetString(3),
+                    RetryCount = reader.GetInt32(4),
+                    CreatedAt = Parse(reader.GetString(5)),
+                    ExpiresAt = Parse(reader.GetString(6)),
                     LeaseUntil = leaseUntil,
+                    LeaseToken = leaseToken,
                     Status = "Sending"
                 };
             }
@@ -225,15 +341,41 @@ public sealed class SqliteReliableMessageStore : IReliableMessageStore
 
     public Task MarkAcknowledgedAsync(string messageId, DateTimeOffset acknowledgedAt, CancellationToken cancellationToken = default) =>
         ExecuteWriteAndRecordAsync(
-            "UPDATE \"ReliableMessages\" SET \"Status\" = 'Acknowledged', \"AcknowledgedAt\" = $now, \"LeaseUntil\" = NULL, \"LastError\" = NULL WHERE \"MessageId\" = $messageId AND \"Status\" = 'Sending'",
+            "UPDATE \"ReliableMessages\" SET \"Status\" = 'Acknowledged', \"AcknowledgedAt\" = $now, \"LeaseUntil\" = NULL, \"LeaseToken\" = NULL, \"LastError\" = NULL WHERE \"MessageId\" = $messageId AND \"Status\" = 'Sending'",
             command => { command.Parameters.AddWithValue("$now", Format(acknowledgedAt)); command.Parameters.AddWithValue("$messageId", messageId); },
+            _ => GatewayInstrumentation.RecordDeliveryAcknowledged(),
+            cancellationToken);
+
+    public Task<bool> MarkAcknowledgedAsync(ReliableQueueMessage message, DateTimeOffset acknowledgedAt, CancellationToken cancellationToken = default) =>
+        ExecuteLeaseWriteAsync(
+            "UPDATE \"ReliableMessages\" SET \"Status\" = 'Acknowledged', \"AcknowledgedAt\" = $now, \"LeaseUntil\" = NULL, \"LeaseToken\" = NULL, \"LastError\" = NULL WHERE \"MessageId\" = $messageId AND \"ChannelGeneration\" = $generation AND \"LeaseToken\" = $leaseToken AND \"Status\" = 'Sending'",
+            command =>
+            {
+                command.Parameters.AddWithValue("$now", Format(acknowledgedAt));
+                command.Parameters.AddWithValue("$messageId", message.MessageId);
+                command.Parameters.AddWithValue("$generation", message.ChannelGeneration);
+                command.Parameters.AddWithValue("$leaseToken", (object?)message.LeaseToken ?? DBNull.Value);
+            },
             _ => GatewayInstrumentation.RecordDeliveryAcknowledged(),
             cancellationToken);
 
     public Task MarkExpiredAsync(string messageId, string reason, CancellationToken cancellationToken = default) =>
         ExecuteWriteAndRecordAsync(
-            "UPDATE \"ReliableMessages\" SET \"Status\" = 'Expired', \"LeaseUntil\" = NULL, \"NextRetryAt\" = NULL, \"LastError\" = $reason WHERE \"MessageId\" = $messageId AND \"Status\" NOT IN ('Acknowledged', 'DeadLetter', 'Expired')",
+            "UPDATE \"ReliableMessages\" SET \"Status\" = 'Expired', \"LeaseUntil\" = NULL, \"LeaseToken\" = NULL, \"NextRetryAt\" = NULL, \"LastError\" = $reason WHERE \"MessageId\" = $messageId AND \"Status\" NOT IN ('Acknowledged', 'DeadLetter', 'Expired')",
             command => { command.Parameters.AddWithValue("$reason", LimitError(reason)); command.Parameters.AddWithValue("$messageId", messageId); },
+            count => GatewayInstrumentation.RecordDeliveryTerminal(count),
+            cancellationToken);
+
+    public Task<bool> MarkExpiredAsync(ReliableQueueMessage message, string reason, CancellationToken cancellationToken = default) =>
+        ExecuteLeaseWriteAsync(
+            "UPDATE \"ReliableMessages\" SET \"Status\" = 'Expired', \"LeaseUntil\" = NULL, \"LeaseToken\" = NULL, \"NextRetryAt\" = NULL, \"LastError\" = $reason WHERE \"MessageId\" = $messageId AND \"ChannelGeneration\" = $generation AND \"LeaseToken\" = $leaseToken AND \"Status\" = 'Sending'",
+            command =>
+            {
+                command.Parameters.AddWithValue("$reason", LimitError(reason));
+                command.Parameters.AddWithValue("$messageId", message.MessageId);
+                command.Parameters.AddWithValue("$generation", message.ChannelGeneration);
+                command.Parameters.AddWithValue("$leaseToken", (object?)message.LeaseToken ?? DBNull.Value);
+            },
             count => GatewayInstrumentation.RecordDeliveryTerminal(count),
             cancellationToken);
 
@@ -251,6 +393,7 @@ public sealed class SqliteReliableMessageStore : IReliableMessageStore
                 "Status" = CASE WHEN $retryCount > $maxRetries THEN 'DeadLetter' ELSE 'Retry' END,
                 "NextRetryAt" = CASE WHEN $retryCount > $maxRetries THEN NULL ELSE $nextRetryAt END,
                 "LeaseUntil" = NULL,
+                "LeaseToken" = NULL,
                 "LastError" = $error
             WHERE "MessageId" = $messageId AND "Status" = 'Sending';
             """,
@@ -267,9 +410,43 @@ public sealed class SqliteReliableMessageStore : IReliableMessageStore
                 : _ => GatewayInstrumentation.RecordDeliveryRetry(),
             cancellationToken);
 
+    public Task<bool> ScheduleRetryAsync(
+        ReliableQueueMessage message,
+        int retryCount,
+        int maxRetries,
+        DateTimeOffset nextRetryAt,
+        string error,
+        CancellationToken cancellationToken = default) =>
+        ExecuteLeaseWriteAsync(
+            """
+            UPDATE "ReliableMessages"
+            SET "RetryCount" = $retryCount,
+                "Status" = CASE WHEN $retryCount > $maxRetries THEN 'DeadLetter' ELSE 'Retry' END,
+                "NextRetryAt" = CASE WHEN $retryCount > $maxRetries THEN NULL ELSE $nextRetryAt END,
+                "LeaseUntil" = NULL,
+                "LeaseToken" = NULL,
+                "LastError" = $error
+            WHERE "MessageId" = $messageId AND "ChannelGeneration" = $generation
+              AND "LeaseToken" = $leaseToken AND "Status" = 'Sending';
+            """,
+            command =>
+            {
+                command.Parameters.AddWithValue("$retryCount", retryCount);
+                command.Parameters.AddWithValue("$maxRetries", maxRetries);
+                command.Parameters.AddWithValue("$nextRetryAt", Format(nextRetryAt));
+                command.Parameters.AddWithValue("$error", LimitError(error));
+                command.Parameters.AddWithValue("$messageId", message.MessageId);
+                command.Parameters.AddWithValue("$generation", message.ChannelGeneration);
+                command.Parameters.AddWithValue("$leaseToken", (object?)message.LeaseToken ?? DBNull.Value);
+            },
+            retryCount > maxRetries
+                ? count => GatewayInstrumentation.RecordDeliveryTerminal(count)
+                : _ => GatewayInstrumentation.RecordDeliveryRetry(),
+            cancellationToken);
+
     public Task ExpireChannelAsync(int channelId, string reason, CancellationToken cancellationToken = default) =>
         ExecuteWriteAndRecordAsync(
-            "UPDATE \"ReliableMessages\" SET \"Status\" = 'Expired', \"LeaseUntil\" = NULL, \"NextRetryAt\" = NULL, \"LastError\" = $reason WHERE \"ChannelId\" = $channelId AND \"Status\" NOT IN ('Acknowledged', 'DeadLetter', 'Expired')",
+            "UPDATE \"ReliableMessages\" SET \"Status\" = 'Expired', \"LeaseUntil\" = NULL, \"LeaseToken\" = NULL, \"NextRetryAt\" = NULL, \"LastError\" = $reason WHERE \"ChannelId\" = $channelId AND \"Status\" NOT IN ('Acknowledged', 'DeadLetter', 'Expired')",
             command => { command.Parameters.AddWithValue("$reason", LimitError(reason)); command.Parameters.AddWithValue("$channelId", channelId); },
             count => GatewayInstrumentation.RecordDeliveryTerminal(count),
             cancellationToken);
@@ -368,10 +545,28 @@ public sealed class SqliteReliableMessageStore : IReliableMessageStore
             recordTransition(changed);
     }
 
+    private async Task<bool> ExecuteLeaseWriteAsync(
+        string sql,
+        Action<SqliteCommand> configure,
+        Action<int> recordTransition,
+        CancellationToken cancellationToken)
+    {
+        var changed = await ExecuteWriteAsync(sql, configure, cancellationToken).ConfigureAwait(false);
+        if (changed > 0)
+        {
+            recordTransition(changed);
+            return true;
+        }
+
+        GatewayInstrumentation.RecordLeaseConflict();
+        return false;
+    }
+
     private static async Task RecoverExpiredLeasesAsync(
         SqliteConnection connection,
         SqliteTransaction transaction,
         int channelId,
+        long? channelGeneration,
         DateTimeOffset now,
         int maxRetries,
         CancellationToken cancellationToken)
@@ -385,12 +580,15 @@ public sealed class SqliteReliableMessageStore : IReliableMessageStore
                 "Status" = CASE WHEN "RetryCount" + 1 > $maxRetries THEN 'DeadLetter' ELSE 'Retry' END,
                 "NextRetryAt" = CASE WHEN "RetryCount" + 1 > $maxRetries THEN NULL ELSE $now END,
                 "LeaseUntil" = NULL,
+                "LeaseToken" = NULL,
                 "LastError" = 'Delivery lease expired; recovered after worker restart'
-            WHERE "ChannelId" = $channelId AND "Status" = 'Sending' AND "LeaseUntil" <= $now;
+            WHERE "ChannelId" = $channelId AND "Status" = 'Sending' AND "LeaseUntil" <= $now
+              AND ($generation IS NULL OR "ChannelGeneration" = $generation);
             """;
         command.Parameters.AddWithValue("$maxRetries", maxRetries);
         command.Parameters.AddWithValue("$now", Format(now));
         command.Parameters.AddWithValue("$channelId", channelId);
+        command.Parameters.AddWithValue("$generation", (object?)channelGeneration ?? DBNull.Value);
         await command.ExecuteNonQueryAsync(cancellationToken);
     }
 
@@ -399,19 +597,22 @@ public sealed class SqliteReliableMessageStore : IReliableMessageStore
         SqliteTransaction transaction,
         int? channelId,
         DateTimeOffset now,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        long? channelGeneration = null)
     {
         await using var command = connection.CreateCommand();
         command.Transaction = transaction;
         command.CommandText =
             """
             UPDATE "ReliableMessages"
-            SET "Status" = 'Expired', "LeaseUntil" = NULL, "NextRetryAt" = NULL, "LastError" = 'Message TTL expired'
+            SET "Status" = 'Expired', "LeaseUntil" = NULL, "LeaseToken" = NULL, "NextRetryAt" = NULL, "LastError" = 'Message TTL expired'
             WHERE "Status" IN ('Pending', 'Retry', 'Sending') AND "ExpiresAt" <= $now
-              AND ($channelId IS NULL OR "ChannelId" = $channelId);
+              AND ($channelId IS NULL OR "ChannelId" = $channelId)
+              AND ($generation IS NULL OR "ChannelGeneration" = $generation);
             """;
         command.Parameters.AddWithValue("$now", Format(now));
         command.Parameters.AddWithValue("$channelId", channelId.HasValue ? channelId.Value : DBNull.Value);
+        command.Parameters.AddWithValue("$generation", (object?)channelGeneration ?? DBNull.Value);
         await command.ExecuteNonQueryAsync(cancellationToken);
     }
 
@@ -470,6 +671,29 @@ public sealed class SqliteReliableMessageStore : IReliableMessageStore
         command.Transaction = transaction;
         command.CommandText = sql;
         await command.ExecuteNonQueryAsync(cancellationToken);
+    }
+
+    private static async Task EnsureColumnAsync(
+        SqliteConnection connection,
+        string tableName,
+        string columnName,
+        string columnDefinition,
+        CancellationToken cancellationToken)
+    {
+        await using (var command = connection.CreateCommand())
+        {
+            command.CommandText = $"PRAGMA table_info(\"{tableName}\")";
+            await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+            while (await reader.ReadAsync(cancellationToken))
+            {
+                if (string.Equals(reader.GetString(1), columnName, StringComparison.OrdinalIgnoreCase))
+                    return;
+            }
+        }
+
+        await using var alter = connection.CreateCommand();
+        alter.CommandText = $"ALTER TABLE \"{tableName}\" ADD COLUMN \"{columnName}\" {columnDefinition}";
+        await alter.ExecuteNonQueryAsync(cancellationToken);
     }
 
     private static string Format(DateTimeOffset value) => value.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture);

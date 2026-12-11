@@ -236,7 +236,17 @@ public class RuleEngine : IRuleEngine
         return rules;
     }
 
-    public async Task<RuleExecutionResult> ExecuteRulesAsync(CollectedData data, CancellationToken cancellationToken = default)
+    public Task<RuleExecutionResult> ExecuteRulesAsync(CollectedData data, CancellationToken cancellationToken = default) =>
+        ExecuteRulesAsync(data, cancellationToken, static sideEffect =>
+        {
+            sideEffect();
+            return true;
+        });
+
+    public async Task<RuleExecutionResult> ExecuteRulesAsync(
+        CollectedData data,
+        CancellationToken cancellationToken,
+        Func<Action, bool> tryCommitSideEffect)
     {
         await LoadRulesCacheAsync();
 
@@ -320,9 +330,10 @@ public class RuleEngine : IRuleEngine
         }
 
         // 更新最后值（用于变化率校验）
-        _lastValues.AddOrUpdate(data.DataPointId,
+        // 点位历史值会影响变化率规则；只有当前采样版本仍有效时才能更新，避免迟到样本污染后续判定。
+        tryCommitSideEffect(() => _lastValues.AddOrUpdate(data.DataPointId,
             (currentValue, DateTime.UtcNow),
-            (_, _) => (currentValue, DateTime.UtcNow));
+            (_, _) => (currentValue, DateTime.UtcNow)));
 
         return RuleExecutionResult.Ok(currentValue, triggeredRules);
     }
