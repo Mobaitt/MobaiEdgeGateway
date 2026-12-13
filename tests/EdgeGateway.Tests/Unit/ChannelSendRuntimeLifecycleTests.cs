@@ -79,10 +79,14 @@ public sealed class ChannelSendRuntimeLifecycleTests
         using var limiter = new SemaphoreSlim(1, 1);
         var runtime = new ChannelSendRuntime(1, "test", strategy, NullLogger.Instance, 0, 1000, limiter, TimeProvider.System);
 
-        var first = await Assert.ThrowsAsync<InvalidOperationException>(() => runtime.StopAsync(TimeSpan.FromSeconds(2)));
-        var second = await Assert.ThrowsAsync<InvalidOperationException>(() => runtime.StopAsync(TimeSpan.FromSeconds(2)));
+        var first = await runtime.StopAsync(TimeSpan.FromSeconds(2));
+        var second = await runtime.StopAsync(TimeSpan.FromSeconds(2));
 
         Assert.Same(first, second);
+        Assert.True(first.WorkerCompleted);
+        Assert.False(first.ResourcesReleased);
+        Assert.False(first.CanRestart);
+        Assert.IsType<InvalidOperationException>(first.CleanupError);
         Assert.Equal(1, strategy.DisposeCount);
     }
 

@@ -932,8 +932,14 @@ public sealed class DataSendService
 
         try
         {
-            // Keep the runtime registered until its queue is drained and its strategy is disposed.
-            await runtime.StopAsync(stopTimeout ?? TimeSpan.FromSeconds(30));
+            // 仅在旧 Worker 已退出且策略资源确认释放后，才把注册项交给新 Runtime。
+            var result = await runtime.StopAsync(stopTimeout ?? TimeSpan.FromSeconds(30));
+            if (!result.CanRestart)
+                throw new InvalidOperationException(
+                    $"通道 [{channelId}] 仍未满足安全重启条件。",
+                    result.CleanupError ?? result.WorkerError);
+            if (result.WorkerError is not null)
+                _logger.LogWarning(result.WorkerError, "通道 [{ChannelId}] Worker 已异常结束，但资源已释放，允许安全恢复", channelId);
             _runtimes.TryRemove(new KeyValuePair<int, ChannelSendRuntime>(channelId, runtime));
         }
         catch (TimeoutException exception)
@@ -944,9 +950,11 @@ public sealed class DataSendService
                 $"关闭中的通道 Runtime ID={channelId}",
                 async () =>
                 {
-                    var failure = await stopCompletion.ConfigureAwait(false);
-                    if (failure is not null)
-                        throw failure;
+                    var result = await stopCompletion.ConfigureAwait(false);
+                    if (!result.CanRestart)
+                        throw new InvalidOperationException($"通道 [{channelId}] 延迟停止后仍未释放资源。", result.CleanupError ?? result.WorkerError);
+                    if (result.WorkerError is not null)
+                        _logger.LogWarning(result.WorkerError, "通道 [{ChannelId}] 延迟停止后资源已释放，可继续恢复", channelId);
                     _runtimes.TryRemove(new KeyValuePair<int, ChannelSendRuntime>(channelId, runtime));
                 });
             _logger.LogError(exception, "通道 [{ChannelId}] 停止等待超时；后台保留真实 Worker 和 Runtime 所有权，完成后再回收注册项", channelId);
@@ -1003,7 +1011,9 @@ public sealed class DataSendService
         {
             try
             {
-                await runtime.StopAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+                var result = await runtime.StopAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+                if (!result.CanRestart)
+                    return new InvalidOperationException($"未注册通道 Runtime ID={channelId} 仍持有资源。", result.CleanupError ?? result.WorkerError);
                 return null;
             }
             catch (TimeoutException exception)
@@ -1014,9 +1024,9 @@ public sealed class DataSendService
                     $"未注册通道 Runtime ID={channelId}",
                     async () =>
                     {
-                        var failure = await stopCompletion.ConfigureAwait(false);
-                        if (failure is not null)
-                            throw failure;
+                        var result = await stopCompletion.ConfigureAwait(false);
+                        if (!result.CanRestart)
+                            throw new InvalidOperationException($"未注册通道 Runtime ID={channelId} 延迟停止后仍持有资源。", result.CleanupError ?? result.WorkerError);
                     });
                 return exception;
             }

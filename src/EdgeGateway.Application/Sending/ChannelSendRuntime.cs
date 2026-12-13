@@ -13,6 +13,16 @@ using ChannelEntity = EdgeGateway.Domain.Channels.Channel;
 
 namespace EdgeGateway.Application.Sending;
 
+/// <summary>分别记录发送循环与策略清理结果，避免历史 Worker 异常阻止已释放资源安全重启。</summary>
+internal sealed record ChannelStopResult(
+    bool WorkerCompleted,
+    bool ResourcesReleased,
+    Exception? WorkerError,
+    Exception? CleanupError)
+{
+    public bool CanRestart => WorkerCompleted && ResourcesReleased;
+}
+
 /// <summary>
 /// 负责发送通道路由、排队和协议投递相关能力，并保持网关内部接口和领域语义一致。
 /// Owns one channel's bounded queue and sender loop. When the queue is full, the older pending
@@ -40,7 +50,7 @@ internal sealed class ChannelSendRuntime
     private readonly System.Threading.Channels.Channel<SendPackage> _queue;
     private readonly Task _worker;
     private readonly object _stopSync = new();
-    private Task<Exception?>? _stopTask;
+    private Task<ChannelStopResult>? _stopTask;
     private long _droppedSnapshots;
     private long _workerRestartCount;
     private int _workerHealthy;
@@ -129,7 +139,7 @@ internal sealed class ChannelSendRuntime
     }
 
     /// <summary>读取停止任务；尚未开始停止时返回空值。</summary>
-    public Task<Exception?>? StopCompletion
+    public Task<ChannelStopResult>? StopCompletion
     {
         get
         {
@@ -186,17 +196,15 @@ internal sealed class ChannelSendRuntime
     /// <summary>
     /// 停止通道队列消费并等待正在处理的发送任务结束。
     /// </summary>
-    public async Task StopAsync(TimeSpan timeout)
+    public async Task<ChannelStopResult> StopAsync(TimeSpan timeout)
     {
-        Task<Exception?> stopTask;
+        Task<ChannelStopResult> stopTask;
         lock (_stopSync)
             stopTask = _stopTask ??= StopCoreAsync();
 
         try
         {
-            var failure = await stopTask.WaitAsync(timeout).ConfigureAwait(false);
-            if (failure is not null)
-                System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(failure).Throw();
+            return await stopTask.WaitAsync(timeout).ConfigureAwait(false);
         }
         catch (TimeoutException)
         {
@@ -211,17 +219,18 @@ internal sealed class ChannelSendRuntime
     }
 
     /// <summary>返回共享停止核心任务，供 Runtime 管理器追踪超时隔离后的迟到清理。</summary>
-    public Task<Exception?> GetStopCompletionTask()
+    public Task<ChannelStopResult> GetStopCompletionTask()
     {
         lock (_stopSync)
             return _stopTask ?? throw new InvalidOperationException("通道停止任务尚未启动。");
     }
 
-    private async Task<Exception?> StopCoreAsync()
+    private async Task<ChannelStopResult> StopCoreAsync()
     {
         _queue.Writer.TryComplete();
         _shutdown.Cancel();
-        List<Exception>? failures = null;
+        Exception? workerError = null;
+        Exception? cleanupError = null;
         try
         {
             try
@@ -234,7 +243,7 @@ internal sealed class ChannelSendRuntime
             }
             catch (Exception exception)
             {
-                (failures ??= []).Add(exception);
+                workerError = exception;
                 _logger.LogError(exception, "通道 [{ChannelName}] Worker 异常退出；继续执行策略清理", _channelName);
             }
 
@@ -244,16 +253,15 @@ internal sealed class ChannelSendRuntime
             }
             catch (Exception exception)
             {
-                (failures ??= []).Add(exception);
+                cleanupError = exception;
                 _logger.LogError(exception, "通道 [{ChannelName}] 发送策略资源释放失败", _channelName);
             }
 
-            return failures switch
-            {
-                null => null,
-                { Count: 1 } => failures[0],
-                _ => new AggregateException($"通道 [{_channelName}] Worker 停止或资源清理失败。", failures)
-            };
+            return new ChannelStopResult(
+                _worker.IsCompleted,
+                ResourcesReleased,
+                workerError,
+                cleanupError);
         }
         finally
         {
@@ -261,7 +269,7 @@ internal sealed class ChannelSendRuntime
             {
                 if (Interlocked.Exchange(ref _shutdownDisposed, 1) == 0)
                     _shutdown.Dispose();
-                if (failures is null && Interlocked.Exchange(ref _quarantined, 0) != 0)
+                if (ResourcesReleased && Interlocked.Exchange(ref _quarantined, 0) != 0)
                     GatewayInstrumentation.RecordChannelQuarantineRecovered(
                         System.Diagnostics.Stopwatch.GetElapsedTime(Interlocked.Read(ref _quarantineStartedAt)));
             }
