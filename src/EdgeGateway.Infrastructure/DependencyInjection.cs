@@ -62,7 +62,15 @@ public static class DependencyInjection
         {
             var configurationDatabasePath = Path.GetFullPath(configuredConnection.DataSource);
             var reliableQueuePath = Path.Combine(Path.GetDirectoryName(configurationDatabasePath)!, "message-queue.db");
-            services.AddSingleton<IReliableMessageStore>(_ => new SqliteReliableMessageStore(reliableQueuePath));
+            services.AddSingleton<IReliableMessageStore>(provider =>
+            {
+                var queueOptions = provider.GetRequiredService<Microsoft.Extensions.Options.IOptions<GatewayOptions>>().Value.ReliableQueue;
+                return new SqliteReliableMessageStore(
+                    reliableQueuePath,
+                    queueOptions.WriteLockWaitTimeoutMs,
+                    queueOptions.SqliteBusyTimeoutMs,
+                    queueOptions.MinimumFreeSpaceBytes);
+            });
         }
 
         services.AddScoped<IDeviceRepository, DeviceRepository>();

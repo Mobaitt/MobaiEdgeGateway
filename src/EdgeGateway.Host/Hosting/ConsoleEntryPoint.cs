@@ -1,5 +1,6 @@
 // 业务说明：本宿主模块组合应用服务、基础设施和运行时，按托管生命周期启动及停止网关后台任务。
 using EdgeGateway.Infrastructure.Persistence.Sqlite;
+using EdgeGateway.Application.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
@@ -22,9 +23,16 @@ public static class ConsoleEntryPoint
     public static async Task RunAsync(string[] args)
     {
         var host = Microsoft.Extensions.Hosting.Host.CreateDefaultBuilder(args)
-            .ConfigureServices((_, services) =>
+            .ConfigureServices((context, services) =>
             {
-                services.AddEdgeGateway(dbPath: "gateway.db");
+                var configuredTimeout = context.Configuration["GatewayOptions:Shutdown:TotalTimeoutSeconds"];
+                var shutdownTimeoutSeconds = int.TryParse(configuredTimeout, out var parsedTimeout)
+                    ? Math.Clamp(parsedTimeout, 1, 3600)
+                    : 120;
+                services.Configure<HostOptions>(options =>
+                    options.ShutdownTimeout = TimeSpan.FromSeconds(shutdownTimeoutSeconds + 15));
+                services.Configure<GatewayOptions>(context.Configuration.GetSection("GatewayOptions"));
+                services.AddEdgeGateway(dbPath: "gateway.db", configuration: context.Configuration);
                 services.AddHostedService<GatewayWorker>();
             })
             .ConfigureLogging(logging =>

@@ -1,5 +1,6 @@
 // 业务说明：本测试模块围绕Modbus 点位地址、寄存器读写与设备连接验证正常流程、异常处理和生命周期边界，确保问题能以自动化场景稳定复现。
 using System.Collections.Concurrent;
+using EdgeGateway.Application.Abstractions.Collection;
 using EdgeGateway.Domain.Connections;
 using EdgeGateway.Domain.Devices;
 using EdgeGateway.Domain.Modbus;
@@ -29,10 +30,12 @@ public sealed class ModbusConnectionRuntimeTests
         Assert.All(leases, lease => Assert.Same(leases[0].Connection, lease.Connection));
 
         await leases[0].DisposeAsync();
+        Assert.Equal(PhysicalConnectionState.SharedInUse, leases[0].PhysicalConnectionState);
         Assert.Same(leases[1].Connection, leases[2].Connection);
 
         foreach (var lease in leases.Skip(1))
             await lease.DisposeAsync();
+        Assert.Equal(PhysicalConnectionState.Closed, leases[^1].PhysicalConnectionState);
     }
 
     [Fact]
@@ -178,6 +181,7 @@ public sealed class ModbusConnectionRuntimeTests
             .ToArray();
 
         await Assert.ThrowsAsync<TimeoutException>(() => closing.WaitAsync(TimeSpan.FromSeconds(2)));
+        Assert.Equal(PhysicalConnectionState.Quarantined, lease.PhysicalConnectionState);
         foreach (var waitingAcquire in waitingAcquires)
             await Assert.ThrowsAsync<IOException>(() => waitingAcquire.WaitAsync(TimeSpan.FromSeconds(1)));
 
@@ -198,6 +202,7 @@ public sealed class ModbusConnectionRuntimeTests
         }
 
         Assert.NotNull(replacement);
+        Assert.Equal(PhysicalConnectionState.Closed, lease.PhysicalConnectionState);
         await replacement.DisposeAsync();
     }
 

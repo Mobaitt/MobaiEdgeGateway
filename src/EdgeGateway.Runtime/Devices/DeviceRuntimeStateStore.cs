@@ -2,6 +2,8 @@
 using System.Collections.Concurrent;
 
 using EdgeGateway.Application.Devices.Runtime;
+using EdgeGateway.Application.Configuration;
+using Microsoft.Extensions.Options;
 
 namespace EdgeGateway.Runtime.Devices;
 /// <summary>
@@ -11,6 +13,13 @@ namespace EdgeGateway.Runtime.Devices;
 public class DeviceRuntimeStateStore
 {
     private readonly ConcurrentDictionary<int, RuntimeDeviceState> _deviceStates = new();
+    private readonly int _recentProcessingFailureCapacity;
+
+    /// <summary>依据采集配置限制每台设备的最近处理错误摘要数量。</summary>
+    public DeviceRuntimeStateStore(IOptions<GatewayOptions>? options = null)
+    {
+        _recentProcessingFailureCapacity = Math.Clamp(options?.Value.Collection.RecentProcessingFailureCapacity ?? 100, 1, 10000);
+    }
 
     /// <summary>
     /// 读取指定设备当前运行状态的只读快照。
@@ -38,7 +47,7 @@ public class DeviceRuntimeStateStore
     {
         return _deviceStates.AddOrUpdate(
             deviceId,
-            _ => RuntimeDeviceState.Create(deviceId, deviceName),
+            _ => RuntimeDeviceState.Create(deviceId, deviceName, _recentProcessingFailureCapacity),
             (_, existing) =>
             {
                 existing.DeviceName = deviceName;

@@ -17,6 +17,7 @@ using EdgeGateway.Runtime.Diagnostics;
 using EdgeGateway.Runtime.Devices;
 using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.Text.RegularExpressions;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
@@ -36,11 +37,12 @@ public class DataCollectionService : IDataCollectionRuntime
     private readonly DeviceRuntimeStateStore _runtimeStateStore;
     private readonly ILogger<DataCollectionService> _logger;
     private readonly GatewayOptions _options;
-    private readonly RawDataBus _rawDataBus = new();
+    private readonly RawDataBus _rawDataBus;
     private readonly TimeProvider _time;
     private DateTime UtcNow => _time.GetUtcNow().UtcDateTime;
 
     private readonly ConcurrentDictionary<int, DeviceRuntime> _deviceTasks = new();
+    private readonly ConcurrentDictionary<int, long> _processingFailureLogCounts = new();
     private readonly AsyncKeyedLock<int> _deviceLifecycleLocks = new();
     // 点位配置可以在采集任务运行期间热替换，不需要重建设备连接。
     private readonly ConcurrentDictionary<int, DeviceDataPointConfiguration> _deviceDataPoints = new();
@@ -50,6 +52,8 @@ public class DataCollectionService : IDataCollectionRuntime
     private readonly SemaphoreSlim _aggregatorStopLock = new(1, 1);
     private TaskCompletionSource _controlWritesDrained = CompletedControlWrites();
     private int _activeControlWrites;
+    private readonly Dictionary<int, int> _controlWritesByDevice = [];
+    private readonly Dictionary<int, TaskCompletionSource> _deviceControlWritesDrained = [];
     private long _nextSessionVersion;
     private long _nextSampleSequence;
     private int _isStopping;
@@ -78,6 +82,10 @@ public class DataCollectionService : IDataCollectionRuntime
         _logger = logger;
         _options = options.Value;
         _time = timeProvider ?? TimeProvider.System;
+
+        _rawDataBus = new RawDataBus(
+            _options.Collection.RecentProcessingFailureCapacity,
+            _options.Collection.ProcessingFailureMessageLimit);
 
         _aggregateWindowMs = _options.Collection.AggregateWindowMs;
         _dataExpiration = TimeSpan.FromSeconds(_options.Collection.DataExpirationSeconds);
@@ -232,15 +240,36 @@ public class DataCollectionService : IDataCollectionRuntime
     }
 
     /// <summary>
-    /// 按设备和点位标识覆盖运行时值，供受控测试或模拟场景使用。
+    /// 为一个点位控制流程持有设备级关闭许可，直到写入及回读全部结束。
     /// </summary>
-    public Task OverrideDataPointValueAsync(DataPoint dataPoint, object? value, string deviceCode, DataQuality? quality = null)
+    public IDisposable BeginControlOperation(int deviceId)
     {
-        DeviceRuntime? runtime;
-        long configurationVersion;
         lock (_shutdownSync)
         {
             if (_isStopping != 0)
+                throw new InvalidOperationException("网关正在关闭，已拒绝新的点位控制命令。");
+            EnterControlWriteLocked(deviceId);
+            return new ControlOperationLease(this, deviceId);
+        }
+    }
+
+    /// <summary>按设备和点位覆盖运行时值；受理中的控制可在关闭屏障建立后提交最终回读。</summary>
+    public Task OverrideDataPointValueAsync(
+        DataPoint dataPoint,
+        object? value,
+        string deviceCode,
+        DataQuality? quality = null,
+        IDisposable? controlOperation = null)
+    {
+        DeviceRuntime? runtime;
+        long configurationVersion;
+        var controlLease = controlOperation as ControlOperationLease;
+        var ownsAdmission = controlOperation is null;
+        lock (_shutdownSync)
+        {
+            if (controlOperation is not null && (controlLease is null || !controlLease.IsOwnedBy(this, dataPoint.DeviceId)))
+                throw new InvalidOperationException("点位控制回读使用了无效或不匹配的设备控制许可。");
+            if (_isStopping != 0 && controlLease is null)
                 throw new InvalidOperationException("网关正在关闭，已拒绝新的点位控制回读。");
 
             configurationVersion = GetDeviceDataPointConfiguration(dataPoint.DeviceId).Version;
@@ -248,8 +277,8 @@ public class DataCollectionService : IDataCollectionRuntime
             if (runtime?.IsStopping == true)
                 throw new InvalidOperationException("设备采集会话正在停止，无法提交点位控制回读。");
 
-            if (_activeControlWrites++ == 0)
-                _controlWritesDrained = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            if (ownsAdmission)
+                EnterControlWriteLocked(dataPoint.DeviceId);
         }
 
         var collectedData = new CollectedData
@@ -265,10 +294,10 @@ public class DataCollectionService : IDataCollectionRuntime
             Timestamp = UtcNow
         };
 
-        return CompleteControlWriteAsync(collectedData, runtime, configurationVersion);
+        return CompleteControlWriteAsync(collectedData, runtime, configurationVersion, ownsAdmission ? dataPoint.DeviceId : null);
     }
 
-    private async Task CompleteControlWriteAsync(CollectedData collectedData, DeviceRuntime? runtime, long configurationVersion)
+    private async Task CompleteControlWriteAsync(CollectedData collectedData, DeviceRuntime? runtime, long configurationVersion, int? admittedDeviceId)
     {
         try
         {
@@ -291,10 +320,68 @@ public class DataCollectionService : IDataCollectionRuntime
         {
             lock (_shutdownSync)
             {
-                if (--_activeControlWrites == 0)
-                    _controlWritesDrained.TrySetResult();
+                if (admittedDeviceId.HasValue)
+                    ExitControlWriteLocked(admittedDeviceId.Value);
             }
         }
+    }
+
+    private void EnterControlWriteLocked(int deviceId)
+    {
+        if (_activeControlWrites++ == 0)
+            _controlWritesDrained = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        if (!_controlWritesByDevice.TryGetValue(deviceId, out var count))
+        {
+            _controlWritesByDevice.Add(deviceId, 1);
+            _deviceControlWritesDrained[deviceId] = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        }
+        else
+        {
+            _controlWritesByDevice[deviceId] = count + 1;
+        }
+    }
+
+    private void ExitControlWriteLocked(int deviceId)
+    {
+        if (_activeControlWrites <= 0 || !_controlWritesByDevice.TryGetValue(deviceId, out var deviceCount) || deviceCount <= 0)
+            throw new InvalidOperationException("设备控制许可计数不平衡。");
+        if (--_activeControlWrites == 0)
+            _controlWritesDrained.TrySetResult();
+        if (deviceCount == 1)
+        {
+            _controlWritesByDevice.Remove(deviceId);
+            if (_deviceControlWritesDrained.Remove(deviceId, out var drained))
+                drained.TrySetResult();
+        }
+        else
+        {
+            _controlWritesByDevice[deviceId] = deviceCount - 1;
+        }
+    }
+
+    private void ReleaseControlOperation(int deviceId)
+    {
+        lock (_shutdownSync)
+            ExitControlWriteLocked(deviceId);
+    }
+
+    private static string SanitizeShutdownFailure(string stage, Exception exception)
+    {
+        var message = Regex.Replace(exception.Message,
+            "(?i)(password|token|authorization|secret|api[-_ ]?key)(\\s*[:=]\\s*)(?:bearer\\s+)?[^&\\s,;]+",
+            "$1$2[已脱敏]");
+        var summary = $"{stage}: {exception.GetType().Name}: {message}";
+        return summary.Length <= 512 ? summary : summary[..512];
+    }
+
+    private sealed class ControlOperationLease(DataCollectionService owner, int deviceId) : IDisposable
+    {
+        private DataCollectionService? _owner = owner;
+
+        public bool IsOwnedBy(DataCollectionService candidate, int targetDeviceId) =>
+            ReferenceEquals(Volatile.Read(ref _owner), candidate) && deviceId == targetDeviceId;
+
+        public void Dispose() => Interlocked.Exchange(ref _owner, null)?.ReleaseControlOperation(deviceId);
     }
 
     /// <summary>
@@ -428,7 +515,15 @@ public class DataCollectionService : IDataCollectionRuntime
                     envelope.Version,
                     runtime: runtime,
                     configurationVersion: envelope.Version.ConfigurationVersion,
-                    cancellationToken: envelope.CancellationToken);
+                    cancellationToken: envelope.CancellationToken,
+                    reportProcessingFailure: exception =>
+                    {
+                        envelope.ReportProcessingFailure(exception);
+                        if (runtime.RawDataChannel.LastFailure is { } failure)
+                            state.RecordProcessingFailure(failure);
+                    });
+                if (!envelope.HasProcessingFailure)
+                    state.MarkProcessingSuccess();
             });
             _deviceTasks[device.Id] = runtime;
         }
@@ -727,26 +822,42 @@ public class DataCollectionService : IDataCollectionRuntime
             }
             finally
             {
+                var cleanupFailures = new List<(string Stage, Exception Error)>();
+                var processingDrained = false;
                 try
                 {
                     await runtime.RawDataChannel.CompleteAsync(cancelPendingProcessing: !runtime.PreserveAcceptedSamples);
+                    processingDrained = true;
                 }
                 catch (Exception ex)
                 {
                     runtime.ProcessingFailure = ex;
+                    cleanupFailures.Add(("原始数据排空", ex));
                     _logger.LogWarning(ex, "设备 [{DeviceName}] 原始数据队列关闭失败", device.Name);
                 }
 
-                state.MarkDisconnected();
+                var sessionReleased = strategy == null;
+                var physicalConnectionState = strategy == null
+                    ? PhysicalConnectionState.NotOwned
+                    : PhysicalConnectionState.Unknown;
+                var strategyReleaseFailed = false;
                 if (strategy != null)
                 {
                     try
                     {
                         await strategy.DisconnectAsync();
+                        sessionReleased = true;
                     }
                     catch (Exception ex)
                     {
+                        cleanupFailures.Add(("设备会话断开", ex));
                         _logger.LogWarning(ex, "设备 [{DeviceName}] 最终断开连接失败", device.Name);
+                    }
+                    finally
+                    {
+                        physicalConnectionState = strategy is IPhysicalConnectionStateProvider connectionStateProvider
+                            ? connectionStateProvider.PhysicalConnectionState
+                            : sessionReleased ? PhysicalConnectionState.Unknown : PhysicalConnectionState.Quarantined;
                     }
 
                     try
@@ -755,16 +866,44 @@ public class DataCollectionService : IDataCollectionRuntime
                     }
                     catch (Exception ex)
                     {
+                        strategyReleaseFailed = true;
+                        cleanupFailures.Add(("采集策略释放", ex));
                         _logger.LogWarning(ex, "设备 [{DeviceName}] 采集策略释放失败", device.Name);
                     }
                 }
-                _logger.LogInformation("设备 [{DeviceName}] 连接已断开", device.Name);
 
-                if (_deviceTasks.TryGetValue(device.Id, out var current) && ReferenceEquals(current, runtime))
+                runtime.ProcessingDrained = processingDrained;
+                runtime.SessionReleased = sessionReleased;
+                runtime.PhysicalConnectionState = physicalConnectionState;
+                runtime.CleanupFailure = cleanupFailures.Count == 0
+                    ? null
+                    : new AggregateException($"设备 [{device.Name}] 关闭阶段未能全部完成", cleanupFailures.Select(item => item.Error));
+                runtime.ResourceReleaseFailed = !sessionReleased || strategyReleaseFailed ||
+                                                physicalConnectionState == PhysicalConnectionState.Quarantined;
+
+                state.MarkDisconnected();
+                state.SetShutdownResult(
+                    collectionStopped: true,
+                    processingDrained,
+                    sessionReleased,
+                    physicalConnectionState,
+                    cleanupFailures.Select(item => SanitizeShutdownFailure(item.Stage, item.Error)).ToArray());
+
+                if (runtime.ResourceReleaseFailed)
+                    _logger.LogError(runtime.CleanupFailure, "设备 [{DeviceName}] 采集已结束，但会话释放失败；连接状态={PhysicalConnectionState}", device.Name, physicalConnectionState);
+                else if (physicalConnectionState == PhysicalConnectionState.SharedInUse)
+                    _logger.LogInformation("设备 [{DeviceName}] 的逻辑会话已释放；物理连接仍由其他设备共享", device.Name);
+                else
+                    _logger.LogInformation("设备 [{DeviceName}] 采集已停止，处理排空={ProcessingDrained}，会话释放={SessionReleased}，物理连接={PhysicalConnectionState}",
+                        device.Name, processingDrained, sessionReleased, physicalConnectionState);
+
+                if (!runtime.ResourceReleaseFailed &&
+                    _deviceTasks.TryGetValue(device.Id, out var current) && ReferenceEquals(current, runtime))
                     _deviceTasks.TryRemove(device.Id, out _);
 
                 GatewayMetrics.DeviceStopped(protocolMetricTag);
-                cts.Dispose();
+                if (!runtime.ResourceReleaseFailed)
+                    cts.Dispose();
             }
         }, CancellationToken.None);
 
@@ -780,6 +919,19 @@ public class DataCollectionService : IDataCollectionRuntime
     private async Task StopDeviceCoreAsync(int deviceId, CancellationToken cancellationToken, bool preserveSnapshot)
     {
         using var lifecycleLock = await _deviceLifecycleLocks.LockAsync(deviceId, cancellationToken);
+        Task deviceControlsDrained;
+        lock (_shutdownSync)
+            deviceControlsDrained = _deviceControlWritesDrained.TryGetValue(deviceId, out var pendingControl)
+                ? pendingControl.Task
+                : Task.CompletedTask;
+        try
+        {
+            await deviceControlsDrained.WaitAsync(TimeSpan.FromSeconds(10), cancellationToken);
+        }
+        catch (TimeoutException exception)
+        {
+            throw new TimeoutException($"设备 ID={deviceId} 仍有已受理的控制命令，已保留会话并拒绝并发断开。", exception);
+        }
         if (preserveSnapshot && _deviceTasks.TryGetValue(deviceId, out var stoppingRuntime))
             stoppingRuntime.PreserveAcceptedSamples = true;
         await StopDeviceRuntimeCoreAsync(deviceId, cancellationToken);
@@ -793,7 +945,8 @@ public class DataCollectionService : IDataCollectionRuntime
             }
         }
 
-        _runtimeStateStore.MarkStopped(deviceId, "Device stopped");
+        if (!_runtimeStateStore.GetSnapshot(deviceId).CollectionStopped)
+            _runtimeStateStore.MarkStopped(deviceId, "Device stopped");
         _logger.LogInformation("设备 ID [{DeviceId}] 采集任务已停止", deviceId);
     }
 
@@ -832,6 +985,9 @@ public class DataCollectionService : IDataCollectionRuntime
             throw new InvalidOperationException($"设备 ID={deviceId} 的采集任务未能正常排空。", ex);
         }
 
+        if (runtime.ResourceReleaseFailed)
+            throw new InvalidOperationException($"设备 ID={deviceId} 的物理通信资源仍未安全释放，运行时已保留以阻止冲突重连。", runtime.CleanupFailure);
+
         if (_deviceTasks.TryGetValue(deviceId, out var current) && ReferenceEquals(current, runtime))
             _deviceTasks.TryRemove(deviceId, out _);
 
@@ -847,6 +1003,7 @@ public class DataCollectionService : IDataCollectionRuntime
         BeginShutdown();
 
         var shutdownFailures = new List<Exception>();
+        var activeControlDevices = new HashSet<int>();
         Task controlWritesDrained;
         lock (_shutdownSync)
             controlWritesDrained = _controlWritesDrained.Task;
@@ -858,10 +1015,13 @@ public class DataCollectionService : IDataCollectionRuntime
         catch (Exception exception)
         {
             shutdownFailures.Add(exception);
-            _logger.LogError(exception, "正在执行的点位控制回读未能在关闭预算内排空；继续停止设备采集");
+            lock (_shutdownSync)
+                activeControlDevices.UnionWith(_controlWritesByDevice.Keys);
+            _logger.LogError(exception, "正在执行的点位控制操作未能在关闭预算内排空；保留相关设备会话，仅清理其他设备。关联设备数={DeviceCount}", activeControlDevices.Count);
         }
 
         var stopTasks = _deviceTasks.Keys
+            .Where(deviceId => !activeControlDevices.Contains(deviceId))
             .Select(deviceId => StopDeviceCoreAsync(deviceId, cancellationToken, preserveSnapshotsForShutdown))
             .ToArray();
         try
@@ -1087,7 +1247,8 @@ public class DataCollectionService : IDataCollectionRuntime
         bool replaceExisting = false,
         DeviceRuntime? runtime = null,
         long? configurationVersion = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        Action<Exception>? reportProcessingFailure = null)
     {
         if (collectedData.Quality != DataQuality.Good || collectedData.Value == null)
         {
@@ -1122,7 +1283,15 @@ public class DataCollectionService : IDataCollectionRuntime
 
             if (processingResult.Disposition == DataProcessingDisposition.Failed)
             {
-                _logger.LogError(processingResult.Exception, "规则执行失败，数据点：{Tag}", collectedData.Tag);
+                var failure = processingResult.Exception ??
+                    new InvalidOperationException(processingResult.ErrorMessage ?? "规则处理失败");
+                var failureCount = _processingFailureLogCounts.AddOrUpdate(collectedData.DeviceId, 1, static (_, previous) => previous + 1);
+                if (failureCount == 1 || failureCount % 100 == 0)
+                {
+                    _logger.LogError("规则执行失败，设备 ID={DeviceId}，点位={Tag}，连续失败批次={FailureCount}，错误摘要={FailureSummary}",
+                        collectedData.DeviceId, collectedData.Tag, failureCount, SanitizeShutdownFailure("规则处理", failure));
+                }
+                reportProcessingFailure?.Invoke(failure);
                 observedData.Value = null;
                 observedData.Quality = DataQuality.Bad;
                 observedData.ErrorMessage = processingResult.ErrorMessage;
@@ -1132,6 +1301,8 @@ public class DataCollectionService : IDataCollectionRuntime
 
             if (processingResult.Value != null)
                 collectedData.Value = processingResult.Value;
+
+            _processingFailureLogCounts.TryRemove(collectedData.DeviceId, out _);
 
             collectedData.ErrorMessage = processingResult.ErrorMessage;
             // Do not upgrade a sample whose collection quality was already Bad or Uncertain.
@@ -1269,6 +1440,11 @@ public class DataCollectionService : IDataCollectionRuntime
         public RawDataChannel RawDataChannel { get; set; } = null!;
         public bool PreserveAcceptedSamples { get; set; }
         public Exception? ProcessingFailure { get; set; }
+        public Exception? CleanupFailure { get; set; }
+        public bool ProcessingDrained { get; set; }
+        public bool SessionReleased { get; set; }
+        public PhysicalConnectionState PhysicalConnectionState { get; set; } = PhysicalConnectionState.Unknown;
+        public bool ResourceReleaseFailed { get; set; }
         public bool IsStopping => Volatile.Read(ref _isStopping) != 0;
         /// <summary>
         /// 通知设备采集任务退出当前循环并进入释放流程。

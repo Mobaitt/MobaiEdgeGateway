@@ -76,6 +76,63 @@ public sealed class RawDataQueueTests
         }
     }
 
+    [Fact]
+    public async Task LargeFailureBurstKeepsOnlyBoundedSanitizedSummariesAndAccurateCounters()
+    {
+        const int failureCount = 100000;
+        var processed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var attempted = 0;
+        var bus = new RawDataBus(recentFailureCapacity: 100, failureMessageLimit: 64);
+        var channel = bus.CreateDeviceChannel(33, _ =>
+        {
+            if (Interlocked.Increment(ref attempted) == failureCount)
+                processed.TrySetResult();
+            throw new InvalidOperationException($"token=private-value {new string('x', 128)}");
+        });
+
+        await channel.EnqueueBatchAsync(
+            Enumerable.Range(0, failureCount).Select(CreateSample).ToArray(),
+            1,
+            1,
+            CancellationToken.None,
+            TimeSpan.FromSeconds(10));
+        var concurrentReaders = Enumerable.Range(0, 4).Select(readerIndex => Task.Run(() =>
+        {
+            for (var index = 0; index < 1000; index++)
+                channel.GetRecentFailures();
+        })).ToArray();
+
+        await processed.Task.WaitAsync(TimeSpan.FromSeconds(20));
+        await Task.WhenAll(concurrentReaders).WaitAsync(TimeSpan.FromSeconds(5));
+        await channel.CompleteAsync();
+
+        Assert.Equal(failureCount, channel.TotalFailureCount);
+        Assert.Equal(failureCount, channel.ConsecutiveFailureCount);
+        Assert.Equal(100, channel.GetRecentFailures().Count);
+        Assert.DoesNotContain("private-value", Assert.IsType<ProcessingFailureSummary>(channel.LastFailure).Message, StringComparison.Ordinal);
+        Assert.True(channel.LastFailure!.Message.Length <= 64);
+    }
+
+    [Fact]
+    public async Task SuccessfulProcessingResetsConsecutiveFailureCount()
+    {
+        var attempts = 0;
+        var channel = new RawDataBus().CreateDeviceChannel(34, _ =>
+        {
+            if (Interlocked.Increment(ref attempts) == 1)
+                throw new InvalidOperationException("first sample failed");
+            return Task.CompletedTask;
+        });
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => channel.PublishAsync(CreateSample(1), 1, 1, CancellationToken.None));
+        Assert.Equal(1, channel.ConsecutiveFailureCount);
+        await channel.PublishAsync(CreateSample(2), 1, 1, CancellationToken.None);
+        await channel.CompleteAsync();
+
+        Assert.Equal(1, channel.TotalFailureCount);
+        Assert.Equal(0, channel.ConsecutiveFailureCount);
+    }
+
     private static CollectedData CreateSample(int value) => new()
     {
         DeviceId = 31,

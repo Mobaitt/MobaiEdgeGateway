@@ -111,6 +111,9 @@ if (gatewayIdentity is null || string.IsNullOrWhiteSpace(gatewayIdentity.Id) || 
     string.IsNullOrWhiteSpace(gatewayIdentity.Name) || gatewayIdentity.Name.Length > 128)
     throw new InvalidOperationException("GatewayOptions:Identity must define a non-empty ID and name, each no longer than 128 characters.");
 builder.Services.Configure<GatewayOptions>(builder.Configuration.GetSection("GatewayOptions"));
+// 宿主外层等待时间略大于网关内部共享预算，预留日志和 HostedService 返回时间。
+builder.Services.Configure<Microsoft.Extensions.Hosting.HostOptions>(options =>
+    options.ShutdownTimeout = TimeSpan.FromSeconds(Math.Clamp(gatewayOptions.Shutdown.TotalTimeoutSeconds, 1, 3600) + 15));
 
 var gatewayManagement = builder.Configuration.GetSection("GatewayManagement").Get<GatewayManagementOptions>() ?? new GatewayManagementOptions();
 gatewayManagement.AgentTokens ??= new Dictionary<string, string>(StringComparer.Ordinal);

@@ -16,7 +16,7 @@ public sealed class ChannelSendRuntimeLifecycleTests
     {
         var strategy = new BlockingSendStrategy();
         using var limiter = new SemaphoreSlim(1, 1);
-        var runtime = CreateRuntime(strategy, limiter, sendTimeoutMs: 100);
+        var runtime = CreateRuntime(strategy, limiter, sendTimeoutMs: 100, permitWaitTimeoutMs: 100);
         Assert.True(runtime.TryEnqueue(CreatePackage(), out _, out _));
         await strategy.SendStarted.Task.WaitAsync(TimeSpan.FromSeconds(2));
 
@@ -41,7 +41,7 @@ public sealed class ChannelSendRuntimeLifecycleTests
     {
         var strategy = new BlockingSendStrategy();
         using var limiter = new SemaphoreSlim(0, 1);
-        var runtime = CreateRuntime(strategy, limiter, sendTimeoutMs: 100);
+        var runtime = CreateRuntime(strategy, limiter, sendTimeoutMs: 100, permitWaitTimeoutMs: 100);
         Assert.True(runtime.TryEnqueue(CreatePackage(), out _, out _));
 
         await runtime.StopAsync(TimeSpan.FromSeconds(2));
@@ -51,11 +51,54 @@ public sealed class ChannelSendRuntimeLifecycleTests
         Assert.Equal(0, limiter.CurrentCount);
     }
 
-    private static ChannelSendRuntime CreateRuntime(BlockingSendStrategy strategy, SemaphoreSlim limiter, int sendTimeoutMs) =>
-        new(1, "test", strategy, NullLogger.Instance, 0, sendTimeoutMs, limiter, TimeProvider.System);
+    [Fact]
+    public async Task DriverIgnoringCancellationKeepsPermitUntilItsActualTaskExits()
+    {
+        var strategy = new BlockingSendStrategy();
+        using var limiter = new SemaphoreSlim(1, 1);
+        var runtime = CreateRuntime(strategy, limiter, sendTimeoutMs: 100, driverExitGraceMs: 50);
+        Assert.True(runtime.TryEnqueue(CreatePackage(), out _, out _));
+        await strategy.SendStarted.Task.WaitAsync(TimeSpan.FromSeconds(2));
+
+        await Assert.ThrowsAsync<TimeoutException>(() => runtime.StopAsync(TimeSpan.FromMilliseconds(500)));
+
+        Assert.Equal(0, limiter.CurrentCount);
+        Assert.Equal(0, strategy.DisposeCount);
+
+        strategy.ReleaseSend.TrySetResult();
+        await runtime.StopAsync(TimeSpan.FromSeconds(2));
+
+        Assert.Equal(1, limiter.CurrentCount);
+        Assert.Equal(1, strategy.DisposeCount);
+    }
+
+    [Fact]
+    public async Task StrategyCleanupFailureIsSharedAndIsNotRetried()
+    {
+        var strategy = new FailingDisposeStrategy();
+        using var limiter = new SemaphoreSlim(1, 1);
+        var runtime = new ChannelSendRuntime(1, "test", strategy, NullLogger.Instance, 0, 1000, limiter, TimeProvider.System);
+
+        var first = await Assert.ThrowsAsync<InvalidOperationException>(() => runtime.StopAsync(TimeSpan.FromSeconds(2)));
+        var second = await Assert.ThrowsAsync<InvalidOperationException>(() => runtime.StopAsync(TimeSpan.FromSeconds(2)));
+
+        Assert.Same(first, second);
+        Assert.Equal(1, strategy.DisposeCount);
+    }
+
+    private static ChannelSendRuntime CreateRuntime(
+        BlockingSendStrategy strategy,
+        SemaphoreSlim limiter,
+        int sendTimeoutMs,
+        int driverExitGraceMs = 2000,
+        int permitWaitTimeoutMs = 5000) =>
+        new(1, "test", strategy, NullLogger.Instance, 0, sendTimeoutMs, limiter, TimeProvider.System,
+            driverExitGraceMs: driverExitGraceMs, permitWaitTimeoutMs: permitWaitTimeoutMs);
 
     private static SendPackage CreatePackage() => new()
     {
+        ChannelVersion = string.Empty,
+        ChannelGeneration = 1,
         Channel = new Channel { Id = 1, Name = "test", Protocol = SendProtocol.Mqtt },
         DataList = [new CollectedData { DataPointId = 1, DeviceId = 1, Tag = "test", Value = 1 }]
     };
@@ -83,6 +126,21 @@ public sealed class ChannelSendRuntimeLifecycleTests
         {
             Interlocked.Increment(ref _disposeCount);
             return Task.CompletedTask;
+        }
+    }
+
+    private sealed class FailingDisposeStrategy : ISendStrategy
+    {
+        private int _disposeCount;
+        public int DisposeCount => Volatile.Read(ref _disposeCount);
+        public string ProtocolName => "test";
+        public Task InitializeAsync(Channel channel, CancellationToken cancellationToken = default) => Task.CompletedTask;
+        public Task<SendResult> SendAsync(SendPackage package, CancellationToken cancellationToken = default) =>
+            Task.FromResult(SendResult.Success(1));
+        public Task DisposeAsync()
+        {
+            Interlocked.Increment(ref _disposeCount);
+            return Task.FromException(new InvalidOperationException("测试策略清理失败"));
         }
     }
 }

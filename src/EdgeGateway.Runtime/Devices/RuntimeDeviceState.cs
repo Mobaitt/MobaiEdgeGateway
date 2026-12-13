@@ -1,5 +1,7 @@
 // 业务说明：本运行时模块负责设备配置、运行状态与生命周期的调度和状态维护，协调异步任务并保证配置变更与设备生命周期一致。
 using EdgeGateway.Application.Devices.Runtime;
+using EdgeGateway.Application.Abstractions.Collection;
+using EdgeGateway.Application.Collection.Models;
 
 namespace EdgeGateway.Runtime.Devices;
 /// <summary>
@@ -10,6 +12,8 @@ public sealed class RuntimeDeviceState
 {
     private readonly object _syncRoot = new();
     private readonly Queue<(int SuccessCount, int FailureCount)> _readResults = new();
+    private readonly Queue<ProcessingFailureSummary> _processingFailures = new();
+    private readonly int _recentProcessingFailureCapacity;
 
     public int DeviceId { get; }
     public string DeviceName { get; set; }
@@ -25,17 +29,27 @@ public sealed class RuntimeDeviceState
     public int CurrentReconnectRound { get; set; }
     public int CurrentReconnectAttempt { get; set; }
     public bool IsConnected { get; private set; }
+    public bool CollectionStopped { get; private set; }
+    public bool ProcessingDrained { get; private set; }
+    public bool SessionReleased { get; private set; }
+    public PhysicalConnectionState PhysicalConnectionState { get; private set; } = PhysicalConnectionState.Unknown;
+    public IReadOnlyList<string> FailureDetails { get; private set; } = Array.Empty<string>();
+    public long TotalProcessingFailures { get; private set; }
+    public long ConsecutiveProcessingFailures { get; private set; }
+    public ProcessingFailureSummary? LastProcessingFailure { get; private set; }
 
-    private RuntimeDeviceState(int deviceId, string deviceName)
+    private RuntimeDeviceState(int deviceId, string deviceName, int recentProcessingFailureCapacity)
     {
         DeviceId = deviceId;
         DeviceName = deviceName;
+        _recentProcessingFailureCapacity = Math.Clamp(recentProcessingFailureCapacity, 1, 10000);
     }
 
     /// <summary>
     /// 根据设备配置创建初始运行状态。
     /// </summary>
-    public static RuntimeDeviceState Create(int deviceId, string deviceName) => new(deviceId, deviceName);
+    public static RuntimeDeviceState Create(int deviceId, string deviceName, int recentProcessingFailureCapacity = 100) =>
+        new(deviceId, deviceName, recentProcessingFailureCapacity);
 
     /// <summary>
     /// 更新设备运行状态并同步状态变更时间。
@@ -58,6 +72,11 @@ public sealed class RuntimeDeviceState
         lock (_syncRoot)
         {
             IsConnected = true;
+            CollectionStopped = false;
+            ProcessingDrained = false;
+            SessionReleased = false;
+            PhysicalConnectionState = PhysicalConnectionState.Unknown;
+            FailureDetails = Array.Empty<string>();
             LastConnectedAt = DateTime.UtcNow;
             LastError = null;
             CurrentReconnectRound = 0;
@@ -78,6 +97,65 @@ public sealed class RuntimeDeviceState
         {
             IsConnected = false;
         }
+    }
+
+    /// <summary>写入采集、队列排空、逻辑会话和物理连接的独立关闭结果。</summary>
+    public void SetShutdownResult(
+        bool collectionStopped,
+        bool processingDrained,
+        bool sessionReleased,
+        PhysicalConnectionState physicalConnectionState,
+        IReadOnlyList<string> failureDetails)
+    {
+        lock (_syncRoot)
+        {
+            CollectionStopped = collectionStopped;
+            ProcessingDrained = processingDrained;
+            SessionReleased = sessionReleased;
+            PhysicalConnectionState = physicalConnectionState;
+            FailureDetails = failureDetails.Take(16).ToArray();
+            IsConnected = false;
+            if (FailureDetails.Count > 0 || !sessionReleased || physicalConnectionState == PhysicalConnectionState.Quarantined)
+            {
+                LastError = FailureDetails.FirstOrDefault() ?? "设备通信资源仍处于隔离状态";
+                LastFailureAt = DateTime.UtcNow;
+                Status = DeviceRuntimeStatus.Error;
+                StatusMessage = "采集已停止，但数据排空或通信资源释放未全部完成";
+            }
+            else
+            {
+                Status = DeviceRuntimeStatus.Stopped;
+                StatusMessage = physicalConnectionState switch
+                {
+                    PhysicalConnectionState.SharedInUse => "设备采集已停止，逻辑会话已释放，物理连接仍由其他设备共享",
+                    PhysicalConnectionState.Closed => "设备采集已停止，物理连接已关闭",
+                    PhysicalConnectionState.NotOwned => "设备采集已停止，未持有物理连接",
+                    _ => "设备采集已停止，逻辑会话已释放，物理连接状态未知"
+                };
+            }
+            StatusChangedAt = DateTime.UtcNow;
+        }
+    }
+
+    /// <summary>记录本设备按顺序处理样本时的累计失败、连续失败和最近脱敏摘要。</summary>
+    public void RecordProcessingFailure(ProcessingFailureSummary summary)
+    {
+        lock (_syncRoot)
+        {
+            TotalProcessingFailures++;
+            ConsecutiveProcessingFailures++;
+            LastProcessingFailure = summary;
+            _processingFailures.Enqueue(summary);
+            while (_processingFailures.Count > _recentProcessingFailureCapacity)
+                _processingFailures.Dequeue();
+        }
+    }
+
+    /// <summary>单读取器完成一个无异常样本后复位设备连续处理失败数。</summary>
+    public void MarkProcessingSuccess()
+    {
+        lock (_syncRoot)
+            ConsecutiveProcessingFailures = 0;
     }
 
     /// <summary>
@@ -215,7 +293,16 @@ public sealed class RuntimeDeviceState
                 ReadFailureRatePercent = ReadFailureRatePercent,
                 CurrentReconnectRound = CurrentReconnectRound,
                 CurrentReconnectAttempt = CurrentReconnectAttempt,
-                IsConnected = IsConnected
+                IsConnected = IsConnected,
+                CollectionStopped = CollectionStopped,
+                ProcessingDrained = ProcessingDrained,
+                SessionReleased = SessionReleased,
+                PhysicalConnectionState = PhysicalConnectionState,
+                FailureDetails = FailureDetails.ToArray(),
+                TotalProcessingFailures = TotalProcessingFailures,
+                ConsecutiveProcessingFailures = ConsecutiveProcessingFailures,
+                LastProcessingFailure = LastProcessingFailure,
+                RecentProcessingFailures = _processingFailures.ToArray()
             };
         }
     }

@@ -63,6 +63,9 @@ COPY --from=backend-build /app/publish ./
 
 EXPOSE 5000
 
+# 明确通知 Generic Host 执行后台服务的有界关停流程。
+STOPSIGNAL SIGTERM
+
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
     CMD curl --fail --silent http://localhost:5000/health/ready > /dev/null || exit 1
 

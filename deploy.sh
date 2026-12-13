@@ -11,6 +11,8 @@ CONTAINER_NAME="mobai-edge-gateway"
 PREVIOUS_CONTAINER_NAME="${CONTAINER_NAME}-previous"
 DATA_VOLUME="mobai-edge-gateway-data"
 OUTPUT_VOLUME="mobai-edge-gateway-output"
+# Docker 的强制终止宽限覆盖网关 120 秒预算和宿主 15 秒收尾空间。
+STOP_GRACE_PERIOD_SECONDS=150
 PORT="${EDGE_GATEWAY_PORT:-5000}"
 DEMO_MODE_ENABLED="${DEMO_MODE_ENABLED:-true}"
 ENV_FILE="${EDGE_GATEWAY_ENV_FILE:-${SCRIPT_DIR}/deploy/gateway.env}"
@@ -225,7 +227,7 @@ if container_exists "$CONTAINER_NAME"; then
     docker container rm --force "$PREVIOUS_CONTAINER_NAME" >/dev/null
   fi
 
-  docker stop --time 30 "$CONTAINER_NAME" >/dev/null
+  docker stop --time "$STOP_GRACE_PERIOD_SECONDS" "$CONTAINER_NAME" >/dev/null
   old_container_stopped=true
   docker container rename "$CONTAINER_NAME" "$PREVIOUS_CONTAINER_NAME"
   old_container_moved=true
@@ -233,6 +235,7 @@ fi
 
 DOCKER_RUN_ARGS=(run -d \
   --name "$CONTAINER_NAME" \
+  --stop-timeout "$STOP_GRACE_PERIOD_SECONDS" \
   --restart unless-stopped \
   --label "mobai-edge-gateway.commit=$COMMIT" \
   --publish "$PORT:5000" \

@@ -27,6 +27,8 @@ internal sealed class ChannelSendRuntime
     private readonly ILogger _logger;
     private readonly int _sendIntervalMs;
     private readonly int _sendTimeoutMs;
+    private readonly int _permitWaitTimeoutMs;
+    private readonly int _driverExitGraceMs;
     private readonly SemaphoreSlim _sendConcurrencyLimiter;
     private readonly TimeProvider _timeProvider;
     private readonly IReliableMessageStore? _reliableMessageStore;
@@ -42,6 +44,7 @@ internal sealed class ChannelSendRuntime
     private long _droppedSnapshots;
     private int _strategyDisposed;
     private int _quarantined;
+    private long _quarantineStartedAt;
     private int _shutdownDisposed;
 
     public ChannelSendRuntime(
@@ -58,7 +61,9 @@ internal sealed class ChannelSendRuntime
         string channelVersion = "",
         IReliableMessageStore? reliableMessageStore = null,
         ReliableQueueOptions? reliableQueueOptions = null,
-        long channelGeneration = 1)
+        long channelGeneration = 1,
+        int permitWaitTimeoutMs = 5000,
+        int driverExitGraceMs = 2000)
     {
         _channelId = channelId;
         _channelName = channelName;
@@ -66,6 +71,8 @@ internal sealed class ChannelSendRuntime
         _logger = logger;
         _sendIntervalMs = Math.Clamp(sendIntervalMs, 0, 3600000);
         _sendTimeoutMs = Math.Clamp(sendTimeoutMs, 100, 120000);
+        _permitWaitTimeoutMs = Math.Clamp(permitWaitTimeoutMs, 10, 120000);
+        _driverExitGraceMs = Math.Clamp(driverExitGraceMs, 0, 120000);
         _sendConcurrencyLimiter = sendConcurrencyLimiter;
         _timeProvider = timeProvider;
         _channel = channel;
@@ -89,6 +96,13 @@ internal sealed class ChannelSendRuntime
     public bool TryEnqueue(SendPackage package, out long droppedCount, out bool coalesced)
     {
         coalesced = false;
+        if (package.ChannelGeneration != _channelGeneration ||
+            !string.Equals(package.ChannelVersion, _channelVersion, StringComparison.Ordinal))
+        {
+            droppedCount = Interlocked.Read(ref _droppedSnapshots);
+            return false;
+        }
+
         if (_queue.Writer.TryWrite(package))
         {
             droppedCount = Interlocked.Read(ref _droppedSnapshots);
@@ -126,25 +140,58 @@ internal sealed class ChannelSendRuntime
         {
             // 超时只说明调用方的等待预算用尽；旧 Worker 仍保留连接、许可和注册表所有权。
             if (Interlocked.Exchange(ref _quarantined, 1) == 0)
+            {
+                Interlocked.Exchange(ref _quarantineStartedAt, System.Diagnostics.Stopwatch.GetTimestamp());
                 GatewayInstrumentation.RecordChannelQuarantined();
+            }
             throw;
         }
+    }
+
+    /// <summary>返回共享停止核心任务，供 Runtime 管理器追踪超时隔离后的迟到清理。</summary>
+    public Task<Exception?> GetStopCompletionTask()
+    {
+        lock (_stopSync)
+            return _stopTask ?? throw new InvalidOperationException("通道停止任务尚未启动。");
     }
 
     private async Task<Exception?> StopCoreAsync()
     {
         _queue.Writer.TryComplete();
         _shutdown.Cancel();
+        List<Exception>? failures = null;
         try
         {
-            await _worker.ConfigureAwait(false);
-            await DisposeStrategyOnceAsync().ConfigureAwait(false);
-            return null;
-        }
-        catch (Exception exception)
-        {
-            _logger.LogError(exception, "通道 [{ChannelName}] Worker 或策略释放时发生错误", _channelName);
-            return exception;
+            try
+            {
+                await _worker.ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (_shutdown.IsCancellationRequested)
+            {
+                // 关闭期间由 Runtime 主动取消的 Worker 退出属于预期结果。
+            }
+            catch (Exception exception)
+            {
+                (failures ??= []).Add(exception);
+                _logger.LogError(exception, "通道 [{ChannelName}] Worker 异常退出；继续执行策略清理", _channelName);
+            }
+
+            try
+            {
+                await DisposeStrategyOnceAsync().ConfigureAwait(false);
+            }
+            catch (Exception exception)
+            {
+                (failures ??= []).Add(exception);
+                _logger.LogError(exception, "通道 [{ChannelName}] 发送策略资源释放失败", _channelName);
+            }
+
+            return failures switch
+            {
+                null => null,
+                { Count: 1 } => failures[0],
+                _ => new AggregateException($"通道 [{_channelName}] Worker 停止或资源清理失败。", failures)
+            };
         }
         finally
         {
@@ -152,7 +199,9 @@ internal sealed class ChannelSendRuntime
             {
                 if (Interlocked.Exchange(ref _shutdownDisposed, 1) == 0)
                     _shutdown.Dispose();
-                Interlocked.Exchange(ref _quarantined, 0);
+                if (failures is null && Interlocked.Exchange(ref _quarantined, 0) != 0)
+                    GatewayInstrumentation.RecordChannelQuarantineRecovered(
+                        System.Diagnostics.Stopwatch.GetElapsedTime(Interlocked.Read(ref _quarantineStartedAt)));
             }
         }
     }
@@ -177,6 +226,13 @@ internal sealed class ChannelSendRuntime
 
             if (_shutdown.IsCancellationRequested)
             {
+                if (Volatile.Read(ref _quarantined) != 0)
+                {
+                    while (_queue.Reader.TryRead(out _))
+                        Interlocked.Increment(ref _droppedSnapshots);
+                    return;
+                }
+
                 if (latestPackage is not null && !ReferenceEquals(latestPackage, lastSentPackage))
                 {
                     lastSendStartedAt = await SendPackageAsync(latestPackage, CancellationToken.None).ConfigureAwait(false);
@@ -280,12 +336,12 @@ internal sealed class ChannelSendRuntime
         if (!await TryAcquireSendPermitAsync(cancellationToken).ConfigureAwait(false))
             return null;
 
+        GatewayInstrumentation.RecordSendPermitAcquired();
         var sendStartedAt = _timeProvider.GetUtcNow();
         try
         {
-            using var timeout = new CancellationTokenSource(TimeSpan.FromMilliseconds(_sendTimeoutMs), _timeProvider);
-            // 已进入发送的快照由发送超时约束；停止令牌只中断等待许可，不能提前取消正在使用连接的驱动调用。
-            var result = await _strategy.SendAsync(package, timeout.Token).ConfigureAwait(false);
+            // 驱动的真实 Task 持有全局许可；超时只请求取消，直到该 Task 退出都不归还许可。
+            var result = await SendWithDeadlineAsync(package, CancellationToken.None).ConfigureAwait(false);
             if (!result.IsSuccess)
                 _logger.LogWarning("通道 [{ChannelName}] 发送失败：{Error}", _channelName, result.ErrorMessage);
         }
@@ -300,6 +356,7 @@ internal sealed class ChannelSendRuntime
         finally
         {
             _sendConcurrencyLimiter.Release();
+            GatewayInstrumentation.RecordSendPermitReleased();
         }
 
         return sendStartedAt;
@@ -310,8 +367,8 @@ internal sealed class ChannelSendRuntime
         var startedAt = _timeProvider.GetTimestamp();
         try
         {
-            var waitLimit = TimeSpan.FromMilliseconds(Math.Clamp(_sendTimeoutMs, 100, 5000));
-            var acquired = await _sendConcurrencyLimiter.WaitAsync(waitLimit, cancellationToken).ConfigureAwait(false);
+            var acquired = await _sendConcurrencyLimiter.WaitAsync(
+                TimeSpan.FromMilliseconds(_permitWaitTimeoutMs), cancellationToken).ConfigureAwait(false);
             if (!acquired)
                 _logger.LogWarning("通道 [{ChannelName}] 等待全局发送许可超时", _channelName);
             return acquired;
@@ -356,6 +413,7 @@ internal sealed class ChannelSendRuntime
                     continue;
                 }
 
+                GatewayInstrumentation.RecordSendPermitAcquired();
                 ReliableQueueMessage? message = null;
                 try
                 {
@@ -372,7 +430,10 @@ internal sealed class ChannelSendRuntime
                 finally
                 {
                     if (message is null)
+                    {
                         _sendConcurrencyLimiter.Release();
+                        GatewayInstrumentation.RecordSendPermitReleased();
+                    }
                 }
 
                 if (message is null)
@@ -413,6 +474,8 @@ internal sealed class ChannelSendRuntime
                     var package = new SendPackage
                     {
                         Channel = _channel,
+                        ChannelVersion = _channelVersion,
+                        ChannelGeneration = _channelGeneration,
                         MessageId = message.MessageId,
                         DataList = samples.Select(sample => sample.ToCollectedData()).ToList(),
                         Mappings = _channel.DataPointMappings
@@ -442,6 +505,7 @@ internal sealed class ChannelSendRuntime
                 finally
                 {
                     _sendConcurrencyLimiter.Release();
+                    GatewayInstrumentation.RecordSendPermitReleased();
                 }
             }
             catch (OperationCanceledException) when (_shutdown.IsCancellationRequested)
@@ -468,9 +532,7 @@ internal sealed class ChannelSendRuntime
         var startedAt = _timeProvider.GetUtcNow();
         try
         {
-            using var timeout = new CancellationTokenSource(TimeSpan.FromMilliseconds(_sendTimeoutMs), _timeProvider);
-            using var linked = CancellationTokenSource.CreateLinkedTokenSource(shutdownToken, timeout.Token);
-            var result = await _strategy.SendAsync(package, linked.Token);
+            var result = await SendWithDeadlineAsync(package, shutdownToken).ConfigureAwait(false);
             if (!result.IsSuccess)
                 _logger.LogWarning("可靠消息发送失败，通道 [{ChannelName}]：{Error}", _channelName, result.ErrorMessage);
 
@@ -485,6 +547,64 @@ internal sealed class ChannelSendRuntime
         {
             _logger.LogError(exception, "可靠消息发送异常，通道 [{ChannelName}]", _channelName);
             return (startedAt, SendResult.Failure(exception.Message));
+        }
+    }
+
+    /// <summary>用可取消发送期限限制驱动调用，并在其不响应取消时保留许可与连接所有权。</summary>
+    private async Task<SendResult> SendWithDeadlineAsync(SendPackage package, CancellationToken callerToken)
+    {
+        var startedAt = _timeProvider.GetTimestamp();
+        try
+        {
+            using var deadline = new CancellationTokenSource(TimeSpan.FromMilliseconds(_sendTimeoutMs), _timeProvider);
+            using var driverCancellation = CancellationTokenSource.CreateLinkedTokenSource(callerToken, deadline.Token);
+            var sendTask = _strategy.SendAsync(package, driverCancellation.Token);
+            try
+            {
+                return await sendTask.WaitAsync(deadline.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (deadline.IsCancellationRequested && !sendTask.IsCompleted)
+            {
+                GatewayInstrumentation.RecordSendTimeout();
+                try
+                {
+                    await sendTask.WaitAsync(
+                        TimeSpan.FromMilliseconds(_driverExitGraceMs), _timeProvider, CancellationToken.None).ConfigureAwait(false);
+                }
+                catch (TimeoutException)
+                {
+                    // 不响应取消的驱动仍在真实占用许可和连接；关闭 Runtime 并隔离，等待 Task 自己结束。
+                    if (Interlocked.Exchange(ref _quarantined, 1) == 0)
+                    {
+                        Interlocked.Exchange(ref _quarantineStartedAt, System.Diagnostics.Stopwatch.GetTimestamp());
+                        GatewayInstrumentation.RecordChannelQuarantined();
+                    }
+                    _queue.Writer.TryComplete();
+                    _shutdown.Cancel();
+                    _logger.LogCritical(
+                        "通道 [{ChannelName}] 驱动超过发送超时和 {GraceMs}ms 退出宽限期仍未结束；保留发送许可并隔离通道",
+                        _channelName, _driverExitGraceMs);
+                    try
+                    {
+                        await sendTask.ConfigureAwait(false);
+                    }
+                    catch (Exception exception)
+                    {
+                        _logger.LogWarning(exception, "被隔离通道 [{ChannelName}] 的迟到发送任务已结束", _channelName);
+                    }
+                }
+                catch (Exception exception)
+                {
+                    // 任务在宽限期内结束但以异常退出；异常已被观察，发送仍按超时失败处理。
+                    _logger.LogWarning(exception, "通道 [{ChannelName}] 驱动在超时取消后退出", _channelName);
+                }
+
+                return SendResult.Failure("Send timed out");
+            }
+        }
+        finally
+        {
+            GatewayInstrumentation.RecordSendDuration(_timeProvider.GetElapsedTime(startedAt));
         }
     }
 

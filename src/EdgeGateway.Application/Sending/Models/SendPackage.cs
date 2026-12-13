@@ -15,6 +15,12 @@ public class SendPackage
     /// <summary>投递标识；可靠模式下用于接收端去重。</summary>
     public string MessageId { get; set; } = Guid.NewGuid().ToString("N");
 
+    /// <summary>构造此路由快照时的通道配置指纹，禁止在入队时改绑到新配置。</summary>
+    public string ChannelVersion { get; set; } = string.Empty;
+
+    /// <summary>构造此路由快照时的持久配置代际，用于隔离 A→B→A 旧路由。</summary>
+    public long ChannelGeneration { get; set; }
+
     /// <summary>目标发送通道配置</summary>
     public Channel Channel { get; set; } = null!;
 

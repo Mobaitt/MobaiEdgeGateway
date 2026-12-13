@@ -8,7 +8,8 @@ public interface IReliableMessageStore
 {
     Task InitializeAsync(CancellationToken cancellationToken = default);
 
-    /// <returns>false when the configured payload quota would be exceeded.</returns>
+    /// <returns>配额、磁盘预留空间不足或无法确认磁盘余量时返回 false；只有事务提交成功才返回 true。</returns>
+    /// <exception cref="StaleReliableMessageGenerationException">消息路由版本或代际不再处于激活状态。</exception>
     Task<bool> EnqueueAsync(
         ReliableQueueMessage message,
         long maxStorageBytes,

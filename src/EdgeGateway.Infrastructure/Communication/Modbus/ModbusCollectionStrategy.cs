@@ -13,7 +13,7 @@ using Microsoft.Extensions.Options;
 namespace EdgeGateway.Infrastructure.Communication.Modbus;
 
 /// <summary>依据配置协议处理Modbus 设备连接、点位读写和地址映射请求，并把外部结果转换为网关统一的业务结果。 原有设计说明：Modbus TCP/RTU collection and write operations over managed physical sessions.</summary>
-public class ModbusCollectionStrategy : ICollectionStrategy, IPollingReader, IVersionedControlStrategy
+public class ModbusCollectionStrategy : ICollectionStrategy, IPollingReader, IVersionedControlStrategy, IPhysicalConnectionStateProvider
 {
     private readonly ILogger<ModbusCollectionStrategy> _logger;
     private readonly int _communicationTimeoutMs;
@@ -22,6 +22,8 @@ public class ModbusCollectionStrategy : ICollectionStrategy, IPollingReader, IVe
     private readonly ModbusConnectionRuntime _connectionRuntime;
     private readonly SemaphoreSlim _leaseLock = new(1, 1);
     private ModbusConnectionRuntime.Lease? _lease;
+    private ModbusConnectionRuntime.Lease? _releasedLease;
+    private PhysicalConnectionState _lastPhysicalConnectionState = PhysicalConnectionState.NotOwned;
 
     public ModbusCollectionStrategy(
         ILogger<ModbusCollectionStrategy> logger,
@@ -37,6 +39,10 @@ public class ModbusCollectionStrategy : ICollectionStrategy, IPollingReader, IVe
     public string ProtocolName => "Modbus";
 
     public bool IsConnected => Volatile.Read(ref _lease)?.IsConnected ?? false;
+    public PhysicalConnectionState PhysicalConnectionState =>
+        Volatile.Read(ref _lease) is { } lease
+            ? lease.PhysicalConnectionState
+            : Volatile.Read(ref _releasedLease)?.PhysicalConnectionState ?? _lastPhysicalConnectionState;
 
     public async Task ConnectAsync(Device device, CancellationToken cancellationToken = default)
     {
@@ -66,6 +72,8 @@ public class ModbusCollectionStrategy : ICollectionStrategy, IPollingReader, IVe
                 await next.EnsureConnectedAsync(_communicationTimeoutMs, deadline.Token);
 
                 _lease = next;
+                _releasedLease = null;
+                _lastPhysicalConnectionState = PhysicalConnectionState.Unknown;
                 next = null;
             }
             catch (OperationCanceledException ex) when (!cancellationToken.IsCancellationRequested && deadline.IsCancellationRequested)
@@ -125,7 +133,17 @@ public class ModbusCollectionStrategy : ICollectionStrategy, IPollingReader, IVe
             var lease = _lease;
             _lease = null;
             if (lease is not null)
-                await lease.DisposeAsync();
+            {
+                try
+                {
+                    await lease.DisposeAsync();
+                }
+                finally
+                {
+                    _releasedLease = lease;
+                    _lastPhysicalConnectionState = lease.PhysicalConnectionState;
+                }
+            }
             _logger.LogInformation("Modbus connection lease released");
         }
         finally

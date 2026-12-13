@@ -13,19 +13,45 @@ public sealed class SqliteReliableMessageStore : IReliableMessageStore
     private readonly string _connectionString;
     private readonly string _databasePath;
     private readonly SemaphoreSlim _writeLock = new(1, 1);
+    private readonly TimeSpan _writeLockWaitTimeout;
+    private readonly int _sqliteBusyTimeoutMs;
+    private readonly long _minimumFreeSpaceBytes;
+    private readonly Func<string, long?> _availableFreeSpaceProvider;
 
-    public SqliteReliableMessageStore(string databasePath)
+    public SqliteReliableMessageStore(
+        string databasePath,
+        int writeLockWaitTimeoutMs = 5000,
+        int sqliteBusyTimeoutMs = 5000,
+        long minimumFreeSpaceBytes = 16L * 1024 * 1024)
+        : this(databasePath, writeLockWaitTimeoutMs, sqliteBusyTimeoutMs, minimumFreeSpaceBytes, GetAvailableFreeSpace)
+    {
+    }
+
+    /// <summary>允许测试注入确定的卷余量，验证磁盘保护边界而不填满测试机磁盘。</summary>
+    internal SqliteReliableMessageStore(
+        string databasePath,
+        int writeLockWaitTimeoutMs,
+        int sqliteBusyTimeoutMs,
+        long minimumFreeSpaceBytes,
+        Func<string, long?> availableFreeSpaceProvider)
     {
         var fullPath = Path.GetFullPath(databasePath);
         _databasePath = fullPath;
         Directory.CreateDirectory(Path.GetDirectoryName(fullPath)!);
+        _sqliteBusyTimeoutMs = Math.Clamp(sqliteBusyTimeoutMs, 1, 120000);
+        // Microsoft.Data.Sqlite 每条命令会按连接的 DefaultTimeout 重设 busy handler；该 API 以秒为单位，因此向上取整，避免悄悄退回驱动默认 30 秒。
+        var commandTimeoutSeconds = Math.Clamp((_sqliteBusyTimeoutMs + 999) / 1000, 1, 120);
         _connectionString = new SqliteConnectionStringBuilder
         {
             DataSource = fullPath,
             Mode = SqliteOpenMode.ReadWriteCreate,
             Cache = SqliteCacheMode.Shared,
-            Pooling = true
+            Pooling = true,
+            DefaultTimeout = commandTimeoutSeconds
         }.ToString();
+        _writeLockWaitTimeout = TimeSpan.FromMilliseconds(Math.Clamp(writeLockWaitTimeoutMs, 1, 120000));
+        _minimumFreeSpaceBytes = Math.Clamp(minimumFreeSpaceBytes, 0, 1024L * 1024 * 1024 * 1024);
+        _availableFreeSpaceProvider = availableFreeSpaceProvider ?? throw new ArgumentNullException(nameof(availableFreeSpaceProvider));
     }
 
     public async Task InitializeAsync(CancellationToken cancellationToken = default)
@@ -71,7 +97,7 @@ public sealed class SqliteReliableMessageStore : IReliableMessageStore
 
     public async Task<long> ActivateChannelGenerationAsync(int channelId, string channelVersion, CancellationToken cancellationToken = default)
     {
-        await _writeLock.WaitAsync(cancellationToken);
+        await AcquireWriteLockAsync(cancellationToken);
         try
         {
             await using var connection = await OpenConnectionAsync(cancellationToken);
@@ -147,12 +173,25 @@ public sealed class SqliteReliableMessageStore : IReliableMessageStore
         TimeSpan terminalRetention,
         CancellationToken cancellationToken = default)
     {
-        await _writeLock.WaitAsync(cancellationToken);
+        await AcquireWriteLockAsync(cancellationToken);
         try
         {
             await using var connection = await OpenConnectionAsync(cancellationToken);
             await using var transaction = connection.BeginTransaction();
             await CleanupWithinTransactionAsync(connection, transaction, message.CreatedAt, terminalRetention, cancellationToken);
+
+            // 入队事务必须确认路由代际仍处于激活状态；不能只在内存入口检查后就接受旧快照。
+            await using (var generationCommand = connection.CreateCommand())
+            {
+                generationCommand.Transaction = transaction;
+                generationCommand.CommandText = "SELECT \"ChannelVersion\", \"Generation\" FROM \"ReliableChannelState\" WHERE \"ChannelId\" = $channelId";
+                generationCommand.Parameters.AddWithValue("$channelId", message.ChannelId);
+                await using var generationReader = await generationCommand.ExecuteReaderAsync(cancellationToken);
+                if (!await generationReader.ReadAsync(cancellationToken) ||
+                    !string.Equals(generationReader.GetString(0), message.ChannelVersion, StringComparison.Ordinal) ||
+                    generationReader.GetInt64(1) != message.ChannelGeneration)
+                    throw new StaleReliableMessageGenerationException(message.ChannelId, message.ChannelVersion, message.ChannelGeneration);
+            }
 
             var payloadBytes = System.Text.Encoding.UTF8.GetByteCount(message.Payload);
             // 同一逻辑消息重试时复用原记录；先检查幂等键，避免重复消息被配额判断误拒绝。
@@ -176,19 +215,31 @@ public sealed class SqliteReliableMessageStore : IReliableMessageStore
                 }
             }
 
+            long currentPayloadBytes;
             await using (var quotaCommand = connection.CreateCommand())
             {
                 quotaCommand.Transaction = transaction;
                 quotaCommand.CommandText = "SELECT COALESCE(SUM(\"PayloadBytes\"), 0) FROM \"ReliableMessages\"";
-                var currentBytes = Convert.ToInt64(await quotaCommand.ExecuteScalarAsync(cancellationToken), CultureInfo.InvariantCulture);
-                var databaseBytes = GetDatabaseStorageBytes();
-                // 配额覆盖数据库、WAL 和索引实际占用，并预留本次负载及索引增长空间。
-                var projectedStorageBytes = databaseBytes + payloadBytes + 4096;
-                if (maxStorageBytes > 0 && (currentBytes + payloadBytes > maxStorageBytes || projectedStorageBytes > maxStorageBytes))
-                {
-                    await transaction.CommitAsync(cancellationToken);
-                    return false;
-                }
+                currentPayloadBytes = Convert.ToInt64(await quotaCommand.ExecuteScalarAsync(cancellationToken), CultureInfo.InvariantCulture);
+            }
+
+            var databaseBytes = GetDatabaseStorageBytes();
+            var estimatedGrowthBytes = payloadBytes + 4096L;
+            // 队列配额覆盖数据库、WAL、共享内存和索引开销；另用卷可用空间守住系统预留余量。
+            var projectedStorageBytes = databaseBytes + estimatedGrowthBytes;
+            if (maxStorageBytes > 0 &&
+                (currentPayloadBytes + payloadBytes > maxStorageBytes || projectedStorageBytes > maxStorageBytes))
+            {
+                GatewayInstrumentation.RecordQueueCapacityRejection("queue_quota");
+                await transaction.CommitAsync(cancellationToken);
+                return false;
+            }
+
+            if (!HasAvailableDiskSpace(estimatedGrowthBytes))
+            {
+                GatewayInstrumentation.RecordQueueCapacityRejection("free_space");
+                await transaction.CommitAsync(cancellationToken);
+                return false;
             }
 
             await using var command = connection.CreateCommand();
@@ -210,6 +261,11 @@ public sealed class SqliteReliableMessageStore : IReliableMessageStore
             await command.ExecuteNonQueryAsync(cancellationToken);
             await transaction.CommitAsync(cancellationToken);
             return true;
+        }
+        catch (SqliteException)
+        {
+            GatewayInstrumentation.RecordQueuePersistenceFailure();
+            throw;
         }
         finally
         {
@@ -244,7 +300,7 @@ public sealed class SqliteReliableMessageStore : IReliableMessageStore
         int maxRetries,
         CancellationToken cancellationToken)
     {
-        await _writeLock.WaitAsync(cancellationToken);
+        await AcquireWriteLockAsync(cancellationToken);
         try
         {
             await using var connection = await OpenConnectionAsync(cancellationToken);
@@ -453,7 +509,7 @@ public sealed class SqliteReliableMessageStore : IReliableMessageStore
 
     public async Task CleanupAsync(DateTimeOffset now, TimeSpan terminalRetention, CancellationToken cancellationToken = default)
     {
-        await _writeLock.WaitAsync(cancellationToken);
+        await AcquireWriteLockAsync(cancellationToken);
         try
         {
             await using var connection = await OpenConnectionAsync(cancellationToken);
@@ -511,7 +567,7 @@ public sealed class SqliteReliableMessageStore : IReliableMessageStore
 
     public async Task CheckpointAsync(CancellationToken cancellationToken = default)
     {
-        await _writeLock.WaitAsync(cancellationToken);
+        await AcquireWriteLockAsync(cancellationToken);
         try
         {
             await using var connection = await OpenConnectionAsync(cancellationToken);
@@ -522,7 +578,7 @@ public sealed class SqliteReliableMessageStore : IReliableMessageStore
 
     private async Task<int> ExecuteWriteAsync(string sql, Action<SqliteCommand> configure, CancellationToken cancellationToken)
     {
-        await _writeLock.WaitAsync(cancellationToken);
+        await AcquireWriteLockAsync(cancellationToken);
         try
         {
             await using var connection = await OpenConnectionAsync(cancellationToken);
@@ -589,7 +645,8 @@ public sealed class SqliteReliableMessageStore : IReliableMessageStore
         command.Parameters.AddWithValue("$now", Format(now));
         command.Parameters.AddWithValue("$channelId", channelId);
         command.Parameters.AddWithValue("$generation", (object?)channelGeneration ?? DBNull.Value);
-        await command.ExecuteNonQueryAsync(cancellationToken);
+        var recovered = await command.ExecuteNonQueryAsync(cancellationToken);
+        GatewayInstrumentation.RecordDeliveryLeaseExpired(recovered);
     }
 
     private static async Task ExpireDueMessagesAsync(
@@ -644,9 +701,18 @@ public sealed class SqliteReliableMessageStore : IReliableMessageStore
     {
         var connection = new SqliteConnection(_connectionString);
         await connection.OpenAsync(cancellationToken);
-        await ExecuteAsync(connection, null, "PRAGMA busy_timeout=5000;", cancellationToken);
+        await ExecuteAsync(connection, null, $"PRAGMA busy_timeout={_sqliteBusyTimeoutMs};", cancellationToken);
         await ExecuteAsync(connection, null, "PRAGMA synchronous=FULL;", cancellationToken);
         return connection;
+    }
+
+    private async Task AcquireWriteLockAsync(CancellationToken cancellationToken)
+    {
+        if (await _writeLock.WaitAsync(_writeLockWaitTimeout, cancellationToken).ConfigureAwait(false))
+            return;
+
+        GatewayInstrumentation.RecordQueueWriteLockTimeout();
+        throw new TimeoutException($"等待 SQLite 可靠队列写入闸门超过 {_writeLockWaitTimeout.TotalMilliseconds:F0}ms。");
     }
 
     private long GetDatabaseStorageBytes()
@@ -659,6 +725,36 @@ public sealed class SqliteReliableMessageStore : IReliableMessageStore
             catch (DirectoryNotFoundException) { }
         }
         return total;
+    }
+
+    /// <summary>只有确认写入增长后仍保留系统余量，才允许可靠入口接受新负载。</summary>
+    private bool HasAvailableDiskSpace(long estimatedGrowthBytes)
+    {
+        try
+        {
+            var availableBytes = _availableFreeSpaceProvider(_databasePath);
+            if (!availableBytes.HasValue)
+                return false;
+
+            var requiredBytes = checked(Math.Max(0, estimatedGrowthBytes) + _minimumFreeSpaceBytes);
+            return availableBytes.Value >= requiredBytes;
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException or OverflowException)
+        {
+            // 无法确认卷余量时不能向可靠入口返回“已持久接受”。
+            return false;
+        }
+    }
+
+    private static long? GetAvailableFreeSpace(string databasePath)
+    {
+        // Windows 通过盘符定位卷；类 Unix 系统需要完整路径才能识别挂载点。
+        var driveIdentifier = OperatingSystem.IsWindows() ? Path.GetPathRoot(databasePath) : databasePath;
+        if (string.IsNullOrWhiteSpace(driveIdentifier))
+            return null;
+
+        var volume = new DriveInfo(driveIdentifier);
+        return volume.IsReady ? volume.AvailableFreeSpace : null;
     }
 
     private static async Task ExecuteAsync(

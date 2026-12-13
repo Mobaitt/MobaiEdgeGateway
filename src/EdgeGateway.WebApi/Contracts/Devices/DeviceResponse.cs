@@ -1,4 +1,6 @@
 // 业务说明：本 Web API 模块处理设备配置、运行状态与生命周期的 HTTP 边界，校验请求和访问权限后调用应用业务并返回稳定契约。
+using EdgeGateway.Application.Collection.Models;
+
 namespace EdgeGateway.WebApi.Contracts.Devices;
 
 
@@ -46,6 +48,18 @@ public class DeviceResponse
     public int CurrentReconnectRound { get; set; }
     public int CurrentReconnectAttempt { get; set; }
     public bool IsConnected { get; set; }
+    /// <summary>采集任务结束、处理排空和逻辑会话释放的独立结果。</summary>
+    public bool CollectionStopped { get; set; }
+    public bool ProcessingDrained { get; set; }
+    public bool SessionReleased { get; set; }
+    /// <summary>逻辑会话释放后物理连接是否关闭、仍共享或被隔离。</summary>
+    public string PhysicalConnectionState { get; set; } = "Unknown";
+    public string[] ShutdownFailureDetails { get; set; } = [];
+    /// <summary>当前设备会话的处理失败计数和最近一次脱敏摘要。</summary>
+    public long TotalProcessingFailures { get; set; }
+    public long ConsecutiveProcessingFailures { get; set; }
+    public ProcessingFailureSummary? LastProcessingFailure { get; set; }
+    public ProcessingFailureSummary[] RecentProcessingFailures { get; set; } = [];
     public int DataPointCount { get; set; }
     public DateTime CreatedAt { get; set; }
     public DateTime UpdatedAt { get; set; }

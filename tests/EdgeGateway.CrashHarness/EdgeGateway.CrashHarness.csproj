@@ -7,6 +7,8 @@
     <Nullable>enable</Nullable>
   </PropertyGroup>
   <ItemGroup>
+    <!-- 直接使用 SQLite 事务创建提交前崩溃窗口，验证未提交记录不会被重启队列读取。 -->
+    <PackageReference Include="Microsoft.Data.Sqlite" Version="10.0.16" />
     <ProjectReference Include="../../src/EdgeGateway.Application/EdgeGateway.Application.csproj" />
     <ProjectReference Include="../../src/EdgeGateway.Host/EdgeGateway.Host.csproj" />
     <ProjectReference Include="../../src/EdgeGateway.Infrastructure/EdgeGateway.Infrastructure.csproj" />

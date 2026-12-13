@@ -43,6 +43,7 @@ public class DataPointControlService
     /// </summary>
     public async Task<object?> ControlAsync(int deviceId, int dataPointId, object? value, CancellationToken cancellationToken = default, string? actor = null)
     {
+        using var controlOperation = _collectionService.BeginControlOperation(deviceId);
         var commandId = Guid.NewGuid().ToString("N");
         using var commandDeadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         commandDeadline.CancelAfter(TimeSpan.FromSeconds(30));
@@ -104,13 +105,13 @@ public class DataPointControlService
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
-                await _collectionService.OverrideDataPointValueAsync(dataPoint, null, device.Code, DataQuality.Bad);
+                await _collectionService.OverrideDataPointValueAsync(dataPoint, null, device.Code, DataQuality.Bad, controlOperation);
                 throw new UnknownControlOutcomeException("Write completed, but read-back failed; the device value is unconfirmed. Read the current device value before retrying.", ex);
             }
 
             actualValue = readBack?.Value;
             var quality = actualValue == null ? DataQuality.Bad : readBack!.Quality;
-            await _collectionService.OverrideDataPointValueAsync(dataPoint, actualValue, device.Code, quality);
+            await _collectionService.OverrideDataPointValueAsync(dataPoint, actualValue, device.Code, quality, controlOperation);
             if (quality != DataQuality.Good)
                 throw new UnknownControlOutcomeException("Write completed, but read-back quality is not Good; the device value is unconfirmed. Read the current device value before retrying.");
             controlConfirmed = true;

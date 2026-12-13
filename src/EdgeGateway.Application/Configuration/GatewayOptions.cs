@@ -36,6 +36,16 @@ public class GatewayOptions
     /// 演示模式配置
     /// </summary>
     public DemoModeOptions DemoMode { get; set; } = new();
+
+    /// <summary>网关关停总时限；全部阶段共享同一个单调时钟预算。</summary>
+    public ShutdownOptions Shutdown { get; set; } = new();
+}
+
+/// <summary>限制网关从关闭屏障建立到发送资源清理的总等待时间。</summary>
+public sealed class ShutdownOptions
+{
+    /// <summary>关停总预算秒数，默认 120 秒；部署宿主应配置更长的外层停止宽限。</summary>
+    public int TotalTimeoutSeconds { get; set; } = 120;
 }
 
 /// <summary>单个边缘网关实例的稳定标识。</summary>
@@ -89,6 +99,12 @@ public class CollectionOptions
     /// 说明：防止采集间隔过长导致数据不及时
     /// </summary>
     public int MaxPollingIntervalMs { get; set; } = 60000;
+
+    /// <summary>每台设备保留的最近处理失败摘要条数，限制诊断内存占用。</summary>
+    public int RecentProcessingFailureCapacity { get; set; } = 100;
+
+    /// <summary>单条处理失败摘要的消息字符上限，避免异常文本携带大对象内容。</summary>
+    public int ProcessingFailureMessageLimit { get; set; } = 512;
 }
 
 /// <summary>
@@ -123,6 +139,12 @@ public class SendOptions
     /// 说明：限制并发发送数量，防止并发过高影响性能
     /// </summary>
     public int MaxConcurrentChannels { get; set; } = 10;
+
+    /// <summary>发送 Worker 等待全局并发许可的最长时间；超时不领取可靠消息租约。</summary>
+    public int PermitWaitTimeoutMs { get; set; } = 5000;
+
+    /// <summary>发送超时后等待驱动实际退出的宽限期；超出后保留许可并隔离通道。</summary>
+    public int DriverExitGraceMs { get; set; } = 2000;
 }
 
 /// <summary>独立 SQLite 可靠消息队列配置。</summary>
@@ -153,6 +175,15 @@ public class ReliableQueueOptions
 
     /// <summary>WAL checkpoint 间隔。</summary>
     public int CheckpointIntervalMinutes { get; set; } = 60;
+
+    /// <summary>单进程内等待可靠队列写入闸门的最长时间，超时后拒绝当前操作。</summary>
+    public int WriteLockWaitTimeoutMs { get; set; } = 5000;
+
+    /// <summary>SQLite 因其他连接占用数据库时的写锁等待上限；驱动命令超时按整秒向上取整。</summary>
+    public int SqliteBusyTimeoutMs { get; set; } = 5000;
+
+    /// <summary>为系统日志和其他网关数据预留的最低磁盘空间；低于此余量时拒收新可靠消息。</summary>
+    public long MinimumFreeSpaceBytes { get; set; } = 16L * 1024 * 1024;
 
     /// <summary>指数退避起始毫秒。</summary>
     public int RetryBaseDelayMs { get; set; } = 1000;

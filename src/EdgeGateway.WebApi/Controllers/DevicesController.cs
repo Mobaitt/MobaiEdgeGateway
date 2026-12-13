@@ -589,8 +589,7 @@ public class DevicesController : ControllerBase
     {
         var controlValue = ConvertJsonValue(req.Value);
         var actor = User.Identity?.Name ?? "unknown";
-        _logger.LogInformation("Point control requested by {Actor}: Tag={Tag}, RequestedValue={RequestedValue}",
-            actor, req.Tag, controlValue);
+        _logger.LogInformation("Point control requested by {Actor}: Tag={Tag}", actor, req.Tag);
 
         (EdgeGateway.Domain.DataPoints.DataPoint DataPoint, object? Value) result;
         try
@@ -599,13 +598,12 @@ public class DevicesController : ControllerBase
         }
         catch (Exception exception)
         {
-            _logger.LogWarning(exception, "Point control failed for {Actor}: Tag={Tag}, RequestedValue={RequestedValue}",
-                actor, req.Tag, controlValue);
+            _logger.LogWarning(exception, "Point control failed for {Actor}: Tag={Tag}", actor, req.Tag);
             throw;
         }
 
-        _logger.LogInformation("Point control confirmed for {Actor}: DeviceId={DeviceId}, PointId={PointId}, Tag={Tag}, RequestedValue={RequestedValue}, ReadBackValue={ReadBackValue}",
-            actor, result.DataPoint.DeviceId, result.DataPoint.Id, result.DataPoint.Tag, controlValue, result.Value);
+        _logger.LogInformation("Point control confirmed for {Actor}: DeviceId={DeviceId}, PointId={PointId}, Tag={Tag}",
+            actor, result.DataPoint.DeviceId, result.DataPoint.Id, result.DataPoint.Tag);
 
         var response = new DataPointRealtimeResponse
         {
@@ -733,6 +731,15 @@ public class DevicesController : ControllerBase
         target.CurrentReconnectRound = runtimeStatus.CurrentReconnectRound;
         target.CurrentReconnectAttempt = runtimeStatus.CurrentReconnectAttempt;
         target.IsConnected = runtimeStatus.IsConnected;
+        target.CollectionStopped = runtimeStatus.CollectionStopped;
+        target.ProcessingDrained = runtimeStatus.ProcessingDrained;
+        target.SessionReleased = runtimeStatus.SessionReleased;
+        target.PhysicalConnectionState = runtimeStatus.PhysicalConnectionState.ToString();
+        target.ShutdownFailureDetails = runtimeStatus.FailureDetails.ToArray();
+        target.TotalProcessingFailures = runtimeStatus.TotalProcessingFailures;
+        target.ConsecutiveProcessingFailures = runtimeStatus.ConsecutiveProcessingFailures;
+        target.LastProcessingFailure = runtimeStatus.LastProcessingFailure;
+        target.RecentProcessingFailures = runtimeStatus.RecentProcessingFailures.ToArray();
     }
 
     private static string? ValidateModbusSettings(
@@ -774,6 +781,15 @@ public class DevicesController : ControllerBase
         target.CurrentReconnectRound = runtimeStatus.CurrentReconnectRound;
         target.CurrentReconnectAttempt = runtimeStatus.CurrentReconnectAttempt;
         target.IsConnected = runtimeStatus.IsConnected;
+        target.CollectionStopped = runtimeStatus.CollectionStopped;
+        target.ProcessingDrained = runtimeStatus.ProcessingDrained;
+        target.SessionReleased = runtimeStatus.SessionReleased;
+        target.PhysicalConnectionState = runtimeStatus.PhysicalConnectionState.ToString();
+        target.ShutdownFailureDetails = runtimeStatus.FailureDetails.ToArray();
+        target.TotalProcessingFailures = runtimeStatus.TotalProcessingFailures;
+        target.ConsecutiveProcessingFailures = runtimeStatus.ConsecutiveProcessingFailures;
+        target.LastProcessingFailure = runtimeStatus.LastProcessingFailure;
+        target.RecentProcessingFailures = runtimeStatus.RecentProcessingFailures.ToArray();
     }
 
     private static DataPointResponse MapDataPointToResponse(DataPoint dp, string deviceName) => new()

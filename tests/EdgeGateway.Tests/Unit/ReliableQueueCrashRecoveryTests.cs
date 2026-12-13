@@ -10,6 +10,30 @@ namespace EdgeGateway.Tests.Unit;
 /// <summary>验证真实进程崩溃后的可靠消息持久化和幂等恢复行为。</summary>
 public sealed class ReliableQueueCrashRecoveryTests
 {
+    /// <summary>事务提交前强制终止子进程后，重启必须看不到未确认接受的消息。</summary>
+    [Fact]
+    public async Task CrashBeforeCommit_DoesNotExposeUncommittedMessage()
+    {
+        var directory = CreateTemporaryDirectory();
+        var databasePath = Path.Combine(directory, "reliable.db");
+        try
+        {
+            await KillAfterSignalAsync("precommit", databasePath, "PRECOMMIT");
+
+            var restartedStore = new SqliteReliableMessageStore(databasePath);
+            await restartedStore.InitializeAsync();
+            var generation = await restartedStore.ActivateChannelGenerationAsync(17, "test-channel-v1");
+            var recovered = await restartedStore.ClaimNextAsync(17, "test-channel-v1", generation, DateTimeOffset.UtcNow, DateTimeOffset.UtcNow.AddSeconds(30), 3);
+
+            Assert.Null(recovered);
+        }
+        finally
+        {
+            SqliteConnection.ClearAllPools();
+            Directory.Delete(directory, recursive: true);
+        }
+    }
+
     [Fact]
     public async Task CrashAfterCommit_ReplaysCommittedMessage()
     {
@@ -21,11 +45,100 @@ public sealed class ReliableQueueCrashRecoveryTests
 
             var restartedStore = new SqliteReliableMessageStore(databasePath);
             await restartedStore.InitializeAsync();
-            var replayed = await restartedStore.ClaimNextAsync(17, DateTimeOffset.UtcNow, DateTimeOffset.UtcNow.AddSeconds(30), 3);
+            var generation = await restartedStore.ActivateChannelGenerationAsync(17, "test-channel-v1");
+            var replayed = await restartedStore.ClaimNextAsync(17, "test-channel-v1", generation, DateTimeOffset.UtcNow, DateTimeOffset.UtcNow.AddSeconds(30), 3);
 
             Assert.NotNull(replayed);
             Assert.Equal("crash-window-stable-id", replayed.MessageId);
             Assert.Equal("{\"value\":42}", replayed.Payload);
+        }
+        finally
+        {
+            SqliteConnection.ClearAllPools();
+            Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    /// <summary>外部发送已成功而 ACK 尚未落库时崩溃，队列必须保留消息并允许至少一次重投。</summary>
+    [Fact]
+    public async Task CrashAfterExternalSendBeforeAcknowledgement_AllowsExpectedDuplicateDelivery()
+    {
+        var directory = CreateTemporaryDirectory();
+        var databasePath = Path.Combine(directory, "reliable.db");
+        try
+        {
+            await KillAfterSignalAsync("sent-before-ack", databasePath, "SENT_BEFORE_ACK");
+
+            Assert.Equal("crash-window-stable-id", await File.ReadAllTextAsync(databasePath + ".send-marker"));
+
+            var restartedStore = new SqliteReliableMessageStore(databasePath);
+            await restartedStore.InitializeAsync();
+            var generation = await restartedStore.ActivateChannelGenerationAsync(17, "test-channel-v1");
+            var recoveryTime = DateTimeOffset.UtcNow.AddSeconds(5);
+            var redelivered = await restartedStore.ClaimNextAsync(
+                17, "test-channel-v1", generation, recoveryTime, recoveryTime.AddSeconds(30), 3);
+
+            Assert.NotNull(redelivered);
+            Assert.Equal("crash-window-stable-id", redelivered.MessageId);
+            Assert.Equal(1, redelivered.RetryCount);
+        }
+        finally
+        {
+            SqliteConnection.ClearAllPools();
+            Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    /// <summary>恢复旧队列备份后激活新目标时，旧代际可靠消息不得被投递到新目标。</summary>
+    [Fact]
+    public async Task RestoredQueueWithOldGeneration_IsQuarantinedBeforeNewTargetCanClaim()
+    {
+        var directory = CreateTemporaryDirectory();
+        var sourcePath = Path.Combine(directory, "source-queue.db");
+        var restoredPath = Path.Combine(directory, "restored-queue.db");
+        try
+        {
+            var sourceStore = new SqliteReliableMessageStore(sourcePath);
+            await sourceStore.InitializeAsync();
+            var oldGeneration = await sourceStore.ActivateChannelGenerationAsync(17, "target-a-v1");
+            var message = CreateMessage(DateTimeOffset.UtcNow);
+            message.ChannelVersion = "target-a-v1";
+            message.ChannelGeneration = oldGeneration;
+            Assert.True(await sourceStore.EnqueueAsync(message, 1024 * 1024, TimeSpan.FromDays(1)));
+
+            SqliteConnection.ClearAllPools();
+            await using (var source = new SqliteConnection(new SqliteConnectionStringBuilder
+            {
+                DataSource = sourcePath,
+                Pooling = false
+            }.ToString()))
+            await using (var backup = new SqliteConnection(new SqliteConnectionStringBuilder
+            {
+                DataSource = restoredPath,
+                Pooling = false
+            }.ToString()))
+            {
+                await source.OpenAsync();
+                await backup.OpenAsync();
+                source.BackupDatabase(backup);
+            }
+
+            SqliteConnection.ClearAllPools();
+            var restoredStore = new SqliteReliableMessageStore(restoredPath);
+            await restoredStore.InitializeAsync();
+            var newGeneration = await restoredStore.ActivateChannelGenerationAsync(17, "target-b-v1");
+            var statistics = await restoredStore.GetStatisticsAsync();
+
+            Assert.Equal(oldGeneration + 1, newGeneration);
+            Assert.Equal(1, statistics.DeadLetterCount);
+            Assert.Equal(0, statistics.PendingCount);
+            Assert.Null(await restoredStore.ClaimNextAsync(
+                17,
+                "target-b-v1",
+                newGeneration,
+                DateTimeOffset.UtcNow,
+                DateTimeOffset.UtcNow.AddSeconds(30),
+                3));
         }
         finally
         {
@@ -45,11 +158,13 @@ public sealed class ReliableQueueCrashRecoveryTests
 
             var restartedStore = new SqliteReliableMessageStore(databasePath);
             await restartedStore.InitializeAsync();
-            Assert.Null(await restartedStore.ClaimNextAsync(17, DateTimeOffset.UtcNow, DateTimeOffset.UtcNow.AddSeconds(30), 3));
+            var generation = await restartedStore.ActivateChannelGenerationAsync(17, "test-channel-v1");
+            Assert.Null(await restartedStore.ClaimNextAsync(17, "test-channel-v1", generation, DateTimeOffset.UtcNow, DateTimeOffset.UtcNow.AddSeconds(30), 3));
 
             var sameMessage = CreateMessage(DateTimeOffset.UtcNow);
+            sameMessage.ChannelGeneration = generation;
             Assert.True(await restartedStore.EnqueueAsync(sameMessage, 1024 * 1024, TimeSpan.FromDays(1)));
-            Assert.Null(await restartedStore.ClaimNextAsync(17, DateTimeOffset.UtcNow, DateTimeOffset.UtcNow.AddSeconds(30), 3));
+            Assert.Null(await restartedStore.ClaimNextAsync(17, "test-channel-v1", generation, DateTimeOffset.UtcNow, DateTimeOffset.UtcNow.AddSeconds(30), 3));
         }
         finally
         {
@@ -67,12 +182,15 @@ public sealed class ReliableQueueCrashRecoveryTests
         {
             var store = new SqliteReliableMessageStore(databasePath);
             await store.InitializeAsync();
+            var generation = await store.ActivateChannelGenerationAsync(17, "test-channel-v1");
             var createdAt = DateTimeOffset.UtcNow.AddMinutes(-1);
-            Assert.True(await store.EnqueueAsync(CreateMessage(createdAt), 1024 * 1024, TimeSpan.FromDays(1)));
-            Assert.NotNull(await store.ClaimNextAsync(17, createdAt, createdAt.AddSeconds(5), 3));
+            var message = CreateMessage(createdAt);
+            message.ChannelGeneration = generation;
+            Assert.True(await store.EnqueueAsync(message, 1024 * 1024, TimeSpan.FromDays(1)));
+            Assert.NotNull(await store.ClaimNextAsync(17, "test-channel-v1", generation, createdAt, createdAt.AddSeconds(5), 3));
 
             var leaseRecoveredAt = createdAt.AddSeconds(6);
-            var recovered = await store.ClaimNextAsync(17, leaseRecoveredAt, leaseRecoveredAt.AddSeconds(30), 3);
+            var recovered = await store.ClaimNextAsync(17, "test-channel-v1", generation, leaseRecoveredAt, leaseRecoveredAt.AddSeconds(30), 3);
 
             Assert.NotNull(recovered);
             Assert.Equal("crash-window-stable-id", recovered.MessageId);
@@ -94,7 +212,10 @@ public sealed class ReliableQueueCrashRecoveryTests
         {
             var store = new SqliteReliableMessageStore(databasePath);
             await store.InitializeAsync();
-            Assert.True(await store.EnqueueAsync(CreateMessage(DateTimeOffset.UtcNow.AddMinutes(-2)), 1024 * 1024, TimeSpan.FromDays(1)));
+            var generation = await store.ActivateChannelGenerationAsync(17, "test-channel-v1");
+            var message = CreateMessage(DateTimeOffset.UtcNow.AddMinutes(-2));
+            message.ChannelGeneration = generation;
+            Assert.True(await store.EnqueueAsync(message, 1024 * 1024, TimeSpan.FromDays(1)));
 
             var statistics = await store.GetStatisticsAsync();
 
@@ -133,6 +254,11 @@ public sealed class ReliableQueueCrashRecoveryTests
             var outputTask = process.StandardOutput.ReadLineAsync();
             var errorTask = process.StandardError.ReadToEndAsync();
             var signal = await outputTask.WaitAsync(TimeSpan.FromSeconds(15));
+            if (signal is null)
+            {
+                var error = await errorTask.WaitAsync(TimeSpan.FromSeconds(2));
+                Assert.Fail($"可靠队列崩溃测试子进程未发出信号，退出码={process.ExitCode}，stderr={error}");
+            }
             Assert.Equal(expectedSignal, signal);
             process.Kill(entireProcessTree: true);
             await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(10));
@@ -154,6 +280,13 @@ public sealed class ReliableQueueCrashRecoveryTests
         var configuredHost = Environment.GetEnvironmentVariable("DOTNET_HOST_PATH");
         if (!string.IsNullOrWhiteSpace(configuredHost) && File.Exists(configuredHost))
             return configuredHost;
+
+        // 崩溃子进程应复用当前测试进程实际启动它的 .NET Host，避免 PATH 指向另一套运行时。
+        var currentHost = Environment.ProcessPath;
+        if (!string.IsNullOrWhiteSpace(currentHost) &&
+            File.Exists(currentHost) &&
+            string.Equals(Path.GetFileNameWithoutExtension(currentHost), "dotnet", StringComparison.OrdinalIgnoreCase))
+            return currentHost;
 
         var runtimeDirectory = new DirectoryInfo(System.Runtime.InteropServices.RuntimeEnvironment.GetRuntimeDirectory());
         var dotnetRoot = runtimeDirectory.Parent?.Parent?.Parent?.FullName;

@@ -164,6 +164,68 @@ public sealed class ReliableIngressTests
     }
 
     [Fact]
+    public async Task AToBToARouteChangeDoesNotRebindAnAlreadyCapturedSnapshot()
+    {
+        var store = new InMemoryReliableStore();
+        await using var context = await GatewayTestContext.CreateAsync(services => services.AddSingleton<IReliableMessageStore>(store));
+        var point = await context.AddPointAsync();
+        var channel = new Channel
+        {
+            Code = "aba-reliable-route",
+            Name = "ABA reliable route",
+            Protocol = SendProtocol.LocalFile,
+            Endpoint = "destination-a",
+            IsEnabled = true,
+            EnableOfflineStorage = true
+        };
+        context.Db.Channels.Add(channel);
+        await context.Db.SaveChangesAsync();
+        context.Db.ChannelDataPointMappings.Add(new ChannelDataPointMapping
+        {
+            ChannelId = channel.Id,
+            DataPointId = point.Id,
+            IsEnabled = true
+        });
+        await context.Db.SaveChangesAsync();
+        await context.Sender.InitializeChannelsAsync();
+
+        var snapshot = new CollectedData
+        {
+            DataPointId = point.Id,
+            DeviceId = point.DeviceId,
+            Tag = point.Tag,
+            DataPointName = point.Name,
+            Value = 42,
+            Quality = DataQuality.Good,
+            Timestamp = DateTime.UtcNow
+        };
+        using var releaseEnumeration = new ManualResetEventSlim();
+        var gatedInput = new GatedCollectedDataEnumerable(snapshot, releaseEnumeration);
+        var dispatch = Task.Run(() => context.Sender.DispatchWithResultAsync(gatedInput));
+        try
+        {
+            await gatedInput.EnumerationStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+            channel.Endpoint = "destination-b";
+            await context.Db.SaveChangesAsync();
+            await context.Sender.RefreshChannelsCacheForceAsync();
+
+            channel.Endpoint = "destination-a";
+            await context.Db.SaveChangesAsync();
+            await context.Sender.RefreshChannelsCacheForceAsync();
+        }
+        finally
+        {
+            releaseEnumeration.Set();
+        }
+
+        var result = Assert.Single(await dispatch.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.Equal(IngressStatus.Rejected, result.Status);
+        Assert.Contains("代际", result.Reason, StringComparison.Ordinal);
+        Assert.Empty(store.Messages);
+    }
+
+    [Fact]
     public async Task DisposeWaitsForAcceptedReliableIngressAndRejectsLaterSnapshots()
     {
         var store = new InMemoryReliableStore(blockEnqueue: true);
@@ -272,11 +334,25 @@ public sealed class ReliableIngressTests
     private sealed class InMemoryReliableStore(bool blockEnqueue = false, bool failEnqueue = false) : IReliableMessageStore
     {
         private readonly List<ReliableQueueMessage> _messages = [];
+        private readonly Dictionary<int, (string Version, long Generation)> _activeGenerations = [];
         private readonly object _sync = new();
         public IReadOnlyList<ReliableQueueMessage> Messages { get { lock (_sync) return _messages.ToArray(); } }
         public TaskCompletionSource EnqueueStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public TaskCompletionSource ReleaseEnqueue { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public Task InitializeAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
+
+        public Task<long> ActivateChannelGenerationAsync(int channelId, string channelVersion, CancellationToken cancellationToken = default)
+        {
+            lock (_sync)
+            {
+                if (!_activeGenerations.TryGetValue(channelId, out var active))
+                    active = (channelVersion, 1);
+                else if (!string.Equals(active.Version, channelVersion, StringComparison.Ordinal))
+                    active = (channelVersion, checked(active.Generation + 1));
+                _activeGenerations[channelId] = active;
+                return Task.FromResult(active.Generation);
+            }
+        }
 
         public async Task<bool> EnqueueAsync(ReliableQueueMessage message, long maxStorageBytes, TimeSpan terminalRetention, CancellationToken cancellationToken = default)
         {
@@ -297,6 +373,24 @@ public sealed class ReliableIngressTests
         public Task CleanupAsync(DateTimeOffset now, TimeSpan terminalRetention, CancellationToken cancellationToken = default) => Task.CompletedTask;
         public Task<ReliableQueueStatistics> GetStatisticsAsync(CancellationToken cancellationToken = default) => Task.FromResult(new ReliableQueueStatistics(_messages.Count, 0, 0, 0, 0));
         public Task CheckpointAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
+    }
+
+    /// <summary>在数据枚举开始处暂停派发，稳定复现缓存快照取得后发生的配置回滚时序。</summary>
+    private sealed class GatedCollectedDataEnumerable(CollectedData data, ManualResetEventSlim release) : IEnumerable<CollectedData>
+    {
+        public TaskCompletionSource EnumerationStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public IEnumerator<CollectedData> GetEnumerator() => Enumerate().GetEnumerator();
+
+        System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => GetEnumerator();
+
+        private IEnumerable<CollectedData> Enumerate()
+        {
+            EnumerationStarted.TrySetResult();
+            if (!release.Wait(TimeSpan.FromSeconds(10)))
+                throw new TimeoutException("测试未及时释放路由快照枚举屏障。");
+            yield return data;
+        }
     }
 
     /// <summary>只拒绝指定通道的持久化请求，用于核实其余已接受路由不会被重复提交。</summary>

@@ -18,7 +18,10 @@ public interface IDataCollectionRuntime
         DataPoint dataPoint,
         object? value,
         string deviceCode,
-        DataQuality? quality = null);
+        DataQuality? quality = null,
+        IDisposable? controlOperation = null);
+    /// <summary>在设备控制开始前申请关闭屏障许可，关闭时等待该设备已受理的控制结果。</summary>
+    IDisposable BeginControlOperation(int deviceId);
     Task StartAllAsync(CancellationToken cancellationToken);
     /// <summary>先于宿主取消令牌建立关闭屏障，拒绝新的采集运行时和控制回读。</summary>
     void BeginShutdown();

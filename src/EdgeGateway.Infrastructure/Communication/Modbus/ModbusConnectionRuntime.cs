@@ -2,6 +2,7 @@
 using EdgeGateway.Domain.Connections;
 using EdgeGateway.Domain.Devices;
 using EdgeGateway.Domain.Modbus;
+using EdgeGateway.Application.Abstractions.Collection;
 using EdgeGateway.Application.Diagnostics;
 using System.Diagnostics;
 
@@ -79,16 +80,16 @@ public sealed class ModbusConnectionRuntime
         }
     }
 
-    private async ValueTask ReleaseAsync(RuntimeEntry entry)
+    private async ValueTask<PhysicalConnectionState> ReleaseAsync(RuntimeEntry entry)
     {
         lock (_sync)
         {
             if (entry.ReferenceCount <= 0)
-                return;
+                return GetPhysicalConnectionStateLocked(entry);
 
             entry.ReferenceCount--;
             if (entry.ReferenceCount > 0)
-                return;
+                return PhysicalConnectionState.SharedInUse;
 
             entry.IsClosing = true;
         }
@@ -104,6 +105,7 @@ public sealed class ModbusConnectionRuntime
             // 关闭占用物理总线的最终任务不接收调用者令牌，但调用者等待最长五秒。
             await closeTask.WaitAsync(_physicalCloseTimeout).ConfigureAwait(false);
             CompletePhysicalClose(entry);
+            return PhysicalConnectionState.Closed;
         }
         catch (TimeoutException)
         {
@@ -150,6 +152,8 @@ public sealed class ModbusConnectionRuntime
         {
             if (_entries.TryGetValue(entry.Key, out var current) && ReferenceEquals(current, entry))
                 _entries.Remove(entry.Key);
+            entry.IsClosed = true;
+            entry.IsClosing = false;
             entry.IsFaulted = false;
             entry.Closed.TrySetResult();
         }
@@ -166,6 +170,23 @@ public sealed class ModbusConnectionRuntime
         }
         if (newlyFaulted)
             GatewayInstrumentation.RecordConnectionCloseFault();
+    }
+
+    private PhysicalConnectionState GetPhysicalConnectionState(RuntimeEntry entry)
+    {
+        lock (_sync)
+            return GetPhysicalConnectionStateLocked(entry);
+    }
+
+    private static PhysicalConnectionState GetPhysicalConnectionStateLocked(RuntimeEntry entry)
+    {
+        if (entry.IsFaulted)
+            return PhysicalConnectionState.Quarantined;
+        if (entry.IsClosing)
+            return PhysicalConnectionState.Closing;
+        if (entry.IsClosed)
+            return PhysicalConnectionState.Closed;
+        return entry.ReferenceCount > 0 ? PhysicalConnectionState.SharedInUse : PhysicalConnectionState.Unknown;
     }
 
     private static string BuildRuntimeKey(Connection connection, int deviceId) =>
@@ -228,6 +249,8 @@ public sealed class ModbusConnectionRuntime
         private readonly ModbusConnectionRuntime _owner;
         private readonly RuntimeEntry _entry;
         private int _released;
+        internal PhysicalConnectionState PhysicalConnectionState =>
+            Volatile.Read(ref _released) == 0 ? PhysicalConnectionState.Unknown : _owner.GetPhysicalConnectionState(_entry);
 
         internal Lease(ModbusConnectionRuntime owner, RuntimeEntry entry)
         {
@@ -300,6 +323,7 @@ public sealed class ModbusConnectionRuntime
         public int ReferenceCount { get; set; } = 1;
         public bool IsClosing { get; set; }
         public bool IsFaulted { get; set; }
+        public bool IsClosed { get; set; }
     }
 }
 

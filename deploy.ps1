@@ -25,6 +25,8 @@ $ContainerName = 'mobai-edge-gateway'
 $PreviousContainerName = "$ContainerName-previous"
 $DataVolume = 'mobai-edge-gateway-data'
 $OutputVolume = 'mobai-edge-gateway-output'
+# Docker 的强制终止宽限覆盖网关 120 秒预算和宿主 15 秒收尾空间。
+$StopGracePeriodSeconds = 150
 $Port = if ([string]::IsNullOrWhiteSpace($env:EDGE_GATEWAY_PORT)) { '5000' } else { $env:EDGE_GATEWAY_PORT }
 $DemoModeEnabled = if ([string]::IsNullOrWhiteSpace($env:DEMO_MODE_ENABLED)) { 'true' } else { $env:DEMO_MODE_ENABLED }
 $EnvironmentFile = if ([string]::IsNullOrWhiteSpace($env:EDGE_GATEWAY_ENV_FILE)) { Join-Path $ProjectRoot 'deploy\gateway.env' } else { [System.IO.Path]::GetFullPath($env:EDGE_GATEWAY_ENV_FILE, $ProjectRoot) }
@@ -201,7 +203,7 @@ try {
         if (Test-ContainerExists -Name $PreviousContainerName) {
             Invoke-Docker -Arguments @('container', 'rm', '--force', $PreviousContainerName)
         }
-        Invoke-Docker -Arguments @('stop', '--time', '30', $ContainerName)
+        Invoke-Docker -Arguments @('stop', '--time', "$StopGracePeriodSeconds", $ContainerName)
         $OldContainerStopped = $true
         Invoke-Docker -Arguments @('container', 'rename', $ContainerName, $PreviousContainerName)
         $OldContainerMoved = $true
@@ -216,6 +218,7 @@ try {
     $DockerRunArguments = @(
         'run', '-d',
         '--name', $ContainerName,
+        '--stop-timeout', "$StopGracePeriodSeconds",
         '--restart', 'unless-stopped',
         '--label', "mobai-edge-gateway.commit=$Commit",
         '--publish', $PortMapping,

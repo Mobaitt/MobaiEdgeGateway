@@ -36,6 +36,25 @@ public sealed class WebSocketAuthorizationTests
         Assert.Equal(StatusCodes.Status400BadRequest, context.Response.StatusCode);
     }
 
+    /// <summary>浏览器携带未配置的跨站 Origin 时，必须在接受 WebSocket 握手前拒绝。</summary>
+    [Fact]
+    public async Task AuthenticatedReadOnlyUserWithForeignOriginIsRejectedBeforeHandshake()
+    {
+        var context = CreateRequestContext("datapoint:read");
+        context.Request.Scheme = "https";
+        context.Request.Host = new HostString("gateway.example.local");
+        context.Request.Headers.Origin = "https://untrusted.example";
+        var socketFeature = new TestWebSocketFeature(new WaitingWebSocket());
+        context.Features.Set<IHttpWebSocketFeature>(socketFeature);
+
+        await CreateMiddleware().InvokeAsync(
+            context,
+            new WebSocketConnectionManager(NullLogger<WebSocketConnectionManager>.Instance));
+
+        Assert.Equal(StatusCodes.Status403Forbidden, context.Response.StatusCode);
+        Assert.False(socketFeature.AcceptCalled);
+    }
+
     [Fact]
     public async Task WebSocketSessionClosesWhenCookieTicketExpires()
     {
@@ -82,7 +101,12 @@ public sealed class WebSocketAuthorizationTests
     private sealed class TestWebSocketFeature(WaitingWebSocket socket) : IHttpWebSocketFeature
     {
         public bool IsWebSocketRequest => true;
-        public Task<WebSocket> AcceptAsync(WebSocketAcceptContext context) => Task.FromResult<WebSocket>(socket);
+        public bool AcceptCalled { get; private set; }
+        public Task<WebSocket> AcceptAsync(WebSocketAcceptContext context)
+        {
+            AcceptCalled = true;
+            return Task.FromResult<WebSocket>(socket);
+        }
     }
 
     private sealed class WaitingWebSocket : WebSocket

@@ -113,6 +113,8 @@ public sealed class DatabaseMigrationReliabilityTests
             await CreateLegacyModbusSchemaAsync(services, bitIndex: 4);
 
             await services.InitializeDatabaseAsync();
+            // 再次启动代表升级后的程序重开数据库，必须保持结构和点位映射不变。
+            await services.InitializeDatabaseAsync();
 
             var backups = Directory.GetFiles(directory, "gateway.db.before-migration-*.bak");
             Assert.Single(backups);

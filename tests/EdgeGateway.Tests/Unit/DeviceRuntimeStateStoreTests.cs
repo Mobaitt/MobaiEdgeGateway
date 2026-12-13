@@ -1,5 +1,6 @@
 // 业务说明：本测试模块围绕设备配置、运行状态与生命周期验证正常流程、异常处理和生命周期边界，确保问题能以自动化场景稳定复现。
 using EdgeGateway.Application.Devices.Runtime;
+using EdgeGateway.Application.Collection.Models;
 using EdgeGateway.Runtime.Devices;
 using Xunit;
 
@@ -62,6 +63,22 @@ public class DeviceRuntimeStateStoreTests
         Assert.Equal("sensor-2 timeout", state.LastError);
         Assert.Equal(15d, state.ReadFailureRatePercent);
         Assert.Equal(0, state.ConsecutiveReadFailures);
+    }
+
+    /// <summary>点位规则失败摘要保留最近固定数量，累计计数仍反映全部失败。</summary>
+    [Fact]
+    public void RuntimeState_KeepsBoundedRecentProcessingFailureSummaries()
+    {
+        var state = RuntimeDeviceState.Create(1, "Boiler-01");
+        for (var index = 0; index < 125; index++)
+            state.RecordProcessingFailure(new ProcessingFailureSummary(DateTimeOffset.UtcNow, "InvalidOperationException", $"failure-{index}"));
+
+        var snapshot = state.ToSnapshot();
+        Assert.Equal(125, snapshot.TotalProcessingFailures);
+        Assert.Equal(125, snapshot.ConsecutiveProcessingFailures);
+        Assert.Equal(100, snapshot.RecentProcessingFailures.Count);
+        Assert.Equal("failure-25", snapshot.RecentProcessingFailures[0].Message);
+        Assert.Equal("failure-124", snapshot.LastProcessingFailure?.Message);
     }
 
     [Fact]

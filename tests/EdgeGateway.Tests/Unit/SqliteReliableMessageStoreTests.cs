@@ -2,6 +2,7 @@
 using EdgeGateway.Application.Sending.Models;
 using EdgeGateway.Infrastructure.Persistence.Sqlite;
 using Microsoft.Data.Sqlite;
+using System.Reflection;
 using Xunit;
 
 namespace EdgeGateway.Tests.Unit;
@@ -15,12 +16,14 @@ public sealed class SqliteReliableMessageStoreTests
         var path = CreateDatabasePath();
         var store = new SqliteReliableMessageStore(path);
         await store.InitializeAsync();
+        var activeGeneration = await store.ActivateChannelGenerationAsync(4, "channel-version-a");
         var message = CreateMessage("stable-message", "channel-version-a", "{\"value\":42}");
+        message.ChannelGeneration = activeGeneration;
 
         Assert.True(await store.EnqueueAsync(message, 1_000_000, TimeSpan.FromDays(7)));
         Assert.True(await store.EnqueueAsync(message, 1, TimeSpan.FromDays(7)));
 
-        var conflictingMessage = CreateMessage("stable-message", "channel-version-b", "{\"value\":43}");
+        var conflictingMessage = CreateMessage("stable-message", "channel-version-a", "{\"value\":43}", activeGeneration);
         await Assert.ThrowsAsync<InvalidOperationException>(() =>
             store.EnqueueAsync(conflictingMessage, 1_000_000, TimeSpan.FromDays(7)));
 
@@ -35,24 +38,90 @@ public sealed class SqliteReliableMessageStoreTests
         var path = CreateDatabasePath();
         var store = new SqliteReliableMessageStore(path);
         await store.InitializeAsync();
+        var generation = await store.ActivateChannelGenerationAsync(4, "v1");
 
-        var accepted = await store.EnqueueAsync(CreateMessage("over-quota", "v1", "{\"value\":1}"), 1, TimeSpan.FromDays(7));
+        var message = CreateMessage("over-quota", "v1", "{\"value\":1}");
+        message.ChannelGeneration = generation;
+        var accepted = await store.EnqueueAsync(message, 1, TimeSpan.FromDays(7));
 
         Assert.False(accepted);
         Assert.Equal(0, (await store.GetStatisticsAsync()).PendingCount);
+    }
+
+    /// <summary>磁盘余量不足预留值时，可靠入口拒绝消息并保持队列中没有待发送记录。</summary>
+    [Fact]
+    public async Task DiskReserveRejectsNewMessageWithoutCreatingPendingAcceptance()
+    {
+        var path = CreateDatabasePath();
+        var store = new SqliteReliableMessageStore(
+            path,
+            writeLockWaitTimeoutMs: 5000,
+            sqliteBusyTimeoutMs: 5000,
+            minimumFreeSpaceBytes: 1_000_000,
+            availableFreeSpaceProvider: _ => 999_999);
+        await store.InitializeAsync();
+        var generation = await store.ActivateChannelGenerationAsync(4, "v1");
+        var message = CreateMessage("low-free-space", "v1", "{\"value\":1}", generation);
+
+        Assert.False(await store.EnqueueAsync(message, 1_000_000, TimeSpan.FromDays(7)));
+        Assert.Equal(0, (await store.GetStatisticsAsync()).PendingCount);
+    }
+
+    /// <summary>无法查询卷可用空间时保守拒绝可靠消息，避免把未能评估的负载报告为已接受。</summary>
+    [Fact]
+    public async Task UnknownDiskSpaceRejectsNewMessageWithoutCreatingPendingAcceptance()
+    {
+        var path = CreateDatabasePath();
+        var store = new SqliteReliableMessageStore(
+            path,
+            writeLockWaitTimeoutMs: 5000,
+            sqliteBusyTimeoutMs: 5000,
+            minimumFreeSpaceBytes: 0,
+            availableFreeSpaceProvider: _ => null);
+        await store.InitializeAsync();
+        var generation = await store.ActivateChannelGenerationAsync(4, "v1");
+        var message = CreateMessage("unknown-free-space", "v1", "{\"value\":1}", generation);
+
+        Assert.False(await store.EnqueueAsync(message, 1_000_000, TimeSpan.FromDays(7)));
+        Assert.Equal(0, (await store.GetStatisticsAsync()).PendingCount);
+    }
+
+    /// <summary>可靠队列进程内写锁等待超过配置上限时必须拒绝当前操作。</summary>
+    [Fact]
+    public async Task InProcessWriteLockWaitIsBounded()
+    {
+        var path = CreateDatabasePath();
+        var store = new SqliteReliableMessageStore(path, writeLockWaitTimeoutMs: 75);
+        await store.InitializeAsync();
+        var writeLock = (SemaphoreSlim)typeof(SqliteReliableMessageStore)
+            .GetField("_writeLock", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(store)!;
+        await writeLock.WaitAsync();
+
+        try
+        {
+            var startedAt = System.Diagnostics.Stopwatch.GetTimestamp();
+            await Assert.ThrowsAsync<TimeoutException>(() => store.ActivateChannelGenerationAsync(4, "v1"));
+            Assert.InRange(System.Diagnostics.Stopwatch.GetElapsedTime(startedAt).TotalMilliseconds, 50, 1000);
+        }
+        finally
+        {
+            writeLock.Release();
+        }
     }
 
     [Fact]
     public async Task SqliteWriterConflictRejectsAcceptanceAndAllowsRetryAfterRecovery()
     {
         var path = CreateDatabasePath();
-        var store = new SqliteReliableMessageStore(path);
+        var store = new SqliteReliableMessageStore(path, sqliteBusyTimeoutMs: 75);
         await store.InitializeAsync();
+        var generation = await store.ActivateChannelGenerationAsync(4, "v1");
 
         await using var competingConnection = new SqliteConnection(new SqliteConnectionStringBuilder
         {
             DataSource = path,
-            Cache = SqliteCacheMode.Shared,
+            // 通过独立缓存争用文件级写锁，验证 SQLite busy_timeout，而不是 Shared Cache 的 SQLITE_LOCKED。
+            Cache = SqliteCacheMode.Private,
             Pooling = false
         }.ToString());
         await competingConnection.OpenAsync();
@@ -63,14 +132,16 @@ public sealed class SqliteReliableMessageStoreTests
             lockCommand.CommandText = "INSERT INTO ReliableChannelState (ChannelId, ChannelVersion, Generation) VALUES (999, 'lock-holder', 1)";
             await lockCommand.ExecuteNonQueryAsync();
 
+            var startedAt = System.Diagnostics.Stopwatch.GetTimestamp();
             await Assert.ThrowsAsync<SqliteException>(() => store.EnqueueAsync(
-                CreateMessage("blocked-by-sqlite-lock", "v1", "{\"value\":1}"),
+                CreateMessage("blocked-by-sqlite-lock", "v1", "{\"value\":1}", generation),
                 1_000_000,
                 TimeSpan.FromDays(7)).WaitAsync(TimeSpan.FromSeconds(10)));
+            Assert.InRange(System.Diagnostics.Stopwatch.GetElapsedTime(startedAt).TotalMilliseconds, 50, 1500);
         }
 
         Assert.True(await store.EnqueueAsync(
-            CreateMessage("blocked-by-sqlite-lock", "v1", "{\"value\":1}"),
+            CreateMessage("blocked-by-sqlite-lock", "v1", "{\"value\":1}", generation),
             1_000_000,
             TimeSpan.FromDays(7)));
         Assert.Equal(1, (await store.GetStatisticsAsync()).PendingCount);
@@ -84,7 +155,8 @@ public sealed class SqliteReliableMessageStoreTests
         {
             var stores = Enumerable.Range(0, 8).Select(_ => new SqliteReliableMessageStore(path)).ToArray();
             await Task.WhenAll(stores.Select(store => store.InitializeAsync()));
-            var message = CreateMessage("concurrent-stable-message", "channel-version-a", "{\"value\":42}");
+            var generation = await stores[0].ActivateChannelGenerationAsync(4, "channel-version-a");
+            var message = CreateMessage("concurrent-stable-message", "channel-version-a", "{\"value\":42}", generation);
 
             var results = await Task.WhenAll(stores.Select(store =>
                 store.EnqueueAsync(message, 1_000_000, TimeSpan.FromDays(7))));
@@ -155,6 +227,8 @@ public sealed class SqliteReliableMessageStoreTests
 
         var generationAAgain = await store.ActivateChannelGenerationAsync(4, "destination-a");
         Assert.Equal(3, generationAAgain);
+        await Assert.ThrowsAsync<StaleReliableMessageGenerationException>(() =>
+            store.EnqueueAsync(oldMessage, 1_000_000, TimeSpan.FromDays(7)));
     }
 
     [Fact]
@@ -190,7 +264,7 @@ public sealed class SqliteReliableMessageStoreTests
     private static string CreateDatabasePath() =>
         Path.Combine(Path.GetTempPath(), $"gateway-reliable-{Guid.NewGuid():N}.db");
 
-    private static ReliableQueueMessage CreateMessage(string messageId, string channelVersion, string payload)
+    private static ReliableQueueMessage CreateMessage(string messageId, string channelVersion, string payload, long generation = 1)
     {
         var now = DateTimeOffset.UtcNow;
         return new ReliableQueueMessage
@@ -198,6 +272,7 @@ public sealed class SqliteReliableMessageStoreTests
             MessageId = messageId,
             ChannelId = 4,
             ChannelVersion = channelVersion,
+            ChannelGeneration = generation,
             Payload = payload,
             CreatedAt = now,
             ExpiresAt = now.AddHours(1)

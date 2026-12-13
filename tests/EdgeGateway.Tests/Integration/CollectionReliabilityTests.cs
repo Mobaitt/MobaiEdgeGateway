@@ -76,6 +76,25 @@ public class CollectionReliabilityTests
         Assert.Equal((short)19, snapshot.Value);
     }
 
+    [Fact]
+    public async Task ShutdownKeepsAnAdmittedDeviceControlAliveThroughFinalReadback()
+    {
+        await using var context = await GatewayTestContext.CreateAsync();
+        var point = await context.AddPointAsync();
+        using var controlOperation = context.Collection.BeginControlOperation(point.DeviceId);
+
+        context.Collection.BeginShutdown();
+        Assert.Throws<InvalidOperationException>(() => context.Collection.BeginControlOperation(point.DeviceId));
+        var stop = context.Collection.StopAllAsync();
+        Assert.False(stop.IsCompleted);
+
+        await context.Collection.OverrideDataPointValueAsync(point, (short)27, point.Device!.Code, controlOperation: controlOperation);
+        controlOperation.Dispose();
+        await stop.WaitAsync(TimeSpan.FromSeconds(3));
+
+        Assert.Equal((short)27, Assert.Single(context.Collection.GetDeviceSnapshotData(point.DeviceId)).Value);
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
