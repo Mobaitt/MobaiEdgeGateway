@@ -37,6 +37,7 @@ public class MqttSendStrategyTests
             .WithDefaultEndpoint().WithDefaultEndpointBoundIPAddress(IPAddress.Loopback)
             .WithDefaultEndpointPort(port).Build());
         var credentials = new TaskCompletionSource<(string, string)>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var subscriberDisconnected = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         server.ValidatingConnectionAsync += args =>
         {
             if (args.ClientId == "gateway-test") credentials.TrySetResult((args.UserName, args.Password));
@@ -46,6 +47,7 @@ public class MqttSendStrategyTests
         using var subscriber = factory.CreateMqttClient();
         var received = new TaskCompletionSource<MqttApplicationMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
         subscriber.ApplicationMessageReceivedAsync += args => { received.TrySetResult(args.ApplicationMessage); return Task.CompletedTask; };
+        subscriber.DisconnectedAsync += _ => { subscriberDisconnected.TrySetResult(); return Task.CompletedTask; };
         await subscriber.ConnectAsync(new MqttClientOptionsBuilder().WithTcpServer("127.0.0.1", port).Build(), timeout.Token);
         await subscriber.SubscribeAsync(new MqttClientSubscribeOptionsBuilder()
             .WithTopicFilter(filter => filter.WithTopic("gateway/test").WithQualityOfServiceLevel(MqttQualityOfServiceLevel.ExactlyOnce)).Build(), timeout.Token);
@@ -77,6 +79,8 @@ public class MqttSendStrategyTests
                 await server.StopAsync();
                 var package = new SendPackage { Channel = channel, DataList = [new CollectedData { Tag = "reconnected", Value = 7 }] };
                 Assert.False((await strategy.SendAsync(package, timeout.Token)).IsSuccess);
+                await subscriberDisconnected.Task.WaitAsync(timeout.Token);
+                Assert.False(subscriber.IsConnected);
                 await server.StartAsync();
                 received = new TaskCompletionSource<MqttApplicationMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
                 await subscriber.ConnectAsync(new MqttClientOptionsBuilder().WithTcpServer("127.0.0.1", port).Build(), timeout.Token);
@@ -100,6 +104,45 @@ public class MqttSendStrategyTests
         var strategy = new MqttSendStrategy(NullLogger<MqttSendStrategy>.Instance);
         try { Assert.False((await strategy.SendAsync(new SendPackage { Channel = new Channel() })).IsSuccess); }
         finally { await strategy.DisposeAsync(); }
+    }
+
+    [Fact]
+    public async Task InitializeOfflineBroker_PreparesLocallyAndDoesNotConsumeDeliveryAttempt()
+    {
+        using var reservation = new TcpListener(IPAddress.Loopback, 0);
+        reservation.Start();
+        var port = ((IPEndPoint)reservation.LocalEndpoint).Port;
+        reservation.Stop();
+
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var strategy = new MqttSendStrategy(NullLogger<MqttSendStrategy>.Instance);
+        var channel = new Channel
+        {
+            Id = 902,
+            Name = "离线启动回归通道",
+            Endpoint = $"mqtt://127.0.0.1:{port}",
+            MqttTopic = "gateway/offline"
+        };
+
+        try
+        {
+            // 本地配置合法时，即使 Broker 不在线，路由入口也必须能够准备完成。
+            await strategy.InitializeAsync(channel, timeout.Token);
+            Assert.False(await strategy.EnsureTransportReadyAsync(timeout.Token));
+
+            var result = await strategy.SendAsync(new SendPackage
+            {
+                Channel = channel,
+                DataList = [new CollectedData { Tag = "offline.value", Value = 1, Quality = DataQuality.Good }]
+            }, timeout.Token);
+
+            Assert.False(result.IsSuccess);
+            Assert.False(result.CountsAsDeliveryAttempt);
+        }
+        finally
+        {
+            await strategy.DisposeAsync();
+        }
     }
 
     [Theory]

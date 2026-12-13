@@ -1,9 +1,9 @@
 // 业务说明：本运行时模块负责设备采集、数据处理与实时快照的调度和状态维护，协调异步任务并保证配置变更与设备生命周期一致。
 using EdgeGateway.Application.Abstractions.Collection;
+using EdgeGateway.Application.Common.Concurrency;
 using EdgeGateway.Application.Abstractions.Persistence;
 using EdgeGateway.Application.Abstractions.Rules;
 using EdgeGateway.Application.Collection.Models;
-using EdgeGateway.Application.Common.Concurrency;
 using EdgeGateway.Application.Configuration;
 using EdgeGateway.Application.Diagnostics;
 using EdgeGateway.Application.Devices.Runtime;
@@ -44,6 +44,9 @@ public class DataCollectionService : IDataCollectionRuntime
     private readonly ConcurrentDictionary<int, DeviceRuntime> _deviceTasks = new();
     private readonly ConcurrentDictionary<int, long> _processingFailureLogCounts = new();
     private readonly AsyncKeyedLock<int> _deviceLifecycleLocks = new();
+    private readonly ConcurrentDictionary<int, SemaphoreSlim> _deviceControlSerializers = new();
+    private readonly ConcurrentDictionary<int, SemaphoreSlim> _deviceMutationSerializers = new();
+    private readonly HashSet<int> _closedControlAdmission = [];
     // 点位配置可以在采集任务运行期间热替换，不需要重建设备连接。
     private readonly ConcurrentDictionary<int, DeviceDataPointConfiguration> _deviceDataPoints = new();
     private readonly AsyncKeyedLock<int> _deviceDataPointRefreshLocks = new();
@@ -246,10 +249,100 @@ public class DataCollectionService : IDataCollectionRuntime
     {
         lock (_shutdownSync)
         {
-            if (_isStopping != 0)
+            if (_isStopping != 0 || _closedControlAdmission.Contains(deviceId))
                 throw new InvalidOperationException("网关正在关闭，已拒绝新的点位控制命令。");
             EnterControlWriteLocked(deviceId);
             return new ControlOperationLease(this, deviceId);
+        }
+    }
+
+    /// <summary>先登记控制操作，再取得每设备串行许可，保证同设备写入和回读不会相互穿插。</summary>
+    public async ValueTask<IDisposable> AcquireControlOperationAsync(int deviceId, CancellationToken cancellationToken = default)
+    {
+        var serializer = _deviceControlSerializers.GetOrAdd(deviceId, static _ => new SemaphoreSlim(1, 1));
+        var acquired = false;
+        lock (_shutdownSync)
+        {
+            if (_isStopping != 0 || _closedControlAdmission.Contains(deviceId))
+                throw new InvalidOperationException("设备控制入口已关闭，已拒绝新的点位控制命令。");
+            EnterControlWriteLocked(deviceId);
+        }
+
+        try
+        {
+            await serializer.WaitAsync(cancellationToken).ConfigureAwait(false);
+            acquired = true;
+            lock (_shutdownSync)
+            {
+                if (_isStopping != 0 || _closedControlAdmission.Contains(deviceId))
+                    throw new InvalidOperationException("控制请求排队期间设备入口已关闭，已拒绝尚未开始的控制命令。");
+            }
+
+            return new ControlOperationLease(this, deviceId, serializer);
+        }
+        catch
+        {
+            if (acquired)
+                serializer.Release();
+            ReleaseControlOperation(deviceId);
+            throw;
+        }
+    }
+
+    /// <summary>关闭单设备控制入口并等待已受理写入、回读和快照更新结束。</summary>
+    public ValueTask<IDisposable> BeginDeviceMutationAsync(int deviceId, CancellationToken cancellationToken = default) =>
+        BeginDeviceMutationCoreAsync(deviceId, cancellationToken, allowShutdown: false);
+
+    private bool IsOwnedMutationLease(IDisposable operation, int deviceId) =>
+        operation is DeviceMutationLease lease && lease.IsOwnedBy(this, deviceId);
+
+    private void ReleaseDeviceMutation(int deviceId, SemaphoreSlim serializer, bool reopenAdmission)
+    {
+        lock (_shutdownSync)
+        {
+            if (reopenAdmission && _isStopping == 0)
+                _closedControlAdmission.Remove(deviceId);
+        }
+        serializer.Release();
+    }
+
+    private async ValueTask<IDisposable> BeginDeviceMutationCoreAsync(
+        int deviceId,
+        CancellationToken cancellationToken,
+        bool allowShutdown)
+    {
+        var mutationSerializer = _deviceMutationSerializers.GetOrAdd(deviceId, static _ => new SemaphoreSlim(1, 1));
+        await mutationSerializer.WaitAsync(cancellationToken).ConfigureAwait(false);
+        Task controlsDrained;
+        lock (_shutdownSync)
+        {
+            if (_isStopping != 0 && !allowShutdown)
+            {
+                mutationSerializer.Release();
+                throw new InvalidOperationException("网关正在关闭，已拒绝设备配置变更。");
+            }
+
+            _closedControlAdmission.Add(deviceId);
+            controlsDrained = _deviceControlWritesDrained.TryGetValue(deviceId, out var pending)
+                ? pending.Task
+                : Task.CompletedTask;
+        }
+
+        try
+        {
+            await controlsDrained.WaitAsync(TimeSpan.FromSeconds(10), cancellationToken).ConfigureAwait(false);
+            return new DeviceMutationLease(this, deviceId, mutationSerializer);
+        }
+        catch
+        {
+            lock (_shutdownSync)
+            {
+                // 超时表示设备资源仍被控制任务使用，保持入口关闭以防新会话与旧任务冲突。
+                if (cancellationToken.IsCancellationRequested && _isStopping == 0)
+                    _closedControlAdmission.Remove(deviceId);
+            }
+            mutationSerializer.Release();
+            throw;
         }
     }
 
@@ -374,14 +467,45 @@ public class DataCollectionService : IDataCollectionRuntime
         return summary.Length <= 512 ? summary : summary[..512];
     }
 
-    private sealed class ControlOperationLease(DataCollectionService owner, int deviceId) : IDisposable
+    private sealed class ControlOperationLease(
+        DataCollectionService owner,
+        int deviceId,
+        SemaphoreSlim? controlSerializer = null) : IDisposable
     {
         private DataCollectionService? _owner = owner;
 
         public bool IsOwnedBy(DataCollectionService candidate, int targetDeviceId) =>
             ReferenceEquals(Volatile.Read(ref _owner), candidate) && deviceId == targetDeviceId;
 
-        public void Dispose() => Interlocked.Exchange(ref _owner, null)?.ReleaseControlOperation(deviceId);
+        public void Dispose()
+        {
+            var currentOwner = Interlocked.Exchange(ref _owner, null);
+            if (currentOwner is null)
+                return;
+            controlSerializer?.Release();
+            currentOwner.ReleaseControlOperation(deviceId);
+        }
+    }
+
+    /// <summary>持有设备配置变更许可；运行时重载失败时可隔离控制入口，等待重新协调。</summary>
+    private sealed class DeviceMutationLease(
+        DataCollectionService owner,
+        int deviceId,
+        SemaphoreSlim mutationSerializer) : IDisposable
+    {
+        private DataCollectionService? _owner = owner;
+        private int _quarantined;
+
+        public bool IsOwnedBy(DataCollectionService candidate, int targetDeviceId) =>
+            ReferenceEquals(Volatile.Read(ref _owner), candidate) && deviceId == targetDeviceId;
+
+        public void Quarantine() => Interlocked.Exchange(ref _quarantined, 1);
+
+        public void Dispose()
+        {
+            var currentOwner = Interlocked.Exchange(ref _owner, null);
+            currentOwner?.ReleaseDeviceMutation(deviceId, mutationSerializer, reopenAdmission: Volatile.Read(ref _quarantined) == 0);
+        }
     }
 
     /// <summary>
@@ -913,11 +1037,23 @@ public class DataCollectionService : IDataCollectionRuntime
     /// <summary>
     /// 停止指定设备的采集任务并释放其通信资源。
     /// </summary>
-    public Task StopDeviceAsync(int deviceId, CancellationToken cancellationToken = default) =>
-        StopDeviceCoreAsync(deviceId, cancellationToken, preserveSnapshot: false);
+    public Task StopDeviceAsync(int deviceId, CancellationToken cancellationToken = default, IDisposable? mutationOperation = null) =>
+        StopDeviceCoreAsync(deviceId, cancellationToken, preserveSnapshot: false, mutationOperation);
 
-    private async Task StopDeviceCoreAsync(int deviceId, CancellationToken cancellationToken, bool preserveSnapshot)
+    private async Task StopDeviceCoreAsync(
+        int deviceId,
+        CancellationToken cancellationToken,
+        bool preserveSnapshot,
+        IDisposable? mutationOperation = null,
+        ShutdownDeadline? shutdownDeadline = null)
     {
+        var ownsMutation = mutationOperation is null;
+        var mutationLease = mutationOperation ?? await BeginDeviceMutationCoreAsync(deviceId, cancellationToken, allowShutdown: true);
+        if (!IsOwnedMutationLease(mutationLease, deviceId))
+            throw new InvalidOperationException("设备停止使用了无效或不匹配的配置变更许可。");
+
+        try
+        {
         using var lifecycleLock = await _deviceLifecycleLocks.LockAsync(deviceId, cancellationToken);
         Task deviceControlsDrained;
         lock (_shutdownSync)
@@ -926,7 +1062,8 @@ public class DataCollectionService : IDataCollectionRuntime
                 : Task.CompletedTask;
         try
         {
-            await deviceControlsDrained.WaitAsync(TimeSpan.FromSeconds(10), cancellationToken);
+            var controlDrainBudget = shutdownDeadline?.Limit(TimeSpan.FromSeconds(10)) ?? TimeSpan.FromSeconds(10);
+            await deviceControlsDrained.WaitAsync(controlDrainBudget, cancellationToken);
         }
         catch (TimeoutException exception)
         {
@@ -934,7 +1071,7 @@ public class DataCollectionService : IDataCollectionRuntime
         }
         if (preserveSnapshot && _deviceTasks.TryGetValue(deviceId, out var stoppingRuntime))
             stoppingRuntime.PreserveAcceptedSamples = true;
-        await StopDeviceRuntimeCoreAsync(deviceId, cancellationToken);
+        await StopDeviceRuntimeCoreAsync(deviceId, cancellationToken, shutdownDeadline);
 
         if (!preserveSnapshot)
         {
@@ -948,9 +1085,24 @@ public class DataCollectionService : IDataCollectionRuntime
         if (!_runtimeStateStore.GetSnapshot(deviceId).CollectionStopped)
             _runtimeStateStore.MarkStopped(deviceId, "Device stopped");
         _logger.LogInformation("设备 ID [{DeviceId}] 采集任务已停止", deviceId);
+        }
+        catch
+        {
+            if (mutationLease is DeviceMutationLease lease)
+                lease.Quarantine();
+            throw;
+        }
+        finally
+        {
+            if (ownsMutation)
+                mutationLease.Dispose();
+        }
     }
 
-    private async Task StopDeviceRuntimeCoreAsync(int deviceId, CancellationToken cancellationToken)
+    private async Task StopDeviceRuntimeCoreAsync(
+        int deviceId,
+        CancellationToken cancellationToken,
+        ShutdownDeadline? shutdownDeadline = null)
     {
         if (!_deviceTasks.TryGetValue(deviceId, out var runtime))
             return;
@@ -967,7 +1119,8 @@ public class DataCollectionService : IDataCollectionRuntime
                 // The runtime may have completed between the lookup and cancellation.
             }
 
-            await runtime.Completion.WaitAsync(TimeSpan.FromSeconds(10), cancellationToken);
+            var stopBudget = shutdownDeadline?.Limit(TimeSpan.FromSeconds(10)) ?? TimeSpan.FromSeconds(10);
+            await runtime.Completion.WaitAsync(stopBudget, cancellationToken);
         }
         catch (TimeoutException ex)
         {
@@ -998,9 +1151,19 @@ public class DataCollectionService : IDataCollectionRuntime
     /// <summary>
     /// 停止所有设备的采集任务并等待后台工作结束。
     /// </summary>
-    public async Task StopAllAsync(CancellationToken cancellationToken = default, bool preserveSnapshotsForShutdown = false)
+    public async Task StopAllAsync(
+        CancellationToken cancellationToken = default,
+        bool preserveSnapshotsForShutdown = false,
+        ShutdownDeadline? shutdownDeadline = null)
     {
         BeginShutdown();
+        using var deadlineCancellation = shutdownDeadline is null
+            ? null
+            : new CancellationTokenSource(shutdownDeadline.Remaining);
+        using var linkedCancellation = deadlineCancellation is null
+            ? CancellationTokenSource.CreateLinkedTokenSource(cancellationToken)
+            : CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, deadlineCancellation.Token);
+        var shutdownToken = linkedCancellation.Token;
 
         var shutdownFailures = new List<Exception>();
         var activeControlDevices = new HashSet<int>();
@@ -1010,7 +1173,8 @@ public class DataCollectionService : IDataCollectionRuntime
 
         try
         {
-            await controlWritesDrained.WaitAsync(TimeSpan.FromSeconds(10), cancellationToken);
+            var controlDrainBudget = shutdownDeadline?.Limit(TimeSpan.FromSeconds(10)) ?? TimeSpan.FromSeconds(10);
+            await controlWritesDrained.WaitAsync(controlDrainBudget, shutdownToken);
         }
         catch (Exception exception)
         {
@@ -1020,9 +1184,30 @@ public class DataCollectionService : IDataCollectionRuntime
             _logger.LogError(exception, "正在执行的点位控制操作未能在关闭预算内排空；保留相关设备会话，仅清理其他设备。关联设备数={DeviceCount}", activeControlDevices.Count);
         }
 
+        using var stopConcurrency = new SemaphoreSlim(Math.Clamp(_deviceTasks.Count, 1, 8));
         var stopTasks = _deviceTasks.Keys
             .Where(deviceId => !activeControlDevices.Contains(deviceId))
-            .Select(deviceId => StopDeviceCoreAsync(deviceId, cancellationToken, preserveSnapshotsForShutdown))
+            .Select(async deviceId =>
+            {
+                var acquired = false;
+                try
+                {
+                    await stopConcurrency.WaitAsync(shutdownToken);
+                    acquired = true;
+                    await StopDeviceCoreAsync(deviceId, shutdownToken, preserveSnapshotsForShutdown,
+                        shutdownDeadline: shutdownDeadline);
+                }
+                catch (Exception exception)
+                {
+                    lock (shutdownFailures)
+                        shutdownFailures.Add(exception);
+                }
+                finally
+                {
+                    if (acquired)
+                        stopConcurrency.Release();
+                }
+            })
             .ToArray();
         try
         {
@@ -1053,15 +1238,22 @@ public class DataCollectionService : IDataCollectionRuntime
     /// <summary>
     /// 重新加载指定设备配置，并按最新配置恢复采集任务。
     /// </summary>
-    public async Task ReloadDeviceAsync(int deviceId, CancellationToken cancellationToken)
+    public async Task ReloadDeviceAsync(int deviceId, CancellationToken cancellationToken, IDisposable? mutationOperation = null)
     {
+        var ownsMutation = mutationOperation is null;
+        var mutationLease = mutationOperation ?? await BeginDeviceMutationAsync(deviceId, cancellationToken);
+        if (!IsOwnedMutationLease(mutationLease, deviceId))
+            throw new InvalidOperationException("设备重载使用了无效或不匹配的配置变更许可。");
+
+        try
+        {
         using var scope = _serviceProvider.CreateScope();
         var deviceRepo = scope.ServiceProvider.GetRequiredService<IDeviceRepository>();
         var device = await deviceRepo.GetByIdAsync(deviceId);
 
         if (device == null || !device.IsEnabled)
         {
-            await StopDeviceAsync(deviceId, cancellationToken);
+            await StopDeviceAsync(deviceId, cancellationToken, mutationLease);
             _runtimeStateStore.MarkStopped(deviceId, "Device is disabled or missing");
             _logger.LogInformation("设备 ID={DeviceId} 未启用或不存在，跳过重新加载", deviceId);
             return;
@@ -1069,12 +1261,51 @@ public class DataCollectionService : IDataCollectionRuntime
 
         await StartDeviceTaskAsync(device, GetDeviceTaskCancellationToken(cancellationToken));
         _logger.LogInformation("设备 ID={DeviceId} 配置已重新加载", deviceId);
+        }
+        catch
+        {
+            if (mutationLease is DeviceMutationLease lease)
+                lease.Quarantine();
+            throw;
+        }
+        finally
+        {
+            if (ownsMutation)
+                mutationLease.Dispose();
+        }
     }
 
     /// <summary>
     /// 热刷新设备的数据点配置，保持已有的协议连接和采集任务不变。
     /// </summary>
-    public async Task RefreshDeviceDataPointsAsync(int deviceId, CancellationToken cancellationToken = default)
+    public async Task RefreshDeviceDataPointsAsync(
+        int deviceId,
+        CancellationToken cancellationToken = default,
+        IDisposable? mutationOperation = null)
+    {
+        var ownsMutation = mutationOperation is null;
+        var mutationLease = mutationOperation ?? await BeginDeviceMutationAsync(deviceId, cancellationToken);
+        if (!IsOwnedMutationLease(mutationLease, deviceId))
+            throw new InvalidOperationException("点位刷新使用了无效或不匹配的配置变更许可。");
+
+        try
+        {
+            await RefreshDeviceDataPointsCoreAsync(deviceId, cancellationToken);
+        }
+        catch
+        {
+            if (mutationLease is DeviceMutationLease lease)
+                lease.Quarantine();
+            throw;
+        }
+        finally
+        {
+            if (ownsMutation)
+                mutationLease.Dispose();
+        }
+    }
+
+    private async Task RefreshDeviceDataPointsCoreAsync(int deviceId, CancellationToken cancellationToken)
     {
         if (Volatile.Read(ref _isStopping) != 0)
             throw new InvalidOperationException("网关关闭屏障已建立，不能刷新点位配置。");
@@ -1190,21 +1421,43 @@ public class DataCollectionService : IDataCollectionRuntime
     /// <summary>
     /// 按设备标识创建并运行独立采集任务。
     /// </summary>
-    public async Task StartDeviceTaskByIdAsync(int deviceId, CancellationToken cancellationToken = default)
+    public async Task StartDeviceTaskByIdAsync(int deviceId, CancellationToken cancellationToken = default, IDisposable? mutationOperation = null)
     {
+        if (Volatile.Read(ref _isStopping) != 0)
+            return;
+
+        var ownsMutation = mutationOperation is null;
+        var mutationLease = mutationOperation ?? await BeginDeviceMutationAsync(deviceId, cancellationToken);
+        if (!IsOwnedMutationLease(mutationLease, deviceId))
+            throw new InvalidOperationException("设备启动使用了无效或不匹配的配置变更许可。");
+
+        try
+        {
         using var scope = _serviceProvider.CreateScope();
         var deviceRepo = scope.ServiceProvider.GetRequiredService<IDeviceRepository>();
         var device = await deviceRepo.GetByIdAsync(deviceId);
 
         if (device == null || !device.IsEnabled)
         {
-            await StopDeviceAsync(deviceId, cancellationToken);
+            await StopDeviceAsync(deviceId, cancellationToken, mutationLease);
             _runtimeStateStore.MarkStopped(deviceId, "Device is missing or disabled");
             _logger.LogWarning("设备 ID [{DeviceId}] 不存在或未启用，无法启动采集", deviceId);
             return;
         }
 
         await StartDeviceTaskAsync(device, cancellationToken);
+        }
+        catch
+        {
+            if (mutationLease is DeviceMutationLease lease)
+                lease.Quarantine();
+            throw;
+        }
+        finally
+        {
+            if (ownsMutation)
+                mutationLease.Dispose();
+        }
     }
 
     private void ClearDeviceSnapshotData(int deviceId)

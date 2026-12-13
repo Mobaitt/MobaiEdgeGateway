@@ -29,6 +29,36 @@ public static class DatabaseInitializationExtensions
         var reliableMessageStore = scope.ServiceProvider.GetRequiredService<IReliableMessageStore>();
         await reliableMessageStore.InitializeAsync();
 
+        // 以幂等表升级既有配置库；重启时未完成写入的命令改记为 Unknown，绝不自动重放设备控制。
+        await db.Database.ExecuteSqlRawAsync(
+            """
+            CREATE TABLE IF NOT EXISTS "ControlCommandAudits" (
+                "CommandId" TEXT NOT NULL CONSTRAINT "PK_ControlCommandAudits" PRIMARY KEY,
+                "DeviceId" INTEGER NOT NULL,
+                "DataPointId" INTEGER NOT NULL,
+                "Tag" TEXT NOT NULL,
+                "Actor" TEXT NOT NULL,
+                "RequestFingerprint" TEXT NOT NULL,
+                "TargetFingerprint" TEXT NULL,
+                "TargetValueJson" TEXT NULL,
+                "Status" TEXT NOT NULL,
+                "ResultValueJson" TEXT NULL,
+                "FailureCode" TEXT NULL,
+                "FailureMessage" TEXT NULL,
+                "CreatedAt" TEXT NOT NULL,
+                "UpdatedAt" TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS "IX_ControlCommandAudits_CreatedAt"
+                ON "ControlCommandAudits" ("CreatedAt");
+            CREATE INDEX IF NOT EXISTS "IX_ControlCommandAudits_DeviceId_DataPointId_CreatedAt"
+                ON "ControlCommandAudits" ("DeviceId", "DataPointId", "CreatedAt");
+            UPDATE "ControlCommandAudits"
+            SET "Status" = 'Unknown', "FailureCode" = 'PROCESS_RESTARTED_DURING_WRITE',
+                "FailureMessage" = '进程在命令完成前退出，设备是否执行未知；请先读取现场值。',
+                "UpdatedAt" = CURRENT_TIMESTAMP
+            WHERE "Status" = 'Writing';
+            """);
+
         // EnsureCreated 不会为已存在的旧数据库补建新表。
         await db.Database.ExecuteSqlRawAsync(
             """

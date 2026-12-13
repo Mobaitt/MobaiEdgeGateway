@@ -18,8 +18,8 @@ public interface ISendStrategy
     string ProtocolName { get; }
 
     /// <summary>
-    /// 初始化通道连接（如连接MQTT Broker、验证HTTP接口可达性等）
-    /// 程序启动时或懒加载时调用一次
+    /// 准备协议配置和本地资源；不应为建立路由入口而等待远端服务可用。
+    /// 远端连接按协议在发送前或后台有界重试。
     /// </summary>
     /// <param name="channel">通道配置信息（含Endpoint、ConfigJson等）</param>
     /// <param name="cancellationToken">取消令牌</param>
@@ -37,4 +37,14 @@ public interface ISendStrategy
     /// 释放通道连接资源（程序关闭时调用）
     /// </summary>
     Task DisposeAsync();
+}
+
+/// <summary>允许可靠队列在领取消息前确认传输已就绪，避免离线连接失败消耗消息投递次数。</summary>
+public interface ITransportAwareSendStrategy
+{
+    /// <summary>尝试建立协议连接；返回 false 表示暂不可发，应稍后重试且不领取队列消息。</summary>
+    Task<bool> EnsureTransportReadyAsync(CancellationToken cancellationToken = default);
+
+    /// <summary>返回协议适配器实际观测到的传输状态，不以 Worker 存活代替远端连接状态。</summary>
+    string TransportState => "Unknown";
 }

@@ -19,8 +19,16 @@ public class DataPointRepository : IDataPointRepository
     public async Task<DataPoint?> GetByIdAsync(int id) =>
         await _db.DataPoints.FindAsync(id);
 
+    /// <summary>以无跟踪查询读取点位已提交配置，防止 EF 本地跟踪缓存掩盖其他事务更新。</summary>
+    public Task<DataPoint?> GetFreshByIdAsync(int id, CancellationToken cancellationToken = default) =>
+        _db.DataPoints.AsNoTracking().SingleOrDefaultAsync(point => point.Id == id, cancellationToken);
+
     public async Task<DataPoint?> GetByTagAsync(string tag) =>
         await _db.DataPoints.FirstOrDefaultAsync(dp => dp.Tag == tag);
+
+    /// <summary>按 Tag 从数据库读取最新点位归属，不复用当前上下文中的跟踪对象。</summary>
+    public Task<DataPoint?> GetFreshByTagAsync(string tag, CancellationToken cancellationToken = default) =>
+        _db.DataPoints.AsNoTracking().SingleOrDefaultAsync(point => point.Tag == tag, cancellationToken);
 
     /// <inheritdoc/>
     public async Task<IEnumerable<DataPoint>> GetByDeviceIdAsync(int deviceId) =>

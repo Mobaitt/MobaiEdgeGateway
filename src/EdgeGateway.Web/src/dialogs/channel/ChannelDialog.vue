@@ -66,13 +66,14 @@
         <p class="field-note">周期为 0 时，每个新聚合快照都可发送；超时后该通道记录失败并继续处理后续快照。</p>
         <div class="fields-grid">
           <el-form-item label="离线可靠队列">
-            <el-switch v-model="form.enableOfflineStorage" active-text="启用" inactive-text="关闭" />
+            <el-switch v-model="form.enableOfflineStorage" :disabled="form.protocol === 5 && !form.enableOfflineStorage" active-text="启用" inactive-text="关闭" />
           </el-form-item>
           <el-form-item v-if="form.enableOfflineStorage" label="最大重试次数">
             <el-input-number v-model="form.maxRetries" :min="0" :max="100" controls-position="right" />
           </el-form-item>
         </div>
-        <p v-if="form.enableOfflineStorage" class="field-note">遥测先写入本机 SQLite 队列，再按至少一次语义补发；远端已接收但本机确认前崩溃时可能重复，请接收端按 MessageId 去重。</p>
+        <p v-if="form.protocol === 5" class="field-note">WebSocket 主题广播没有应用层 ACK，不能使用离线可靠队列。历史配置若已启用，请关闭该选项后保存；已有队列数据会保留，不会由匿名客户端确认。</p>
+        <p v-else-if="form.enableOfflineStorage" class="field-note">遥测先写入本机 SQLite 队列，再按至少一次语义补发；远端已接收但本机确认前崩溃时可能重复，请接收端按 MessageId 去重。</p>
         <template v-if="form.protocol !== null">
           <el-form-item v-if="form.protocol !== 5" :label="endpointLabel" prop="endpoint">
             <el-input v-model="form.endpoint" :placeholder="endpointPlaceholder" />
@@ -101,9 +102,15 @@
       <FormSection v-if="hasAuthentication" title="身份认证（可选）" icon="Lock" class="channel-section">
         <div v-if="form.protocol === 1" class="fields-grid">
           <el-form-item label="用户名"><el-input v-model="form.mqttUsername" placeholder="无需认证可留空" autocomplete="off" /></el-form-item>
-          <el-form-item label="密码"><el-input v-model="form.mqttPassword" type="password" show-password placeholder="无需认证可留空" autocomplete="new-password" /></el-form-item>
+          <el-form-item label="密码">
+            <el-input v-model="form.mqttPassword" type="password" show-password :placeholder="editingChannel?.hasMqttPassword ? '已配置；留空保留现有密码' : '无需认证可留空'" autocomplete="new-password" @input="form.clearMqttPassword = false" />
+            <el-checkbox v-if="editingChannel?.hasMqttPassword" v-model="form.clearMqttPassword">清除已保存密码</el-checkbox>
+          </el-form-item>
         </div>
-        <el-form-item v-else label="Bearer Token"><el-input v-model="form.httpToken" type="password" show-password placeholder="无需认证可留空" autocomplete="new-password" /></el-form-item>
+        <el-form-item v-else label="Bearer Token">
+          <el-input v-model="form.httpToken" type="password" show-password :placeholder="editingChannel?.hasHttpToken ? '已配置；留空保留现有 Token' : '无需认证可留空'" autocomplete="new-password" @input="form.clearHttpToken = false" />
+          <el-checkbox v-if="editingChannel?.hasHttpToken" v-model="form.clearHttpToken">清除已保存 Token</el-checkbox>
+        </el-form-item>
       </FormSection>
     </el-form>
     <template #footer>
@@ -133,9 +140,11 @@ interface ChannelForm {
   mqttClientId: string
   mqttUsername: string
   mqttPassword: string
+  clearMqttPassword: boolean
   mqttQos: number
   httpMethod: string
   httpToken: string
+  clearHttpToken: boolean
   httpTimeout: number
   httpMode: string
   wsSubscribeTopic: string
@@ -182,9 +191,11 @@ const form = ref<ChannelForm>({
   mqttClientId: '',
   mqttUsername: '',
   mqttPassword: '',
+  clearMqttPassword: false,
   mqttQos: 0,
   httpMethod: 'POST',
   httpToken: '',
+  clearHttpToken: false,
   httpTimeout: 5000,
   httpMode: 'client',
   wsSubscribeTopic: '',
@@ -229,9 +240,11 @@ const resetForm = () => {
     mqttClientId: '',
     mqttUsername: '',
     mqttPassword: '',
+    clearMqttPassword: false,
     mqttQos: 0,
     httpMethod: 'POST',
     httpToken: '',
+    clearHttpToken: false,
     httpTimeout: 5000,
     httpMode: 'client',
     wsSubscribeTopic: '',
@@ -261,10 +274,12 @@ watch(
         mqttTopic: channel.mqttTopic || '',
         mqttClientId: channel.mqttClientId || '',
         mqttUsername: channel.mqttUsername || '',
-        mqttPassword: channel.mqttPassword || '',
+        mqttPassword: '',
+        clearMqttPassword: false,
         mqttQos: channel.mqttQos ?? 0,
         httpMethod: channel.httpMethod || 'POST',
-        httpToken: channel.httpToken || '',
+        httpToken: '',
+        clearHttpToken: false,
         httpTimeout: channel.httpTimeout ?? 5000,
         httpMode: channel.httpMode || 'client',
         wsSubscribeTopic: channel.wsSubscribeTopic || '',

@@ -16,3 +16,6 @@ public class DeviceCommunicationException(string message, Exception? inner = nul
 
 /// <summary>写入请求已进入设备通信阶段，但网关未能确认设备是否执行该命令。</summary>
 public sealed class UnknownControlOutcomeException(string message, Exception? inner = null) : DeviceCommunicationException(message, inner);
+
+/// <summary>设备写入已应答，但当前回读值与目标不一致，命令不能按成功处理。</summary>
+public sealed class ControlValueMismatchException(string message) : DeviceCommunicationException(message);

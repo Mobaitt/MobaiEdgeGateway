@@ -13,6 +13,7 @@ using EdgeGateway.WebApi.Contracts.Devices;
 using EdgeGateway.WebApi.Security;
 using Microsoft.AspNetCore.Authorization;
 using System.Text.Json;
+using System.Security.Claims;
 using System.Text.Json.Nodes;
 using Microsoft.AspNetCore.Mvc;
 
@@ -148,6 +149,7 @@ public class DevicesController : ControllerBase
     [ProducesResponseType(typeof(ApiResponse), 404)]
     public async Task<IActionResult> Update(int id, [FromBody] UpdateDeviceRequest req)
     {
+        using var mutationOperation = await _collectionService.BeginDeviceMutationAsync(id, HttpContext.RequestAborted);
         var device = await _deviceService.GetDeviceAsync(id);
         if (device == null)
             return NotFound(ApiResponse.Fail($"Device ID={id} was not found"));
@@ -157,31 +159,12 @@ public class DevicesController : ControllerBase
         if (modbusSettingsError != null)
             return BadRequest(ApiResponse.Fail(modbusSettingsError));
 
-        var wasEnabled = device.IsEnabled;
         var requestedConnectionId = req.ConnectionId ?? device.ConnectionId;
         var connectionAssignmentChanged = device.ConnectionId != requestedConnectionId;
         var requestedModbusMode = device.Protocol == CollectionProtocol.Modbus
             ? (ModbusConnectionMode)req.ModbusMode
             : ModbusConnectionMode.Tcp;
         var requestedPort = requestedModbusMode == ModbusConnectionMode.Rtu ? null : req.Port;
-        var connectionConfigChanged = connectionAssignmentChanged ||
-            device.Protocol is CollectionProtocol.Mqtt or CollectionProtocol.OpcUa ||
-            !string.Equals(device.Address, req.Address, StringComparison.OrdinalIgnoreCase) ||
-            device.Port != requestedPort ||
-            device.ModbusMode != requestedModbusMode ||
-            device.ModbusBaudRate != req.ModbusBaudRate ||
-            device.ModbusDataBits != req.ModbusDataBits ||
-            device.ModbusParity != (ModbusParity)req.ModbusParity ||
-            device.ModbusStopBits != (ModbusStopBits)req.ModbusStopBits ||
-            device.PollingIntervalMs != req.PollingIntervalMs ||
-            device.ReconnectEnabled != req.ReconnectEnabled ||
-            device.ReconnectRetryCount != req.ReconnectRetryCount ||
-            device.ReconnectRetryDelayMs != req.ReconnectRetryDelayMs ||
-            device.ReconnectIntervalMs != req.ReconnectIntervalMs ||
-            device.MaxConsecutiveReadFailures != req.MaxConsecutiveReadFailures ||
-            device.ReadFailureWindowSize != req.ReadFailureWindowSize ||
-            Math.Abs(device.ReadFailureRateThresholdPercent - req.ReadFailureRateThresholdPercent) > double.Epsilon;
-
         device.Name = req.Name;
         device.Description = req.Description;
         device.Address = req.Address;
@@ -204,14 +187,7 @@ public class DevicesController : ControllerBase
             device.Connection = null;
         device.ConnectionId = requestedConnectionId;
 
-        await _deviceService.UpdateDeviceAsync(device, req.DriverConfigurationJson);
-
-        if (wasEnabled && !device.IsEnabled)
-            await _collectionService.StopDeviceAsync(id);
-        else if (!wasEnabled && device.IsEnabled)
-            await _deviceService.StartDeviceCollectionAsync(id);
-        else if (device.IsEnabled && connectionConfigChanged)
-            await _collectionService.ReloadDeviceAsync(id, HttpContext.RequestAborted);
+        await _deviceService.UpdateDeviceAsync(device, req.DriverConfigurationJson, HttpContext.RequestAborted, mutationOperation);
 
         return Ok(ApiResponse.Ok("Device updated"));
     }
@@ -225,11 +201,12 @@ public class DevicesController : ControllerBase
     [ProducesResponseType(typeof(ApiResponse), 404)]
     public async Task<IActionResult> Delete(int id)
     {
+        using var mutationOperation = await _collectionService.BeginDeviceMutationAsync(id, HttpContext.RequestAborted);
         var device = await _deviceService.GetDeviceAsync(id);
         if (device == null)
             return NotFound(ApiResponse.Fail($"Device ID={id} was not found"));
 
-        await _deviceService.DeleteDeviceAsync(id);
+        await _deviceService.DeleteDeviceAsync(id, HttpContext.RequestAborted, mutationOperation);
         _logger.LogInformation("Deleted device: {Name} (ID={Id})", device.Name, id);
         return Ok(ApiResponse.Ok("Device deleted"));
     }
@@ -243,20 +220,19 @@ public class DevicesController : ControllerBase
     [ProducesResponseType(typeof(ApiResponse), 404)]
     public async Task<IActionResult> Toggle(int id)
     {
+        using var mutationOperation = await _collectionService.BeginDeviceMutationAsync(id, HttpContext.RequestAborted);
         var device = await _deviceService.GetDeviceAsync(id);
         if (device == null)
             return NotFound(ApiResponse.Fail($"Device ID={id} was not found"));
 
         if (device.IsEnabled)
         {
-            await _deviceService.DisableDeviceAsync(id);
-            await _deviceService.StopDeviceCollectionAsync(id, HttpContext.RequestAborted);
+            await _deviceService.DisableDeviceAsync(id, HttpContext.RequestAborted, mutationOperation);
             _logger.LogInformation("Disabled device: {Name} (ID={Id})", device.Name, id);
             return Ok(ApiResponse.Ok("Device disabled and collection stopped"));
         }
 
-        await _deviceService.EnableDeviceAsync(id);
-        await _deviceService.StartDeviceCollectionAsync(id);
+        await _deviceService.EnableDeviceAsync(id, HttpContext.RequestAborted, mutationOperation);
         _logger.LogInformation("Enabled device: {Name} (ID={Id})", device.Name, id);
         return Ok(ApiResponse.Ok("Device enabled and collection started"));
     }
@@ -331,6 +307,7 @@ public class DevicesController : ControllerBase
         [FromBody] ImportDataPointsRequest request,
         CancellationToken cancellationToken)
     {
+        using var mutationOperation = await _collectionService.BeginDeviceMutationAsync(deviceId, cancellationToken);
         var device = await _deviceService.GetDeviceAsync(deviceId);
         if (device == null)
             return NotFound(ApiResponse.Fail($"Device ID={deviceId} was not found"));
@@ -375,7 +352,7 @@ public class DevicesController : ControllerBase
             points.Add(point);
         }
 
-        var result = await _deviceService.ImportDataPointsAsync(device, points, cancellationToken);
+        var result = await _deviceService.ImportDataPointsAsync(device, points, cancellationToken, mutationOperation);
         return Ok(ApiResponse<DataPointImportResult>.Ok(result, "点位导入完成"));
     }
 
@@ -455,6 +432,7 @@ public class DevicesController : ControllerBase
     [ProducesResponseType(typeof(ApiResponse<DataPointResponse>), 201)]
     public async Task<IActionResult> CreateDataPoint(int deviceId, [FromBody] CreateDataPointRequest req)
     {
+        using var mutationOperation = await _collectionService.BeginDeviceMutationAsync(deviceId, HttpContext.RequestAborted);
         var device = await _deviceService.GetDeviceAsync(deviceId);
         if (device == null)
             return NotFound(ApiResponse.Fail($"Device ID={deviceId} was not found"));
@@ -485,13 +463,7 @@ public class DevicesController : ControllerBase
             if (error != null) return BadRequest(ApiResponse.Fail(error));
         }
 
-        var created = await _deviceService.CreateDataPointAsync(dataPoint);
-
-        if (device.IsEnabled)
-        {
-            await _collectionService.RefreshDeviceDataPointsAsync(deviceId, HttpContext.RequestAborted);
-            _logger.LogInformation("Created data point ID={DataPointId}, refreshed device points without reconnecting, device ID={DeviceId}", created.Id, deviceId);
-        }
+        var created = await _deviceService.CreateDataPointAsync(dataPoint, HttpContext.RequestAborted, mutationOperation);
 
         return CreatedAtAction(
             nameof(GetDataPoints),
@@ -508,6 +480,7 @@ public class DevicesController : ControllerBase
     [ProducesResponseType(typeof(ApiResponse), 404)]
     public async Task<IActionResult> UpdateDataPoint(int deviceId, int dataPointId, [FromBody] UpdateDataPointRequest req)
     {
+        using var mutationOperation = await _collectionService.BeginDeviceMutationAsync(deviceId, HttpContext.RequestAborted);
         var device = await _deviceService.GetDeviceAsync(deviceId);
         if (device == null)
             return NotFound(ApiResponse.Fail($"Device ID={deviceId} was not found"));
@@ -515,14 +488,6 @@ public class DevicesController : ControllerBase
         var dataPoint = await _deviceService.GetDataPointAsync(dataPointId);
         if (dataPoint == null || dataPoint.DeviceId != deviceId)
             return NotFound(ApiResponse.Fail($"Data point ID={dataPointId} was not found"));
-
-        var configChanged = req.Scale.HasValue || req.Offset.HasValue || req.Unit != null || req.Tag != null ||
-                            req.Address != null ||
-                            req.DataType.HasValue ||
-                            req.ModbusSlaveId.HasValue ||
-                            req.ModbusByteOrder.HasValue ||
-                            req.RegisterLength.HasValue ||
-                            req.IsEnabled.HasValue;
 
         if (req.Scale.HasValue) dataPoint.Scale = req.Scale.Value;
         if (req.Offset.HasValue) dataPoint.Offset = req.Offset.Value;
@@ -546,13 +511,7 @@ public class DevicesController : ControllerBase
             if (error != null) return BadRequest(ApiResponse.Fail(error));
         }
 
-        await _deviceService.UpdateDataPointAsync(dataPoint);
-
-        if (configChanged && device.IsEnabled)
-        {
-            await _collectionService.RefreshDeviceDataPointsAsync(deviceId, HttpContext.RequestAborted);
-            _logger.LogInformation("Updated data point ID={DataPointId}, refreshed device points without reconnecting, device ID={DeviceId}", dataPointId, deviceId);
-        }
+        await _deviceService.UpdateDataPointAsync(dataPoint, HttpContext.RequestAborted, mutationOperation);
 
         return Ok(ApiResponse.Ok("Data point updated"));
     }
@@ -565,15 +524,16 @@ public class DevicesController : ControllerBase
     [ProducesResponseType(typeof(ApiResponse), 200)]
     public async Task<IActionResult> DeleteDataPoint(int deviceId, int dataPointId)
     {
+        using var mutationOperation = await _collectionService.BeginDeviceMutationAsync(deviceId, HttpContext.RequestAborted);
         var device = await _deviceService.GetDeviceAsync(deviceId);
+        if (device is null)
+            return NotFound(ApiResponse.Fail($"Device ID={deviceId} was not found"));
 
-        await _deviceService.DeleteDataPointAsync(dataPointId);
+        var dataPoint = await _deviceService.GetDataPointAsync(dataPointId);
+        if (dataPoint is null || dataPoint.DeviceId != deviceId)
+            return NotFound(ApiResponse.Fail($"Data point ID={dataPointId} was not found for device ID={deviceId}"));
 
-        if (device != null && device.IsEnabled)
-        {
-            await _collectionService.RefreshDeviceDataPointsAsync(deviceId, HttpContext.RequestAborted);
-            _logger.LogInformation("Deleted data point ID={DataPointId}, refreshed device points without reconnecting, device ID={DeviceId}", dataPointId, deviceId);
-        }
+        await _deviceService.DeleteDataPointAsync(deviceId, dataPointId, HttpContext.RequestAborted, mutationOperation);
 
         return Ok(ApiResponse.Ok("Data point deleted"));
     }
@@ -588,13 +548,14 @@ public class DevicesController : ControllerBase
     public async Task<IActionResult> ControlDataPointByTag([FromBody] ControlDataPointRequest req)
     {
         var controlValue = ConvertJsonValue(req.Value);
-        var actor = User.Identity?.Name ?? "unknown";
+        var actor = User.FindFirstValue(ClaimTypes.NameIdentifier) ?? User.FindFirstValue("sub") ?? User.Identity?.Name ?? "unknown";
+        var commandId = string.IsNullOrWhiteSpace(req.CommandId) ? Guid.NewGuid().ToString("N") : req.CommandId.Trim();
         _logger.LogInformation("Point control requested by {Actor}: Tag={Tag}", actor, req.Tag);
 
         (EdgeGateway.Domain.DataPoints.DataPoint DataPoint, object? Value) result;
         try
         {
-            result = await _dataPointControlService.ControlByTagAsync(req.Tag, controlValue, HttpContext.RequestAborted);
+            result = await _dataPointControlService.ControlByTagAsync(req.Tag, controlValue, HttpContext.RequestAborted, actor, commandId);
         }
         catch (Exception exception)
         {
@@ -608,6 +569,7 @@ public class DevicesController : ControllerBase
         var response = new DataPointRealtimeResponse
         {
             DataPointId = result.DataPoint.Id,
+            CommandId = commandId,
             Tag = result.DataPoint.Tag,
             Value = result.Value,
             Quality = "Good",

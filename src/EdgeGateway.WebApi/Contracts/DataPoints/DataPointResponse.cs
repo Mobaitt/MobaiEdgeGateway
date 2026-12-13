@@ -45,6 +45,9 @@ public class DataPointResponse
 public class DataPointRealtimeResponse
 {
     public int DataPointId { get; set; }
+
+    /// <summary>控制命令稳定编号；普通实时采样响应为空。</summary>
+    public string? CommandId { get; set; }
     
     /// <summary>数据点 Tag 标识，用于前端匹配</summary>
     public string Tag { get; set; } = string.Empty;

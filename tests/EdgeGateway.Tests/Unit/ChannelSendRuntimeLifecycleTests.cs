@@ -86,6 +86,28 @@ public sealed class ChannelSendRuntimeLifecycleTests
         Assert.Equal(1, strategy.DisposeCount);
     }
 
+    [Fact]
+    public async Task UnexpectedWorkerFailureReleasesPermitAndRestartsTheSendLoop()
+    {
+        var timeProvider = new FailOnceTimeProvider();
+        var strategy = new RecoverySendStrategy();
+        using var limiter = new SemaphoreSlim(1, 1);
+        var runtime = new ChannelSendRuntime(
+            1, "test", strategy, NullLogger.Instance, 0, 2000, limiter, timeProvider,
+            permitWaitTimeoutMs: 1000);
+
+        Assert.True(runtime.TryEnqueue(CreatePackage(), out _, out _));
+        await timeProvider.FaultInjected.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        Assert.True(runtime.TryEnqueue(CreatePackage(), out _, out _));
+
+        await strategy.SendStarted.Task.WaitAsync(TimeSpan.FromSeconds(3));
+
+        Assert.Equal(1, runtime.WorkerRestartCount);
+        Assert.True(runtime.IsWorkerHealthy);
+        Assert.Equal(1, limiter.CurrentCount);
+        await runtime.StopAsync(TimeSpan.FromSeconds(2));
+    }
+
     private static ChannelSendRuntime CreateRuntime(
         BlockingSendStrategy strategy,
         SemaphoreSlim limiter,
@@ -141,6 +163,38 @@ public sealed class ChannelSendRuntimeLifecycleTests
         {
             Interlocked.Increment(ref _disposeCount);
             return Task.FromException(new InvalidOperationException("测试策略清理失败"));
+        }
+    }
+
+    private sealed class RecoverySendStrategy : ISendStrategy
+    {
+        public TaskCompletionSource SendStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public string ProtocolName => "test";
+        public Task InitializeAsync(Channel channel, CancellationToken cancellationToken = default) => Task.CompletedTask;
+
+        public Task<SendResult> SendAsync(SendPackage package, CancellationToken cancellationToken = default)
+        {
+            SendStarted.TrySetResult();
+            return Task.FromResult(SendResult.Success(package.DataList.Count()));
+        }
+
+        public Task DisposeAsync() => Task.CompletedTask;
+    }
+
+    private sealed class FailOnceTimeProvider : TimeProvider
+    {
+        private int _shouldFail = 1;
+        public TaskCompletionSource FaultInjected { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public override DateTimeOffset GetUtcNow()
+        {
+            if (Interlocked.Exchange(ref _shouldFail, 0) == 1)
+            {
+                FaultInjected.TrySetResult();
+                throw new InvalidOperationException("注入一次发送循环时间源故障");
+            }
+
+            return base.GetUtcNow();
         }
     }
 }

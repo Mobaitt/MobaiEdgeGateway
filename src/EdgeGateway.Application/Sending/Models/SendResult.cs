@@ -16,6 +16,12 @@ public class SendResult
     /// <summary>实际成功发送的数据条数</summary>
     public int SentCount { get; set; }
 
+    /// <summary>实际发送失败的数据条数；用于区分广播成功数与客户端请求数。</summary>
+    public int FailedCount { get; set; }
+
+    /// <summary>失败是否代表已发生一次传输投递尝试；连接不可用等发送前故障不消耗队列重试次数。</summary>
+    public bool CountsAsDeliveryAttempt { get; set; } = true;
+
     /// <summary>发送时间（UTC）</summary>
     public DateTime SentAt { get; set; } = DateTime.UtcNow;
 
@@ -24,6 +30,6 @@ public class SendResult
         new() { IsSuccess = true, SentCount = count };
 
     /// <summary>构建失败结果</summary>
-    public static SendResult Failure(string error) =>
-        new() { IsSuccess = false, ErrorMessage = error };
+    public static SendResult Failure(string error, bool countsAsDeliveryAttempt = true) =>
+        new() { IsSuccess = false, ErrorMessage = error, CountsAsDeliveryAttempt = countsAsDeliveryAttempt };
 }

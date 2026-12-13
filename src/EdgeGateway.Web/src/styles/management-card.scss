@@ -1,4 +1,4 @@
-// Shared card appearance follows the device management page.
+// 业务说明：发送通道卡片沿用设备管理页的卡片视觉规范，确保管理页面状态信息一致。
 @mixin management-card {
   .management-card {
     background: var(--bg-card);
@@ -61,6 +61,25 @@
     font-size: 12px;
     color: var(--text-secondary);
     font-weight: 500;
+  }
+
+  .transport-status {
+    padding: 1px 7px;
+    border: 1px solid var(--border-subtle);
+    border-radius: 999px;
+    color: var(--text-muted);
+    font-size: 10px;
+    line-height: 1.5;
+    white-space: nowrap;
+  }
+
+  .channel-runtime-error {
+    overflow: hidden;
+    color: var(--color-danger, #ef6b73);
+    font-size: 11px;
+    line-height: 1.5;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
   .pulse-dot {

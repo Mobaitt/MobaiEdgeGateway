@@ -32,10 +32,12 @@ public sealed class DataSendService
     private readonly AsyncKeyedLock<int> _channelIngressLocks = new();
     private readonly ConcurrentDictionary<int, ChannelSendRuntime> _runtimes = new();
     private readonly ConcurrentDictionary<int, DateTimeOffset> _channelInitializationRetryAfter = new();
+    private readonly ConcurrentDictionary<int, string> _channelInitializationLastError = new();
     private readonly ConcurrentDictionary<int, ActiveChannelGeneration> _activeChannelGenerations = new();
     private readonly ConcurrentDictionary<int, Task> _scheduledChannelInitializations = new();
     private readonly ConcurrentDictionary<long, Task> _deferredCleanupTasks = new();
     private readonly SemaphoreSlim _cacheRefreshLock = new(1, 1);
+    private readonly SemaphoreSlim _channelSupervisorConcurrency;
     private readonly SemaphoreSlim _sendConcurrencyLimiter;
     private readonly object _cacheSync = new();
     private readonly object _disposeSync = new();
@@ -49,7 +51,11 @@ public sealed class DataSendService
     private readonly SendOptions _sendOptions;
     private readonly CancellationTokenSource _serviceLifetimeCancellation = new();
     private ChannelCacheSnapshot _channelCache = new([], new Dictionary<int, ChannelRouteGeneration>(), DateTime.MinValue, 0);
+    private Task? _cacheRefreshTask;
+    private Task? _deferredShutdownFinalization;
+    private ShutdownDeadline? _disposeDeadline;
     private int _disposed;
+    private int _shutdownPrimitivesDisposed;
     private int _activeIngress;
     private long _nextDeferredCleanupId;
     private TaskCompletionSource _ingressDrained = CompletedSignal();
@@ -73,6 +79,7 @@ public sealed class DataSendService
         _reliableMessageStore = reliableMessageStore;
         _reliableQueueOptions = options.Value.ReliableQueue;
         _sendOptions = options.Value.Send;
+        _channelSupervisorConcurrency = new SemaphoreSlim(Math.Clamp(_sendOptions.MaxConcurrentChannels, 1, 8));
         _queueMaintenanceTask = Task.Run(MaintainReliableQueueAsync);
     }
 
@@ -149,7 +156,44 @@ public sealed class DataSendService
     public Task RefreshChannelsCacheForceAsync() => RefreshChannelsCacheAsync(force: true);
 
     /// <summary>查询指定启用发送通道是否已建立独立运行时，供服务就绪检查识别通道降级。</summary>
-    public bool IsChannelRuntimeRunning(int channelId) => _runtimes.ContainsKey(channelId);
+    public bool IsChannelRuntimeRunning(int channelId) =>
+        _runtimes.TryGetValue(channelId, out var runtime) && runtime.IsWorkerHealthy;
+
+    /// <summary>读取通道缓存入口、实际发送循环和传输连接状态，供管理端区分可入队与已连接。</summary>
+    public ChannelRuntimeStatus GetChannelRuntimeStatus(int channelId)
+    {
+        var snapshot = Volatile.Read(ref _channelCache);
+        var channel = snapshot.Find(channelId);
+        var route = snapshot.FindRoute(channelId);
+        var ingressReady = channel?.IsEnabled == true && route is { Generation: > 0 };
+        DateTimeOffset? nextRetryAt = _channelInitializationRetryAfter.TryGetValue(channelId, out var retryAt)
+            ? retryAt
+            : null;
+        if (_runtimes.TryGetValue(channelId, out var runtime))
+            return new ChannelRuntimeStatus(
+                ingressReady,
+                runtime.WorkerState,
+                runtime.TransportState,
+                runtime.WorkerRestartCount,
+                runtime.Generation,
+                runtime.ResourcesReleased,
+                runtime.LastError ?? _channelInitializationLastError.GetValueOrDefault(channelId),
+                runtime.LastSuccessAt,
+                nextRetryAt);
+
+        return new ChannelRuntimeStatus(
+            ingressReady,
+            channel?.IsEnabled == true
+                ? _channelInitializationRetryAfter.ContainsKey(channelId) ? "WaitingToRetry" : "Starting"
+                : "Stopped",
+            "Unknown",
+            0,
+            route?.Generation ?? 0,
+            true,
+            _channelInitializationLastError.GetValueOrDefault(channelId),
+            null,
+            nextRetryAt);
+    }
 
     /// <summary>返回仍由发送服务持有的通道 Runtime 数量，供关停报告标明未完成资源。</summary>
     public int ActiveChannelRuntimeCount => _runtimes.Count;
@@ -370,7 +414,9 @@ public sealed class DataSendService
             if (channel is null || !channel.IsEnabled)
             {
                 await StopChannelRuntimeLockedAsync(channelId);
+                _activeChannelGenerations.TryRemove(channelId, out _);
                 RemoveChannelFromCache(channelId);
+                _channelInitializationRetryAfter.TryRemove(channelId, out _);
                 _logger.LogWarning("启用通道失败：通道 ID={ChannelId} 不存在或未启用", channelId);
                 return;
             }
@@ -417,7 +463,7 @@ public sealed class DataSendService
         }
     }
 
-    private void ScheduleChannelInitialization(int channelId)
+    private void ScheduleChannelInitialization(int channelId, bool forceReinitialize = false)
     {
         if (_channelInitializationRetryAfter.TryGetValue(channelId, out var retryAfter) &&
             retryAfter > _timeProvider.GetUtcNow())
@@ -436,7 +482,7 @@ public sealed class DataSendService
         {
             try
             {
-                await InitializeChannelRuntimeAsync(channelId, lifetimeToken, onlyIfMissing: true);
+                await InitializeChannelRuntimeAsync(channelId, lifetimeToken, onlyIfMissing: !forceReinitialize);
             }
             catch (OperationCanceledException) when (lifetimeToken.IsCancellationRequested)
             {
@@ -444,6 +490,7 @@ public sealed class DataSendService
             }
             catch (Exception ex)
             {
+                _channelInitializationLastError[channelId] = SanitizeChannelError(ex.Message);
                 _channelInitializationRetryAfter[channelId] = _timeProvider.GetUtcNow().AddSeconds(5);
                 _logger.LogError(ex, "后台初始化发送通道 ID={ChannelId} 失败；5 秒后可重试", channelId);
             }
@@ -463,8 +510,20 @@ public sealed class DataSendService
                 return false;
 
             _runtimes[channelId] = runtime;
+            _channelInitializationLastError.TryRemove(channelId, out _);
+            _channelInitializationRetryAfter.TryRemove(channelId, out _);
             return true;
         }
+    }
+
+    /// <summary>清理初始化错误中的凭证字段后再向通道状态接口公开。</summary>
+    private static string SanitizeChannelError(string error)
+    {
+        var sanitized = System.Text.RegularExpressions.Regex.Replace(
+            error,
+            "(?i)(password|token|authorization|secret)(\\s*[:=]\\s*)(?:bearer\\s+)?[^&\\s,;]+",
+            "$1$2[redacted]");
+        return sanitized.Length <= 500 ? sanitized : sanitized[..500];
     }
 
     private ChannelSendRuntime CreateChannelSendRuntime(Channel channel, ISendStrategy strategy, long channelGeneration)
@@ -506,16 +565,21 @@ public sealed class DataSendService
     {
         var intervalMinutes = Math.Clamp(_reliableQueueOptions.MaintenanceIntervalMinutes, 1, 1440);
         var checkpointMinutes = Math.Clamp(_reliableQueueOptions.CheckpointIntervalMinutes, intervalMinutes, 10080);
+        var nextMaintenanceAt = _timeProvider.GetUtcNow().AddMinutes(intervalMinutes);
         var nextCheckpointAt = _timeProvider.GetUtcNow().AddMinutes(checkpointMinutes);
-        using var timer = new PeriodicTimer(TimeSpan.FromMinutes(intervalMinutes), _timeProvider);
+        using var timer = new PeriodicTimer(TimeSpan.FromSeconds(1), _timeProvider);
 
         try
         {
             while (await timer.WaitForNextTickAsync(_serviceLifetimeCancellation.Token))
             {
+                await SuperviseChannelRuntimesAsync().ConfigureAwait(false);
+                var now = _timeProvider.GetUtcNow();
+                if (now < nextMaintenanceAt)
+                    continue;
+
                 try
                 {
-                    var now = _timeProvider.GetUtcNow();
                     var retention = TimeSpan.FromDays(Math.Clamp(_reliableQueueOptions.TerminalRetentionDays, 1, 365));
                     await _reliableMessageStore.CleanupAsync(now, retention, _serviceLifetimeCancellation.Token);
                     UpdateReliableQueueMetrics(await _reliableMessageStore.GetStatisticsAsync(_serviceLifetimeCancellation.Token));
@@ -524,6 +588,7 @@ public sealed class DataSendService
                         await _reliableMessageStore.CheckpointAsync(_serviceLifetimeCancellation.Token);
                         nextCheckpointAt = now.AddMinutes(checkpointMinutes);
                     }
+                    nextMaintenanceAt = now.AddMinutes(intervalMinutes);
                 }
                 catch (OperationCanceledException) when (_serviceLifetimeCancellation.IsCancellationRequested)
                 {
@@ -541,65 +606,159 @@ public sealed class DataSendService
         }
     }
 
+    /// <summary>独立巡检已启用通道，回收真实结束的旧 Worker 并恢复当前配置。</summary>
+    private Task SuperviseChannelRuntimesAsync()
+    {
+        if (IsDisposed)
+            return Task.CompletedTask;
+
+        var now = _timeProvider.GetUtcNow();
+        foreach (var channel in Volatile.Read(ref _channelCache).Channels)
+        {
+            if (!channel.IsEnabled)
+                continue;
+
+            if (_runtimes.TryGetValue(channel.Id, out var runtime))
+            {
+                if (runtime.WorkerCompletion.IsCompleted)
+                    ScheduleChannelRecovery(channel.Id, runtime);
+                continue;
+            }
+
+            if (!_channelInitializationRetryAfter.TryGetValue(channel.Id, out var retryAfter) || retryAfter <= now)
+                ScheduleChannelInitialization(channel.Id);
+        }
+
+        return Task.CompletedTask;
+    }
+
+    /// <summary>确认旧 Worker 已完全退出并释放策略后，才按数据库中的启用配置创建新 Runtime。</summary>
+    private void ScheduleChannelRecovery(int channelId, ChannelSendRuntime expectedRuntime)
+    {
+        var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        lock (_disposeSync)
+        {
+            if (_disposed != 0 || !_scheduledChannelInitializations.TryAdd(channelId, completion.Task))
+                return;
+        }
+
+        var lifetimeToken = _serviceLifetimeCancellation.Token;
+        _ = Task.Run(async () =>
+        {
+            var acquired = false;
+            try
+            {
+                await _channelSupervisorConcurrency.WaitAsync(lifetimeToken).ConfigureAwait(false);
+                acquired = true;
+                using (await _channelLocks.LockAsync(channelId, lifetimeToken).ConfigureAwait(false))
+                {
+                    if (IsDisposed ||
+                        !_runtimes.TryGetValue(channelId, out var currentRuntime) ||
+                        !ReferenceEquals(currentRuntime, expectedRuntime) ||
+                        !expectedRuntime.WorkerCompletion.IsCompleted)
+                        return;
+
+                    if (_channelInitializationRetryAfter.TryGetValue(channelId, out var retryAfter) &&
+                        retryAfter > _timeProvider.GetUtcNow())
+                        return;
+
+                    await StopChannelRuntimeLockedAsync(channelId, TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+                }
+
+                if (!IsDisposed)
+                {
+                    await InitializeChannelRuntimeAsync(channelId, lifetimeToken, onlyIfMissing: true).ConfigureAwait(false);
+                    _channelInitializationRetryAfter.TryRemove(channelId, out _);
+                }
+            }
+            catch (OperationCanceledException) when (lifetimeToken.IsCancellationRequested)
+            {
+                // 关闭发送服务时取消恢复任务，避免迟到 Worker 重新连接。
+            }
+            catch (Exception exception)
+            {
+                _channelInitializationLastError[channelId] = SanitizeChannelError(exception.Message);
+                _channelInitializationRetryAfter[channelId] = _timeProvider.GetUtcNow().AddSeconds(5);
+                _logger.LogError(exception, "通道 ID={ChannelId} 的旧 Worker 清理或恢复失败；保留旧资源并退避重试", channelId);
+            }
+            finally
+            {
+                if (acquired)
+                    _channelSupervisorConcurrency.Release();
+                _scheduledChannelInitializations.TryRemove(new KeyValuePair<int, Task>(channelId, completion.Task));
+                completion.TrySetResult();
+            }
+        });
+    }
+
     private async Task<ChannelCacheSnapshot> GetCachedChannelsAsync(CancellationToken cancellationToken)
     {
         var snapshot = Volatile.Read(ref _channelCache);
-        if (DateTime.UtcNow - snapshot.UpdatedAtUtc < _cacheExpiration)
+        if (_timeProvider.GetUtcNow().UtcDateTime - snapshot.UpdatedAtUtc < _cacheExpiration)
             return snapshot;
 
-        await RefreshChannelsCacheAsync(cancellationToken: cancellationToken);
-        return Volatile.Read(ref _channelCache);
+        if (snapshot.Version == 0)
+        {
+            await RefreshChannelsCacheAsync(cancellationToken: cancellationToken);
+            return Volatile.Read(ref _channelCache);
+        }
+
+        ScheduleCacheRefresh();
+        return snapshot;
     }
 
     private async Task RefreshChannelsCacheAsync(bool force = false, CancellationToken cancellationToken = default)
     {
         await _cacheRefreshLock.WaitAsync(cancellationToken);
-        var reinitializeChannelIds = new List<int>();
         try
         {
-            while (true)
+            var observedSnapshot = Volatile.Read(ref _channelCache);
+            if (!force && _timeProvider.GetUtcNow().UtcDateTime - observedSnapshot.UpdatedAtUtc < _cacheExpiration)
+                return;
+
+            int[] enabledChannelIds;
+            using (var scope = _serviceProvider.CreateScope())
             {
-                cancellationToken.ThrowIfCancellationRequested();
-                var observedSnapshot = Volatile.Read(ref _channelCache);
-                if (!force && DateTime.UtcNow - observedSnapshot.UpdatedAtUtc < _cacheExpiration)
-                    return;
+                var channelRepository = scope.ServiceProvider.GetRequiredService<IChannelRepository>();
+                enabledChannelIds = (await channelRepository.GetEnabledAsync()).Select(channel => channel.Id).ToArray();
+            }
 
-                Channel[] channels;
-                using (var scope = _serviceProvider.CreateScope())
-                {
-                    var channelRepository = scope.ServiceProvider.GetRequiredService<IChannelRepository>();
-                    channels = (await channelRepository.GetEnabledWithMappingsAsync()).ToArray();
-                }
-
-                var currentIds = Volatile.Read(ref _channelCache).Channels.Select(channel => channel.Id);
-                var synchronizationIds = currentIds.Concat(channels.Select(channel => channel.Id)).Distinct().Order().ToArray();
-                var ingressLocks = new List<IDisposable>(synchronizationIds.Length);
+            var channelIds = observedSnapshot.Channels.Select(channel => channel.Id)
+                .Concat(enabledChannelIds)
+                .Distinct()
+                .ToArray();
+            var anyChannelRefreshFailed = 0;
+            using var refreshConcurrency = new SemaphoreSlim(Math.Clamp(_sendOptions.MaxConcurrentChannels, 1, 8));
+            await Task.WhenAll(channelIds.Select(async channelId =>
+            {
+                await refreshConcurrency.WaitAsync(cancellationToken);
                 try
                 {
-                    foreach (var channelId in synchronizationIds)
-                        ingressLocks.Add(await _channelIngressLocks.LockAsync(channelId, cancellationToken));
-
-                    lock (_cacheSync)
-                    {
-                        var currentSnapshot = Volatile.Read(ref _channelCache);
-                        if (currentSnapshot.Version != observedSnapshot.Version)
-                            continue;
-
-                        Volatile.Write(ref _channelCache,
-                            CreateChannelCacheSnapshot(channels, DateTime.UtcNow, currentSnapshot.Version + 1));
-                        reinitializeChannelIds = channels
-                            .Where(channel => _runtimes.ContainsKey(channel.Id))
-                            .Where(channel => !_activeChannelGenerations.TryGetValue(channel.Id, out var active) ||
-                                              !string.Equals(active.Version, ChannelConfigurationVersion.Compute(channel), StringComparison.Ordinal))
-                            .Select(channel => channel.Id)
-                            .ToList();
-                        break;
-                    }
+                    await RefreshSingleChannelCacheAsync(channelId, force, cancellationToken);
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception exception)
+                {
+                    Interlocked.Exchange(ref anyChannelRefreshFailed, 1);
+                    _logger.LogWarning(exception, "刷新通道 ID={ChannelId} 的已提交路由失败；保留该通道最近一次有效快照", channelId);
                 }
                 finally
                 {
-                    for (var index = ingressLocks.Count - 1; index >= 0; index--)
-                        ingressLocks[index].Dispose();
+                    refreshConcurrency.Release();
+                }
+            }));
+
+            // 仅在所有分通道查询成功后推进全局新鲜时间；失败通道必须保持过期以便下次重试。
+            if (Volatile.Read(ref anyChannelRefreshFailed) == 0)
+            {
+                lock (_cacheSync)
+                {
+                    var currentSnapshot = Volatile.Read(ref _channelCache);
+                    Volatile.Write(ref _channelCache,
+                        CreateChannelCacheSnapshot(currentSnapshot.Channels, _timeProvider.GetUtcNow().UtcDateTime, currentSnapshot.Version + 1));
                 }
             }
         }
@@ -607,10 +766,78 @@ public sealed class DataSendService
         {
             _cacheRefreshLock.Release();
         }
+    }
 
-        // 配置刷新会先使入口识别到新指纹并拒绝旧代际入队，再由生命周期锁串行重建目标运行时。
-        foreach (var channelId in reinitializeChannelIds)
-            await InitializeChannelRuntimeAsync(channelId, cancellationToken);
+    /// <summary>在单个通道入口边界发布最新路由，禁止全量刷新同时持有多个通道锁。</summary>
+    private async Task RefreshSingleChannelCacheAsync(int channelId, bool invalidateBeforeRead, CancellationToken cancellationToken)
+    {
+        // 生命周期锁协调配置修改；数据库查询不占用 ingress 锁，其他通道可继续接收数据。
+        using var channelLock = await _channelLocks.LockAsync(channelId, cancellationToken);
+        var channelBeforeRead = Volatile.Read(ref _channelCache).Find(channelId);
+        if (invalidateBeforeRead)
+        {
+            using var closingIngress = await _channelIngressLocks.LockAsync(channelId, cancellationToken);
+            RemoveChannelFromCache(channelId);
+        }
+
+        using var scope = _serviceProvider.CreateScope();
+        var repository = scope.ServiceProvider.GetRequiredService<IChannelRepository>();
+        var latestChannel = await repository.GetByIdForRoutingAsync(channelId, cancellationToken);
+        using var ingressLock = await _channelIngressLocks.LockAsync(channelId, cancellationToken);
+        var currentChannel = channelBeforeRead ?? Volatile.Read(ref _channelCache).Find(channelId);
+
+        if (latestChannel is null || !latestChannel.IsEnabled)
+        {
+            if (currentChannel is not null)
+                RemoveChannelFromCache(channelId);
+            if (_runtimes.ContainsKey(channelId))
+                ScheduleChannelInitialization(channelId, forceReinitialize: true);
+            return;
+        }
+
+        latestChannel = ChannelSnapshot.Copy(latestChannel);
+        var latestVersion = ChannelConfigurationVersion.Compute(latestChannel);
+        var changed = currentChannel is null ||
+                      !string.Equals(ChannelConfigurationVersion.Compute(currentChannel), latestVersion, StringComparison.Ordinal);
+        if (changed)
+        {
+            // 每次观察到已提交配置变化都推进持久代际；即使配置从 A 经 B 又回到 A，也不能复用旧 A 的消息路由。
+            var generation = await _reliableMessageStore.ActivateChannelGenerationAsync(channelId, latestVersion, cancellationToken);
+            _activeChannelGenerations[channelId] = new ActiveChannelGeneration(latestVersion, generation);
+        }
+        ReplaceChannelCache(latestChannel);
+
+        if (changed)
+            ScheduleChannelInitialization(channelId, forceReinitialize: _runtimes.ContainsKey(channelId));
+        else if (!_runtimes.ContainsKey(channelId))
+            ScheduleChannelInitialization(channelId);
+    }
+
+    /// <summary>让过期缓存在后台按通道更新，避免慢配置查询拖住其他通道的发送入口。</summary>
+    private void ScheduleCacheRefresh()
+    {
+        lock (_disposeSync)
+        {
+            if (_disposed != 0 || _cacheRefreshTask is { IsCompleted: false })
+                return;
+
+            var lifetimeToken = _serviceLifetimeCancellation.Token;
+            _cacheRefreshTask = Task.Run(async () =>
+            {
+                try
+                {
+                    await RefreshChannelsCacheAsync(cancellationToken: lifetimeToken);
+                }
+                catch (OperationCanceledException) when (lifetimeToken.IsCancellationRequested)
+                {
+                    // 关闭发送服务时取消补偿刷新，避免迟到配置重新创建 Worker。
+                }
+                catch (Exception exception)
+                {
+                    _logger.LogWarning(exception, "后台刷新发送通道路由失败；继续使用最近一次有效快照");
+                }
+            });
+        }
     }
 
     private void RemoveChannelFromCache(int channelId)
@@ -668,7 +895,7 @@ public sealed class DataSendService
         return new ChannelCacheSnapshot(copies, routes, updatedAtUtc, version);
     }
 
-    private async Task StopChannelRuntimeLockedAsync(int channelId)
+    private async Task StopChannelRuntimeLockedAsync(int channelId, TimeSpan? stopTimeout = null)
     {
         if (!_runtimes.TryGetValue(channelId, out var runtime))
             return;
@@ -676,8 +903,24 @@ public sealed class DataSendService
         try
         {
             // Keep the runtime registered until its queue is drained and its strategy is disposed.
-            await runtime.StopAsync(TimeSpan.FromSeconds(30));
+            await runtime.StopAsync(stopTimeout ?? TimeSpan.FromSeconds(30));
             _runtimes.TryRemove(new KeyValuePair<int, ChannelSendRuntime>(channelId, runtime));
+        }
+        catch (TimeoutException exception)
+        {
+            var stopCompletion = runtime.GetStopCompletionTask();
+            TrackDeferredCleanup(
+                stopCompletion,
+                $"关闭中的通道 Runtime ID={channelId}",
+                async () =>
+                {
+                    var failure = await stopCompletion.ConfigureAwait(false);
+                    if (failure is not null)
+                        throw failure;
+                    _runtimes.TryRemove(new KeyValuePair<int, ChannelSendRuntime>(channelId, runtime));
+                });
+            _logger.LogError(exception, "通道 [{ChannelId}] 停止等待超时；后台保留真实 Worker 和 Runtime 所有权，完成后再回收注册项", channelId);
+            throw;
         }
         catch (Exception ex)
         {
@@ -688,6 +931,8 @@ public sealed class DataSendService
 
     private async Task<ISendStrategy> CreateStrategyAsync(Channel channel, CancellationToken cancellationToken)
     {
+        if (channel.EnableOfflineStorage && channel.Protocol == SendProtocol.WebSocket)
+            throw new InvalidOperationException("WebSocket 主题广播没有应用层 ACK，不能启用离线可靠队列；历史消息保留待管理员处理。");
         if (channel.EnableOfflineStorage && channel.Protocol == SendProtocol.Mqtt && channel.MqttQos.GetValueOrDefault() == 0)
             throw new InvalidOperationException("启用可靠队列时 MQTT QoS 必须为 1 或 2，以使用 Broker 发布确认。");
         if (channel.EnableOfflineStorage && channel.Protocol == SendProtocol.Http && string.Equals(channel.HttpMode, "server", StringComparison.OrdinalIgnoreCase))
@@ -862,8 +1107,11 @@ public sealed class DataSendService
     /// <summary>
     /// 停止并释放所有发送通道运行时及其网络资源。
     /// </summary>
-    public async Task DisposeAllAsync()
+    public async Task DisposeAllAsync(
+        ShutdownDeadline? shutdownDeadline = null,
+        CancellationToken cancellationToken = default)
     {
+        shutdownDeadline ??= new ShutdownDeadline(TimeSpan.FromMinutes(30));
         var shutdownStartedAt = _timeProvider.GetTimestamp();
         var shutdownFailures = new List<Exception>();
         var ownsDisposal = false;
@@ -875,16 +1123,22 @@ public sealed class DataSendService
             {
                 _disposed = 1;
                 ownsDisposal = true;
+                _disposeDeadline = shutdownDeadline;
                 channelIds = _runtimes.Keys
                     .Concat(Volatile.Read(ref _channelCache).Channels.Select(channel => channel.Id))
                     .Concat(_initializingChannelIds)
                     .Concat(_scheduledChannelInitializations.Keys)
                     .Distinct()
                     .ToArray();
-                scheduledInitializations = _scheduledChannelInitializations.Values.ToArray();
+                scheduledInitializations = _scheduledChannelInitializations.Values
+                    .Append(_cacheRefreshTask)
+                    .Where(task => task is not null)
+                    .Cast<Task>()
+                    .ToArray();
             }
             else
             {
+                shutdownDeadline = _disposeDeadline ?? shutdownDeadline;
                 channelIds = [];
                 scheduledInitializations = [];
             }
@@ -892,10 +1146,12 @@ public sealed class DataSendService
 
         if (!ownsDisposal)
         {
-            await _disposeCompletion.Task;
+            await _disposeCompletion.Task.WaitAsync(shutdownDeadline.Remaining, cancellationToken).ConfigureAwait(false);
             return;
         }
 
+        using var deadlineCancellation = new CancellationTokenSource(shutdownDeadline.Remaining);
+        var shutdownToken = deadlineCancellation.Token;
         try
         {
             Task producersDrained;
@@ -903,12 +1159,17 @@ public sealed class DataSendService
                 producersDrained = _activeIngress == 0 ? Task.CompletedTask : _ingressDrained.Task;
             try
             {
-                await producersDrained.WaitAsync(TimeSpan.FromSeconds(30)).ConfigureAwait(false);
+                await producersDrained.WaitAsync(shutdownDeadline.Limit(TimeSpan.FromSeconds(30)), shutdownToken).ConfigureAwait(false);
             }
             catch (TimeoutException exception)
             {
                 shutdownFailures.Add(new TimeoutException($"仍有 {_activeIngress} 个发送入口未退出。", exception));
                 _logger.LogError(exception, "发送入口在 30 秒内未完全排空；继续清理不依赖入口完成的资源");
+            }
+            catch (OperationCanceledException exception) when (deadlineCancellation.IsCancellationRequested)
+            {
+                shutdownFailures.Add(new TimeoutException("发送入口排空时全局关机预算已耗尽。", exception));
+                _logger.LogError(exception, "全局关闭预算耗尽时仍有发送入口未退出；继续记录其真实资源所有权");
             }
 
             _serviceLifetimeCancellation.Cancel();
@@ -917,7 +1178,8 @@ public sealed class DataSendService
                 try
                 {
                     // 初始化可能持有通道锁或访问持久队列；先等待取消收敛，再清理队列存储。
-                    await Task.WhenAll(scheduledInitializations).WaitAsync(TimeSpan.FromSeconds(10)).ConfigureAwait(false);
+                    await Task.WhenAll(scheduledInitializations)
+                        .WaitAsync(shutdownDeadline.Limit(TimeSpan.FromSeconds(10)), shutdownToken).ConfigureAwait(false);
                 }
                 catch (Exception exception)
                 {
@@ -926,23 +1188,39 @@ public sealed class DataSendService
                 }
             }
 
-            foreach (var channelId in channelIds)
+            using (var stopConcurrency = new SemaphoreSlim(Math.Clamp(_sendOptions.MaxConcurrentChannels, 1, 8)))
             {
-                using var channelStopTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(35));
-                try
+                var stopTasks = channelIds.Select(async channelId =>
                 {
-                    await StopChannelRuntimeAsync(channelId, channelStopTimeout.Token).ConfigureAwait(false);
-                }
-                catch (Exception exception)
-                {
-                    shutdownFailures.Add(exception);
-                    _logger.LogError(exception, "发送通道 ID={ChannelId} 未能在关闭预算内完成停止；其资源保持隔离", channelId);
-                }
+                    var acquired = false;
+                    try
+                    {
+                        await stopConcurrency.WaitAsync(shutdownToken).ConfigureAwait(false);
+                        acquired = true;
+                        var stopTimeout = shutdownDeadline.Limit(TimeSpan.FromSeconds(35));
+                        if (stopTimeout <= TimeSpan.Zero)
+                            throw new TimeoutException("通道停止时全局关机预算已耗尽。");
+                        await StopChannelRuntimeAsync(channelId, shutdownToken, stopTimeout).ConfigureAwait(false);
+                    }
+                    catch (Exception exception)
+                    {
+                        lock (shutdownFailures)
+                            shutdownFailures.Add(exception);
+                        _logger.LogError(exception, "发送通道 ID={ChannelId} 未能在关闭预算内完成停止；其资源保持隔离", channelId);
+                    }
+                    finally
+                    {
+                        if (acquired)
+                            stopConcurrency.Release();
+                    }
+                }).ToArray();
+
+                await Task.WhenAll(stopTasks).ConfigureAwait(false);
             }
 
             try
             {
-                await _queueMaintenanceTask.WaitAsync(TimeSpan.FromSeconds(10)).ConfigureAwait(false);
+                await _queueMaintenanceTask.WaitAsync(shutdownDeadline.Limit(TimeSpan.FromSeconds(10)), shutdownToken).ConfigureAwait(false);
             }
             catch (Exception exception)
             {
@@ -955,7 +1233,8 @@ public sealed class DataSendService
             {
                 try
                 {
-                    await Task.WhenAll(deferredCleanupTasks).WaitAsync(TimeSpan.FromSeconds(10)).ConfigureAwait(false);
+                    await Task.WhenAll(deferredCleanupTasks)
+                        .WaitAsync(shutdownDeadline.Limit(TimeSpan.FromSeconds(10)), shutdownToken).ConfigureAwait(false);
                 }
                 catch (Exception exception)
                 {
@@ -972,7 +1251,7 @@ public sealed class DataSendService
                 activeInitializations = _initializingChannelIds.Count;
             }
             activeInitializations += _scheduledChannelInitializations.Count;
-            var maintenanceStopped = _queueMaintenanceTask.IsCompletedSuccessfully;
+            var maintenanceStopped = _queueMaintenanceTask.IsCompleted;
             var storageWritersStopped = ingressStopped && maintenanceStopped && _runtimes.IsEmpty &&
                                         activeInitializations == 0 && _deferredCleanupTasks.IsEmpty;
             if (storageWritersStopped)
@@ -980,7 +1259,8 @@ public sealed class DataSendService
                 var retention = TimeSpan.FromDays(Math.Clamp(_reliableQueueOptions.TerminalRetentionDays, 1, 365));
                 try
                 {
-                    await _reliableMessageStore.CleanupAsync(_timeProvider.GetUtcNow(), retention).ConfigureAwait(false);
+                    await _reliableMessageStore.CleanupAsync(_timeProvider.GetUtcNow(), retention, shutdownToken)
+                        .WaitAsync(shutdownDeadline.Limit(TimeSpan.FromSeconds(10)), shutdownToken).ConfigureAwait(false);
                 }
                 catch (Exception exception)
                 {
@@ -990,7 +1270,8 @@ public sealed class DataSendService
 
                 try
                 {
-                    await _reliableMessageStore.CheckpointAsync().ConfigureAwait(false);
+                    await _reliableMessageStore.CheckpointAsync(shutdownToken)
+                        .WaitAsync(shutdownDeadline.Limit(TimeSpan.FromSeconds(10)), shutdownToken).ConfigureAwait(false);
                 }
                 catch (Exception exception)
                 {
@@ -1013,8 +1294,11 @@ public sealed class DataSendService
             // 仍有入口或隔离 Worker 时，SemaphoreSlim 仍可能被使用，不在其所有权未归还时释放。
             if (storageWritersStopped)
             {
-                _sendConcurrencyLimiter.Dispose();
-                _serviceLifetimeCancellation.Dispose();
+                DisposeShutdownPrimitivesOnce();
+            }
+            else
+            {
+                ScheduleDeferredShutdownFinalization(producersDrained, scheduledInitializations);
             }
 
             if (shutdownFailures.Count > 0)
@@ -1032,10 +1316,107 @@ public sealed class DataSendService
         _disposeCompletion.TrySetResult();
     }
 
-    private async Task StopChannelRuntimeAsync(int channelId, CancellationToken cancellationToken = default)
+    /// <summary>所有迟到写入者和通道清理结束后，在宿主仍运行时安全完成队列清理与资源释放。</summary>
+    private void ScheduleDeferredShutdownFinalization(Task producersDrained, Task[] scheduledInitializations)
+    {
+        lock (_disposeSync)
+        {
+            if (_deferredShutdownFinalization is not null)
+                return;
+
+            _deferredShutdownFinalization = Task.Run(async () =>
+            {
+                try
+                {
+                    var owners = scheduledInitializations
+                        .Append(producersDrained)
+                        .Append(_queueMaintenanceTask)
+                        .ToArray();
+                    try
+                    {
+                        await Task.WhenAll(owners).ConfigureAwait(false);
+                    }
+                    catch (Exception exception)
+                    {
+                        _logger.LogWarning(exception, "迟到的发送关闭任务已结束；继续核验其资源所有权");
+                    }
+
+                    var deferredCleanup = _deferredCleanupTasks.Values.ToArray();
+                    if (deferredCleanup.Length > 0)
+                    {
+                        try
+                        {
+                            await Task.WhenAll(deferredCleanup).ConfigureAwait(false);
+                        }
+                        catch (Exception exception)
+                        {
+                            _logger.LogWarning(exception, "迟到 Runtime 清理任务结束时报告失败；继续检查是否仍有资源所有者");
+                        }
+                    }
+
+                    bool ingressStopped;
+                    int activeInitializations;
+                    lock (_disposeSync)
+                    {
+                        ingressStopped = _activeIngress == 0;
+                        activeInitializations = _initializingChannelIds.Count + _scheduledChannelInitializations.Count;
+                    }
+
+                    if (!ingressStopped ||
+                        !_queueMaintenanceTask.IsCompleted ||
+                        !_runtimes.IsEmpty ||
+                        activeInitializations != 0 ||
+                        !_deferredCleanupTasks.IsEmpty)
+                    {
+                        _logger.LogCritical(
+                            "延迟关闭未释放发送资源：入口={Ingress}，维护任务完成={Maintenance}，Runtime={RuntimeCount}，初始化={InitializationCount}，迟到清理={CleanupCount}",
+                            _activeIngress,
+                            _queueMaintenanceTask.IsCompleted,
+                            _runtimes.Count,
+                            activeInitializations,
+                            _deferredCleanupTasks.Count);
+                        return;
+                    }
+
+                    var retention = TimeSpan.FromDays(Math.Clamp(_reliableQueueOptions.TerminalRetentionDays, 1, 365));
+                    try
+                    {
+                        await _reliableMessageStore.CleanupAsync(_timeProvider.GetUtcNow(), retention).ConfigureAwait(false);
+                        await _reliableMessageStore.CheckpointAsync().ConfigureAwait(false);
+                    }
+                    catch (Exception exception)
+                    {
+                        _logger.LogError(exception, "迟到关闭确认写入者已停止，但可靠队列清理或 checkpoint 失败");
+                    }
+
+                    DisposeShutdownPrimitivesOnce();
+                    _logger.LogInformation("发送服务迟到资源已安全清理");
+                }
+                catch (Exception exception)
+                {
+                    _logger.LogCritical(exception, "发送服务延迟关闭清理意外失败；资源保持保留");
+                }
+            });
+        }
+    }
+
+    /// <summary>确认所有发送入口和 Worker 已退出后，仅释放一次共享并发与生命周期同步对象。</summary>
+    private void DisposeShutdownPrimitivesOnce()
+    {
+        if (Interlocked.Exchange(ref _shutdownPrimitivesDisposed, 1) != 0)
+            return;
+        _sendConcurrencyLimiter.Dispose();
+        _channelSupervisorConcurrency.Dispose();
+        _serviceLifetimeCancellation.Dispose();
+    }
+
+    private async Task StopChannelRuntimeAsync(
+        int channelId,
+        CancellationToken cancellationToken = default,
+        TimeSpan? stopTimeout = null)
     {
         using var channelLock = await _channelLocks.LockAsync(channelId, cancellationToken);
-        await StopChannelRuntimeLockedAsync(channelId);
+        await StopChannelRuntimeLockedAsync(channelId, stopTimeout);
     }
 
     private bool IsDisposed => Volatile.Read(ref _disposed) != 0;

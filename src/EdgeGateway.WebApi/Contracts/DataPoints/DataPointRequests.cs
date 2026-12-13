@@ -20,6 +20,11 @@ public class PagedRequest
 
 public class ControlDataPointRequest
 {
+    /// <summary>客户端稳定命令编号，网络重试时复用同一编号以避免重复写入设备。</summary>
+    [MaxLength(64)]
+    [RegularExpression("^[A-Za-z0-9._:-]+$")]
+    public string? CommandId { get; set; }
+
     [Required(ErrorMessage = "Tag is required")]
     [MaxLength(200)]
     public string Tag { get; set; } = string.Empty;

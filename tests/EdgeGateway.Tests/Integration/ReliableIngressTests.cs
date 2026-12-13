@@ -6,6 +6,8 @@ using EdgeGateway.Application.Sending.Models;
 using EdgeGateway.Domain.Channels;
 using EdgeGateway.Domain.DataPoints;
 using Microsoft.Extensions.DependencyInjection;
+using EdgeGateway.Infrastructure.Persistence.Sqlite;
+using Microsoft.Data.Sqlite;
 using EdgeGateway.Infrastructure.Communication;
 using Xunit;
 
@@ -14,6 +16,115 @@ namespace EdgeGateway.Tests.Integration;
 /// <summary>验证可靠遥测在通道入口和发送服务停机期间的接受语义。</summary>
 public sealed class ReliableIngressTests
 {
+    [Fact]
+    public async Task OfflineMqttBroker_DoesNotBlockReliableIngressReadiness()
+    {
+        var store = new InMemoryReliableStore();
+        await using var context = await GatewayTestContext.CreateAsync(services => services.AddSingleton<IReliableMessageStore>(store));
+        var point = await context.AddPointAsync();
+        var channel = new Channel
+        {
+            Code = "offline-mqtt-ingress",
+            Name = "离线 MQTT 可靠通道",
+            Protocol = SendProtocol.Mqtt,
+            Endpoint = "mqtt://127.0.0.1:1",
+            MqttTopic = "gateway/offline",
+            MqttQos = 1,
+            IsEnabled = true,
+            EnableOfflineStorage = true
+        };
+        context.Db.Channels.Add(channel);
+        await context.Db.SaveChangesAsync();
+        context.Db.ChannelDataPointMappings.Add(new ChannelDataPointMapping
+        {
+            ChannelId = channel.Id,
+            DataPointId = point.Id,
+            IsEnabled = true
+        });
+        await context.Db.SaveChangesAsync();
+
+        // 本地配置与队列代际正常时，Broker 离线不应阻止入口就绪和 SQLite 提交。
+        await context.Sender.InitializeChannelsAsync();
+        var result = Assert.Single(await context.Sender.DispatchWithResultAsync([new CollectedData
+        {
+            DataPointId = point.Id,
+            DeviceId = point.DeviceId,
+            Tag = point.Tag,
+            DataPointName = point.Name,
+            Value = 31,
+            Quality = DataQuality.Good,
+            Timestamp = DateTime.UtcNow
+        }]));
+
+        Assert.Equal(IngressStatus.Accepted, result.Status);
+        Assert.True(context.Sender.IsChannelRuntimeRunning(channel.Id));
+        Assert.Single(store.Messages);
+    }
+
+    /// <summary>验证 Broker 冷启动离线时，1000 个可靠快照都只在实际 SQLite 提交后报告已接受。</summary>
+    [Fact]
+    public async Task OfflineMqttBroker_PersistsOneThousandAcceptedSnapshotsToSqlite()
+    {
+        var directory = Path.Combine(Path.GetTempPath(), $"gateway-queue-capacity-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(directory);
+        var store = new SqliteReliableMessageStore(Path.Combine(directory, "message-queue.db"), minimumFreeSpaceBytes: 0);
+        var context = await GatewayTestContext.CreateAsync(services => services.AddSingleton<IReliableMessageStore>(store));
+        try
+        {
+            await store.InitializeAsync();
+            var point = await context.AddPointAsync();
+            var channel = new Channel
+            {
+                Code = "offline-mqtt-sqlite-capacity",
+                Name = "离线 MQTT SQLite 容量验证",
+                Protocol = SendProtocol.Mqtt,
+                Endpoint = "mqtt://127.0.0.1:1",
+                MqttTopic = "gateway/offline",
+                MqttQos = 1,
+                IsEnabled = true,
+                EnableOfflineStorage = true,
+                MaxRetries = 100
+            };
+            context.Db.Channels.Add(channel);
+            await context.Db.SaveChangesAsync();
+            context.Db.ChannelDataPointMappings.Add(new ChannelDataPointMapping
+            {
+                ChannelId = channel.Id,
+                DataPointId = point.Id,
+                IsEnabled = true
+            });
+            await context.Db.SaveChangesAsync();
+            await context.Sender.InitializeChannelsAsync();
+
+            var accepted = 0;
+            for (var index = 0; index < 1000; index++)
+            {
+                var result = Assert.Single(await context.Sender.DispatchWithResultAsync([new CollectedData
+                {
+                    DataPointId = point.Id,
+                    DeviceId = point.DeviceId,
+                    Tag = point.Tag,
+                    DataPointName = point.Name,
+                    Value = index,
+                    Quality = DataQuality.Good,
+                    Timestamp = DateTime.UtcNow
+                }]));
+                Assert.Equal(IngressStatus.Accepted, result.Status);
+                accepted++;
+            }
+
+            var statistics = await store.GetStatisticsAsync();
+            Assert.Equal(1000, accepted);
+            Assert.Equal(1000, statistics.PendingCount + statistics.SendingCount + statistics.RetryCount + statistics.DeadLetterCount);
+        }
+        finally
+        {
+            await context.DisposeAsync();
+            SqliteConnection.ClearAllPools();
+            Directory.Delete(directory, recursive: true);
+        }
+    }
+
     [Fact]
     public async Task PartialChannelRejectionDoesNotRetryAlreadyAcceptedChannel()
     {
@@ -109,7 +220,9 @@ public sealed class ReliableIngressTests
 
             await Assert.ThrowsAsync<AggregateException>(() => context.Sender.DisposeAllAsync());
 
-            Assert.True(context.Sender.IsChannelRuntimeRunning(context.Db.Channels.Local.Single().Id));
+            var channelId = context.Db.Channels.Local.Single().Id;
+            Assert.Equal(1, context.Sender.ActiveChannelRuntimeCount);
+            Assert.False(context.Sender.GetChannelRuntimeStatus(channelId).ResourcesReleased);
             Assert.Equal(cleanupCountAfterInitialization, store.CleanupCount);
             Assert.Equal(0, store.CheckpointCount);
         }

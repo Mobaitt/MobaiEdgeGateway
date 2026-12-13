@@ -122,8 +122,12 @@ public class DataPointTemplateService
         int deviceId,
         int templateId,
         bool overwriteExisting = false,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        IDisposable? mutationOperation = null)
     {
+        var ownsMutation = mutationOperation is null;
+        using var ownedMutation = ownsMutation ? await _collectionService.BeginDeviceMutationAsync(deviceId, cancellationToken) : null;
+        var activeMutation = mutationOperation ?? ownedMutation!;
         var device = await _devices.GetByIdAsync(deviceId)
             ?? throw new GatewayNotFoundException($"Device ID={deviceId} was not found");
         var template = await _templates.GetByIdAsync(templateId, cancellationToken)
@@ -173,8 +177,8 @@ public class DataPointTemplateService
         }
 
         await _points.SaveRangeAsync(changes, cancellationToken);
-        if (device.IsEnabled && (created > 0 || overwritten > 0))
-            await _collectionService.RefreshDeviceDataPointsAsync(deviceId, cancellationToken);
+        if (created > 0 || overwritten > 0)
+            await _collectionService.RefreshDeviceDataPointsAsync(deviceId, cancellationToken, activeMutation);
 
         return new ApplyTemplateResult(created, overwritten, skipped);
     }

@@ -56,8 +56,32 @@ public sealed class DatabaseMigrationReliabilityTests
             await services.InitializeDatabaseAsync();
             var first = await CountConfiguredDevicesAsync(services);
 
+            await using (var scope = services.CreateAsyncScope())
+            {
+                var db = scope.ServiceProvider.GetRequiredService<GatewayDbContext>();
+                db.ControlCommandAudits.Add(new ControlCommandAudit
+                {
+                    CommandId = "interrupted-command-1",
+                    DeviceId = 101,
+                    DataPointId = 202,
+                    Tag = "sample.point",
+                    Actor = "operator",
+                    RequestFingerprint = new string('A', 64),
+                    Status = "Writing"
+                });
+                await db.SaveChangesAsync();
+            }
+
             await services.InitializeDatabaseAsync();
             var second = await CountConfiguredDevicesAsync(services);
+            await using (var scope = services.CreateAsyncScope())
+            {
+                var db = scope.ServiceProvider.GetRequiredService<GatewayDbContext>();
+                var recovered = await db.ControlCommandAudits.AsNoTracking().SingleAsync();
+                Assert.Equal("Unknown", recovered.Status);
+                Assert.Equal("PROCESS_RESTARTED_DURING_WRITE", recovered.FailureCode);
+                Assert.Contains("设备是否执行未知", recovered.FailureMessage);
+            }
 
             Assert.Equal(first, second);
             Assert.Empty(Directory.GetFiles(directory, "gateway.db.before-migration-*.bak"));

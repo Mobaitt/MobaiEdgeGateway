@@ -209,6 +209,7 @@ const openDiagnostic = (point: DataPointItem) => { diagnosticPoint.value = point
 const controlDialogVisible = ref(false)
 const controllingDataPoint = ref<DataPointItem | null>(null)
 const controlSubmitting = ref(false)
+const pendingControlCommand = ref<{ identity: string; commandId: string } | null>(null)
 const templates = ref<DataPointTemplateItem[]>([])
 const selectedTemplateId = ref<number | null>(null)
 const csvInput = ref<HTMLInputElement | null>(null)
@@ -549,8 +550,13 @@ const handleControlSubmit = async (value: unknown) => {
   }
 
   controlSubmitting.value = true
+  const identity = JSON.stringify([controllingDataPoint.value.tag, value])
+  const commandId = pendingControlCommand.value?.identity === identity
+    ? pendingControlCommand.value.commandId
+    : (globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(16).slice(2)}`)
+  pendingControlCommand.value = { identity, commandId }
   try {
-    const res = await controlDataPoint(controllingDataPoint.value.tag, value)
+    const res = await controlDataPoint(controllingDataPoint.value.tag, value, commandId)
     const latest = (res as { data?: RealtimeDataItem }).data
 
     if (latest?.tag) {
@@ -564,9 +570,17 @@ const handleControlSubmit = async (value: unknown) => {
     }
 
     controlDialogVisible.value = false
+    pendingControlCommand.value = null
     ElMessage.success('指令发送成功，设备读回已确认')
   } catch (error: any) {
-    ElMessage.error(error.message || '指令发送失败')
+    const errorCode = error.response?.data?.errorCode
+    const responseStatus = Number(error.response?.status ?? 0)
+    if (errorCode === 'CONTROL_OUTCOME_UNKNOWN' || !error.response || responseStatus >= 500) {
+      ElMessage.error('设备是否执行暂时无法确认。请先查看设备当前值；再次提交相同目标时会复用原命令编号，不会重复下发。')
+    } else {
+      pendingControlCommand.value = null
+      ElMessage.error(error.message || '指令发送失败')
+    }
   } finally {
     controlSubmitting.value = false
   }

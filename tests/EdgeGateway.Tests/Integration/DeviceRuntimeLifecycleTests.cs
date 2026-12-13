@@ -19,6 +19,28 @@ namespace EdgeGateway.Tests;
 public class DeviceRuntimeLifecycleTests
 {
     [Fact]
+    public async Task DeviceMutationClosesControlAdmissionAndDrainsQueuedCommands()
+    {
+        await using var context = await GatewayTestContext.CreateAsync();
+        var point = await context.AddPointAsync();
+        var first = await context.Collection.AcquireControlOperationAsync(point.DeviceId);
+        var queued = context.Collection.AcquireControlOperationAsync(point.DeviceId).AsTask();
+
+        var mutationTask = context.Collection.BeginDeviceMutationAsync(point.DeviceId).AsTask();
+        first.Dispose();
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => queued);
+        using var mutation = await mutationTask.WaitAsync(TimeSpan.FromSeconds(2));
+        await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+        {
+            await context.Collection.AcquireControlOperationAsync(point.DeviceId);
+        });
+
+        mutation.Dispose();
+        using var nextControl = await context.Collection.AcquireControlOperationAsync(point.DeviceId);
+    }
+
+    [Fact]
     public async Task StopWaitsForDisconnectBeforeAllowingAnotherSession()
     {
         var strategy = new BlockingCollectionStrategy();

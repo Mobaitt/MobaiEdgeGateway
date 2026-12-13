@@ -77,6 +77,7 @@ public static class DependencyInjection
         services.AddScoped<IManagedGatewayRepository, ManagedGatewayRepository>();
         services.AddScoped<IGatewayUpdateRepository, GatewayUpdateRepository>();
         services.AddScoped<IDataPointRepository, DataPointRepository>();
+        services.AddScoped<IControlCommandAuditStore, ControlCommandAuditStore>();
         services.AddScoped<IRuleRepository, RuleRepository>();
         services.AddScoped<IDataPointTemplateRepository, DataPointTemplateRepository>();
         services.AddScoped<IChannelRepository, ChannelRepository>();

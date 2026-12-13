@@ -20,6 +20,7 @@ public static class GatewayInstrumentation
     private static readonly Counter<long> RawIngressAccepted = Meter.CreateCounter<long>("gateway.raw_ingress.accepted", "{sample}");
     private static readonly Counter<long> StaleSnapshotsRejected = Meter.CreateCounter<long>("gateway.snapshot.stale_rejected", "{sample}");
     private static readonly Counter<long> ChannelQuarantined = Meter.CreateCounter<long>("gateway.send.channel.quarantined", "{channel}");
+    private static readonly Counter<long> ChannelWorkerRestarts = Meter.CreateCounter<long>("gateway.send.channel.worker_restart", "{restart}");
     private static readonly Counter<long> SendTimeouts = Meter.CreateCounter<long>("gateway.send.timeout", "{send}");
     private static readonly Counter<long> ExpiredDeliveryLeases = Meter.CreateCounter<long>("gateway.delivery.lease.expired", "{message}");
     private static readonly Counter<long> LeaseConflicts = Meter.CreateCounter<long>("gateway.delivery.lease.conflict", "{message}");
@@ -130,6 +131,9 @@ public static class GatewayInstrumentation
         ChannelQuarantined.Add(1);
         Interlocked.Increment(ref _quarantinedChannels);
     }
+
+    /// <summary>记录发送 Worker 发生异常退出并启动恢复流程。</summary>
+    public static void RecordChannelWorkerRestart() => ChannelWorkerRestarts.Add(1);
 
     /// <summary>实际资源清理成功后结束隔离并更新最长隔离时长。</summary>
     public static void RecordChannelQuarantineRecovered(TimeSpan elapsed)

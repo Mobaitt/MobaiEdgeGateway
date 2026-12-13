@@ -1,5 +1,6 @@
 // 业务说明：本测试模块围绕发送通道的数据路由、排队与协议投递验证正常流程、异常处理和生命周期边界，确保问题能以自动化场景稳定复现。
 using EdgeGateway.Application.Abstractions.Sending;
+using EdgeGateway.Application.Configuration;
 using EdgeGateway.Application.Collection.Models;
 using EdgeGateway.Application.Sending.Models;
 using EdgeGateway.Domain.Channels;
@@ -179,6 +180,35 @@ public class ChannelLifecycleTests
         Assert.True(slow.Disposed);
     }
 
+    [Fact]
+    public async Task IsolatedWorkerIsRecoveredWithoutWaitingForAnotherSnapshot()
+    {
+        var strategy = new NonCooperativeSendStrategy();
+        await using var context = await GatewayTestContext.CreateAsync(services =>
+        {
+            services.AddSingleton(strategy);
+            services.Configure<GatewayOptions>(options => options.Send.DriverExitGraceMs = 20);
+        });
+        context.Services.GetRequiredService<SendStrategyRegistry>().Register<NonCooperativeSendStrategy>(SendProtocol.Mqtt);
+        var (channel, data) = await AddChannelAsync(context, SendProtocol.Mqtt);
+        channel.SendTimeoutMs = 100;
+        await context.Db.SaveChangesAsync();
+        await context.Sender.InitializeChannelsAsync();
+
+        await context.Sender.DispatchAsync([data]);
+        await strategy.FirstSendStarted.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        await strategy.CancellationObserved.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        await WaitUntilAsync(() => context.Sender.GetChannelRuntimeStatus(channel.Id).WorkerState == "Quarantined");
+        strategy.ReleaseFirstSend.TrySetResult();
+
+        await WaitUntilAsync(() => strategy.InitializeCount >= 2);
+
+        var status = context.Sender.GetChannelRuntimeStatus(channel.Id);
+        Assert.True(status.IngressReady);
+        Assert.Equal("Running", status.WorkerState);
+        Assert.Equal(1, strategy.DisposeCount);
+    }
+
     private static async Task<(Channel, CollectedData)> AddChannelAsync(GatewayTestContext context, SendProtocol protocol)
     {
         var point = await context.AddPointAsync();
@@ -286,6 +316,43 @@ public class ChannelLifecycleTests
         public Task DisposeAsync()
         {
             Disposed = true;
+            return Task.CompletedTask;
+        }
+    }
+
+    /// <summary>模拟忽略取消的外部发送调用，验证旧 Worker 退出后由独立监管循环安全恢复。</summary>
+    public sealed class NonCooperativeSendStrategy : ISendStrategy
+    {
+        private int _initializeCount;
+        private int _disposeCount;
+        private int _sendCount;
+        public int InitializeCount => Volatile.Read(ref _initializeCount);
+        public int DisposeCount => Volatile.Read(ref _disposeCount);
+        public TaskCompletionSource FirstSendStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource CancellationObserved { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource ReleaseFirstSend { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public string ProtocolName => "Mqtt";
+
+        public Task InitializeAsync(Channel channel, CancellationToken cancellationToken = default)
+        {
+            Interlocked.Increment(ref _initializeCount);
+            return Task.CompletedTask;
+        }
+
+        public async Task<SendResult> SendAsync(SendPackage package, CancellationToken cancellationToken = default)
+        {
+            if (Interlocked.Increment(ref _sendCount) == 1)
+            {
+                FirstSendStarted.TrySetResult();
+                using var registration = cancellationToken.Register(() => CancellationObserved.TrySetResult());
+                await ReleaseFirstSend.Task;
+            }
+            return SendResult.Success(package.DataList.Count());
+        }
+
+        public Task DisposeAsync()
+        {
+            Interlocked.Increment(ref _disposeCount);
             return Task.CompletedTask;
         }
     }

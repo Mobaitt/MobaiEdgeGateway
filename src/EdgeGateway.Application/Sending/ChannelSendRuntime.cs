@@ -42,10 +42,15 @@ internal sealed class ChannelSendRuntime
     private readonly object _stopSync = new();
     private Task<Exception?>? _stopTask;
     private long _droppedSnapshots;
+    private long _workerRestartCount;
+    private int _workerHealthy;
     private int _strategyDisposed;
+    private int _strategyResourcesReleased;
     private int _quarantined;
     private long _quarantineStartedAt;
     private int _shutdownDisposed;
+    private string? _lastError;
+    private long _lastSuccessAtUtcTicks;
 
     public ChannelSendRuntime(
         int channelId,
@@ -87,8 +92,65 @@ internal sealed class ChannelSendRuntime
             SingleWriter = true,
             AllowSynchronousContinuations = false
         });
-        _worker = Task.Run(enableOfflineStorage ? ProcessReliableQueueAsync : ProcessQueueAsync);
+        _worker = Task.Run(() => RunWorkerSupervisorAsync(enableOfflineStorage));
     }
+
+    /// <summary>仅当发送循环真实运行且未进入关闭隔离时报告 Worker 健康。</summary>
+    public bool IsWorkerHealthy => Volatile.Read(ref _workerHealthy) == 1 &&
+                                   !_shutdown.IsCancellationRequested &&
+                                   !_worker.IsCompleted &&
+                                   Volatile.Read(ref _quarantined) == 0;
+
+    public long WorkerRestartCount => Interlocked.Read(ref _workerRestartCount);
+
+    /// <summary>提供监管服务观察真实发送循环完成状态，禁止用注册表是否含键代替健康检查。</summary>
+    public Task WorkerCompletion => _worker;
+
+    /// <summary>标记驱动真实任务未退出或资源清理未完成的隔离状态。</summary>
+    public bool IsWorkerQuarantined => Volatile.Read(ref _quarantined) != 0;
+
+    /// <summary>报告发送策略和 Worker 均已完成释放，供管理面区分结束与仍持有资源。</summary>
+    public bool ResourcesReleased => _worker.IsCompleted && Volatile.Read(ref _strategyResourcesReleased) == 1;
+
+    /// <summary>返回当前通道配置代际，避免把旧 Worker 状态绑定到新配置。</summary>
+    public long Generation => _channelGeneration;
+
+    /// <summary>读取脱敏后的最近发送故障原因。</summary>
+    public string? LastError => Volatile.Read(ref _lastError);
+
+    /// <summary>读取最近一次成功发送的 UTC 时间。</summary>
+    public DateTimeOffset? LastSuccessAt
+    {
+        get
+        {
+            var ticks = Interlocked.Read(ref _lastSuccessAtUtcTicks);
+            return ticks <= 0 ? null : new DateTimeOffset(ticks, TimeSpan.Zero);
+        }
+    }
+
+    /// <summary>读取停止任务；尚未开始停止时返回空值。</summary>
+    public Task<Exception?>? StopCompletion
+    {
+        get
+        {
+            lock (_stopSync)
+                return _stopTask;
+        }
+    }
+
+    /// <summary>提供可供 API 和健康检查读取的当前工作循环状态。</summary>
+    public string WorkerState => IsWorkerQuarantined
+        ? "Quarantined"
+        : _shutdown.IsCancellationRequested
+            ? _worker.IsCompleted ? "Stopped" : "Draining"
+            : _worker.IsCompleted
+                ? "Faulted"
+                : IsWorkerHealthy ? "Running" : "Created";
+
+    /// <summary>透传协议适配器观测到的连接状态，未上报传输状态的协议明确标为未知。</summary>
+    public string TransportState => _strategy is ITransportAwareSendStrategy transportAware
+        ? transportAware.TransportState
+        : "NotReported";
 
     /// <summary>
     /// 将待发送数据放入通道队列，并返回本次入队造成的丢弃数量。
@@ -209,7 +271,57 @@ internal sealed class ChannelSendRuntime
     private async Task DisposeStrategyOnceAsync()
     {
         if (Interlocked.Exchange(ref _strategyDisposed, 1) == 0)
+        {
             await _strategy.DisposeAsync().ConfigureAwait(false);
+            Volatile.Write(ref _strategyResourcesReleased, 1);
+        }
+    }
+
+    /// <summary>监视单通道发送循环；意外退出时退避重启，关闭时则立即结束监管任务。</summary>
+    private async Task RunWorkerSupervisorAsync(bool reliable)
+    {
+        var retryDelayMs = 250;
+        while (!_shutdown.IsCancellationRequested)
+        {
+            try
+            {
+                Volatile.Write(ref _workerHealthy, 1);
+                if (reliable)
+                    await ProcessReliableQueueAsync().ConfigureAwait(false);
+                else
+                    await ProcessQueueAsync().ConfigureAwait(false);
+
+                if (_shutdown.IsCancellationRequested)
+                    return;
+
+                throw new InvalidOperationException("发送循环在服务仍启用时意外结束。");
+            }
+            catch (OperationCanceledException) when (_shutdown.IsCancellationRequested)
+            {
+                return;
+            }
+            catch (Exception exception)
+            {
+                Volatile.Write(ref _workerHealthy, 0);
+                Volatile.Write(ref _lastError, SanitizeError(exception.Message));
+                if (_shutdown.IsCancellationRequested)
+                    return;
+
+                Interlocked.Increment(ref _workerRestartCount);
+                GatewayInstrumentation.RecordChannelWorkerRestart();
+                _logger.LogError(exception, "通道 [{ChannelName}] Worker 意外退出；将在 {RetryDelayMs}ms 后恢复", _channelName, retryDelayMs);
+                try
+                {
+                    await Task.Delay(TimeSpan.FromMilliseconds(retryDelayMs), _timeProvider, _shutdown.Token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (_shutdown.IsCancellationRequested)
+                {
+                    return;
+                }
+
+                retryDelayMs = Math.Min(retryDelayMs * 2, 30000);
+            }
+        }
     }
 
     private async Task ProcessQueueAsync()
@@ -337,21 +449,37 @@ internal sealed class ChannelSendRuntime
             return null;
 
         GatewayInstrumentation.RecordSendPermitAcquired();
-        var sendStartedAt = _timeProvider.GetUtcNow();
+        DateTimeOffset sendStartedAt;
         try
         {
-            // 驱动的真实 Task 持有全局许可；超时只请求取消，直到该 Task 退出都不归还许可。
-            var result = await SendWithDeadlineAsync(package, CancellationToken.None).ConfigureAwait(false);
-            if (!result.IsSuccess)
-                _logger.LogWarning("通道 [{ChannelName}] 发送失败：{Error}", _channelName, result.ErrorMessage);
-        }
-        catch (OperationCanceledException ex)
-        {
-            _logger.LogWarning(ex, "通道 [{ChannelName}] 发送超时（{TimeoutMs}ms）", _channelName, _sendTimeoutMs);
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "通道 [{ChannelName}] 发送异常 (ID={ChannelId})", _channelName, _channelId);
+            // 时间源读取也处于许可保护区内，异常时必须经过 finally 归还并发许可。
+            sendStartedAt = _timeProvider.GetUtcNow();
+
+            try
+            {
+                // 驱动的真实 Task 持有全局许可；超时只请求取消，直到该 Task 退出都不归还许可。
+                var result = await SendWithDeadlineAsync(package, CancellationToken.None).ConfigureAwait(false);
+                if (!result.IsSuccess)
+                {
+                    Volatile.Write(ref _lastError, SanitizeError(result.ErrorMessage ?? "发送失败"));
+                    _logger.LogWarning("通道 [{ChannelName}] 发送失败：{Error}", _channelName, result.ErrorMessage);
+                }
+                else
+                {
+                    Volatile.Write(ref _lastError, null);
+                    Interlocked.Exchange(ref _lastSuccessAtUtcTicks, DateTimeOffset.UtcNow.Ticks);
+                }
+            }
+            catch (OperationCanceledException ex)
+            {
+                Volatile.Write(ref _lastError, SanitizeError(ex.Message));
+                _logger.LogWarning(ex, "通道 [{ChannelName}] 发送超时（{TimeoutMs}ms）", _channelName, _sendTimeoutMs);
+            }
+            catch (Exception ex)
+            {
+                Volatile.Write(ref _lastError, SanitizeError(ex.Message));
+                _logger.LogError(ex, "通道 [{ChannelName}] 发送异常 (ID={ChannelId})", _channelName, _channelId);
+            }
         }
         finally
         {
@@ -405,6 +533,13 @@ internal sealed class ChannelSendRuntime
                     var delay = lastSendStartedAt.Value.AddMilliseconds(_sendIntervalMs) - _timeProvider.GetUtcNow();
                     if (delay > TimeSpan.Zero)
                         await Task.Delay(delay, _timeProvider, _shutdown.Token);
+                }
+
+                if (_strategy is ITransportAwareSendStrategy transportAware &&
+                    !await transportAware.EnsureTransportReadyAsync(_shutdown.Token).ConfigureAwait(false))
+                {
+                    await timer.WaitForNextTickAsync(_shutdown.Token);
+                    continue;
                 }
 
                 if (!await TryAcquireSendPermitAsync(_shutdown.Token).ConfigureAwait(false))
@@ -491,8 +626,10 @@ internal sealed class ChannelSendRuntime
                         continue;
                     }
 
-                    var retryCount = message.RetryCount + 1;
+                    var retryCount = message.RetryCount + (attempt.Result.CountsAsDeliveryAttempt ? 1 : 0);
                     var maxRetries = Math.Clamp(_channel.MaxRetries, 0, 100);
+                    if (!attempt.Result.CountsAsDeliveryAttempt)
+                        maxRetries = Math.Max(maxRetries, message.RetryCount + 1);
                     var retryAt = _timeProvider.GetUtcNow().Add(GetRetryDelay(retryCount));
                     await _reliableMessageStore.ScheduleRetryAsync(
                         message,
@@ -534,17 +671,27 @@ internal sealed class ChannelSendRuntime
         {
             var result = await SendWithDeadlineAsync(package, shutdownToken).ConfigureAwait(false);
             if (!result.IsSuccess)
+            {
+                Volatile.Write(ref _lastError, SanitizeError(result.ErrorMessage ?? "发送失败"));
                 _logger.LogWarning("可靠消息发送失败，通道 [{ChannelName}]：{Error}", _channelName, result.ErrorMessage);
+            }
+            else
+            {
+                Volatile.Write(ref _lastError, null);
+                Interlocked.Exchange(ref _lastSuccessAtUtcTicks, DateTimeOffset.UtcNow.Ticks);
+            }
 
             return (startedAt, result);
         }
         catch (OperationCanceledException exception)
         {
+            Volatile.Write(ref _lastError, SanitizeError(exception.Message));
             _logger.LogWarning(exception, "可靠消息发送超时，通道 [{ChannelName}]", _channelName);
             return (startedAt, SendResult.Failure("Send timed out"));
         }
         catch (Exception exception)
         {
+            Volatile.Write(ref _lastError, SanitizeError(exception.Message));
             _logger.LogError(exception, "可靠消息发送异常，通道 [{ChannelName}]", _channelName);
             return (startedAt, SendResult.Failure(exception.Message));
         }

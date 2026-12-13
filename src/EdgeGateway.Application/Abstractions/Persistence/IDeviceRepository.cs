@@ -12,6 +12,9 @@ public interface IDeviceRepository
     /// <summary>根据ID获取设备（含数据点导航属性）</summary>
     Task<Device?> GetByIdAsync(int id);
 
+    /// <summary>读取设备当前已提交配置快照；控制和版本检查使用此方法，不能依赖旧跟踪实体。</summary>
+    Task<Device?> GetFreshByIdAsync(int id, CancellationToken cancellationToken = default) => GetByIdAsync(id);
+
     /// <summary>获取所有设备（含数据点导航属性）</summary>
     Task<IEnumerable<Device>> GetAllAsync();
 

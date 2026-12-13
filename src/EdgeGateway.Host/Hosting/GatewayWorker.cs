@@ -1,5 +1,6 @@
 // 业务说明：本宿主模块组合应用服务、基础设施和运行时，按托管生命周期启动及停止网关后台任务。
 using EdgeGateway.Application.Abstractions.Collection;
+using EdgeGateway.Application.Common.Concurrency;
 using EdgeGateway.Application.Configuration;
 using EdgeGateway.Application.Diagnostics;
 using EdgeGateway.Application.Sending;
@@ -76,7 +77,7 @@ public sealed class GatewayWorker : BackgroundService
             "停止周期快照触发器", token => _collectionService.StopAggregatorAsync(flushFinalSnapshot: false, token), AggregatorStopCap,
             deadline, hostCancellationToken, () => hostCancellationObserved, value => hostCancellationObserved = value, phaseResults);
         var devicesStopped = await RunShutdownPhaseAsync(
-            "停止设备生产者并排空原始采样", token => _collectionService.StopAllAsync(token, preserveSnapshotsForShutdown: true), DeviceStopCap,
+            "停止设备生产者并排空原始采样", _ => _collectionService.StopAllAsync(CancellationToken.None, preserveSnapshotsForShutdown: true, shutdownDeadline: deadline), DeviceStopCap,
             deadline, hostCancellationToken, () => hostCancellationObserved, value => hostCancellationObserved = value, phaseResults);
 
         var finalSnapshotAccepted = false;
@@ -93,7 +94,7 @@ public sealed class GatewayWorker : BackgroundService
 
         // 发送入口最后关闭；前序失败时仍尝试在剩余总预算内释放独立资源。
         var sendersStopped = await RunShutdownPhaseAsync(
-            "停止发送通道并处理可靠队列", _ => _sendService.DisposeAllAsync(), SenderStopCap,
+            "停止发送通道并处理可靠队列", _ => _sendService.DisposeAllAsync(deadline, CancellationToken.None), SenderStopCap,
             deadline, hostCancellationToken, () => hostCancellationObserved, value => hostCancellationObserved = value, phaseResults);
 
         var deviceStatuses = _collectionService.GetAllDeviceRuntimeStatuses();
@@ -160,7 +161,7 @@ public sealed class GatewayWorker : BackgroundService
             return false;
         }
 
-        var waitBudget = remaining < phaseCap ? remaining : phaseCap;
+        var waitBudget = deadline.Limit(phaseCap);
         using var phaseTimeout = new CancellationTokenSource(waitBudget);
         var useHostCancellation = !isHostCancellationObserved();
         if (useHostCancellation && hostCancellationToken.IsCancellationRequested)
@@ -236,24 +237,6 @@ public sealed class GatewayWorker : BackgroundService
         GatewayInstrumentation.RecordShutdownPhase(phase, TimeSpan.Zero, "skipped");
         results.Add(new ShutdownPhaseResult(phase, "Skipped", TimeSpan.Zero, deadline.Remaining));
         _logger.LogWarning("网关关闭阶段已跳过：{Phase}；原因={Reason}，剩余预算={RemainingMs}ms", phase, reason, deadline.Remaining.TotalMilliseconds);
-    }
-
-    /// <summary>用单调时钟计算所有关停阶段共享的剩余预算，避免系统时间变化影响超时。</summary>
-    public sealed class ShutdownDeadline
-    {
-        private readonly TimeSpan _budget;
-        private readonly long _startedAt = Stopwatch.GetTimestamp();
-
-        public ShutdownDeadline(TimeSpan budget) => _budget = budget > TimeSpan.Zero ? budget : TimeSpan.Zero;
-
-        public TimeSpan Remaining
-        {
-            get
-            {
-                var remaining = _budget - Stopwatch.GetElapsedTime(_startedAt);
-                return remaining > TimeSpan.Zero ? remaining : TimeSpan.Zero;
-            }
-        }
     }
 
     private sealed record ShutdownPhaseResult(string Phase, string Outcome, TimeSpan Elapsed, TimeSpan Remaining);

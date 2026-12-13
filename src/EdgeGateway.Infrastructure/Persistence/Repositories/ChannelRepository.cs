@@ -31,6 +31,14 @@ public class ChannelRepository : IChannelRepository
             .Include(c => c.DataPointMappings)
             .FirstOrDefaultAsync(c => c.Id == id);
 
+    /// <summary>按通道读取最新已提交配置及映射，用于独立发布单条路由快照。</summary>
+    public Task<Channel?> GetByIdForRoutingAsync(int id, CancellationToken cancellationToken = default) =>
+        _db.Channels.AsNoTracking()
+            .Include(channel => channel.DataPointMappings)
+                .ThenInclude(mapping => mapping.DataPoint)
+                    .ThenInclude(point => point!.Device)
+            .SingleOrDefaultAsync(channel => channel.Id == id, cancellationToken);
+
     /// <inheritdoc/>
     public async Task<IEnumerable<Channel>> GetAllAsync()
     {

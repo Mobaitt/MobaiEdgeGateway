@@ -24,8 +24,11 @@
         <!-- 卡片顶部 -->
         <div class="card-head">
           <div class="status-indicator">
-            <div class="pulse-dot" :class="ch.isEnabled ? 'online' : 'offline'" />
-            <span class="status-text">{{ ch.isEnabled ? '已启用' : '已禁用' }}</span>
+            <div class="pulse-dot" :class="channelStatusClass(ch)" />
+            <span class="status-text">{{ channelIngressLabel(ch) }}</span>
+            <span v-if="ch.isEnabled && ch.transportState && !['NotReported', 'Unknown', 'NotPrepared'].includes(ch.transportState)" class="transport-status">
+              {{ channelTransportLabel(ch.transportState) }}
+            </span>
           </div>
 
             <el-switch
@@ -47,6 +50,7 @@
             {{ ch.endpoint }}
           </div>
           <div v-if="ch.description" class="card-description">{{ ch.description }}</div>
+          <div v-if="ch.lastError && ch.isEnabled" class="channel-runtime-error" :title="ch.lastError">{{ ch.lastError }}</div>
         </div>
 
         <!-- 卡片底部 -->
@@ -118,6 +122,26 @@ const router = useRouter()
 const { confirm: confirmDeleteFn } = useConfirmDelete()
 const loading = ref(false)
 const channels = ref<ChannelItem[]>([])
+
+const channelStatusClass = (channel: ChannelItem) => {
+  if (!channel.isEnabled) return 'offline'
+  return channel.ingressReady && channel.workerState === 'Running' ? 'online' : 'warning'
+}
+
+const channelIngressLabel = (channel: ChannelItem) => {
+  if (!channel.isEnabled) return '已禁用'
+  if (!channel.ingressReady) return '入口准备中'
+  if (channel.workerState === 'Quarantined') return 'Worker 已隔离'
+  if (channel.workerState === 'WaitingToRetry') return '等待自动重试'
+  if (channel.workerState !== 'Running') return 'Worker 恢复中'
+  return '入口就绪'
+}
+
+const channelTransportLabel = (state: string) => ({
+  Connecting: '连接中',
+  Online: '已连接',
+  Offline: '传输离线'
+} as Record<string, string>)[state] ?? state
 const SendProtocolOptions = ref<any[]>([])
 const searchText = ref('')
 const filterProtocol = ref<number | null>(null)

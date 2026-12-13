@@ -27,6 +27,9 @@ public class GatewayDbContext : DbContext
     /// <summary>数据点表</summary>
     public DbSet<DataPoint> DataPoints => Set<DataPoint>();
 
+    /// <summary>控制写入和回读结果的持久审计记录。</summary>
+    public DbSet<ControlCommandAudit> ControlCommandAudits => Set<ControlCommandAudit>();
+
     /// <summary>发送通道表</summary>
     public DbSet<Channel> Channels => Set<Channel>();
 
@@ -163,6 +166,22 @@ public class GatewayDbContext : DbContext
                   .WithOne(m => m.DataPoint)
                   .HasForeignKey(m => m.DataPointId)
                   .OnDelete(DeleteBehavior.Cascade);
+        });
+
+        modelBuilder.Entity<ControlCommandAudit>(entity =>
+        {
+            entity.ToTable("ControlCommandAudits");
+            entity.HasKey(audit => audit.CommandId);
+            entity.Property(audit => audit.CommandId).HasMaxLength(64).IsRequired();
+            entity.Property(audit => audit.Tag).HasMaxLength(200).IsRequired();
+            entity.Property(audit => audit.Actor).HasMaxLength(256).IsRequired();
+            entity.Property(audit => audit.RequestFingerprint).HasMaxLength(64).IsRequired();
+            entity.Property(audit => audit.TargetFingerprint).HasMaxLength(64);
+            entity.Property(audit => audit.Status).HasMaxLength(16).IsRequired();
+            entity.Property(audit => audit.FailureCode).HasMaxLength(64);
+            entity.Property(audit => audit.FailureMessage).HasMaxLength(500);
+            entity.HasIndex(audit => audit.CreatedAt);
+            entity.HasIndex(audit => new { audit.DeviceId, audit.DataPointId, audit.CreatedAt });
         });
 
         // ============ 通道表配置 ============

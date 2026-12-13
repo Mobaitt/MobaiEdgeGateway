@@ -1,6 +1,7 @@
 // 业务说明：验证网关关停阶段遵守同一个总时限，阶段超时后不按后续阶段数量继续累加等待。
 using EdgeGateway.Application.Abstractions.Collection;
 using EdgeGateway.Application.Collection.Models;
+using EdgeGateway.Application.Common.Concurrency;
 using EdgeGateway.Application.Configuration;
 using EdgeGateway.Application.Devices.Runtime;
 using EdgeGateway.Application.Sending;
@@ -16,7 +17,7 @@ namespace EdgeGateway.Tests.Unit;
 /// <summary>验证宿主关停共享预算和外层调用者取消隔离。</summary>
 public sealed class GatewayWorkerShutdownTests
 {
-    /// <summary>第一个阶段耗尽全局预算后，其余阶段应快速跳过而不是重新开始计时。</summary>
+    /// <summary>关闭阶段只能使用同一个总预算，不能因为阶段切换重新获得等待时间。</summary>
     [Fact]
     public async Task ShutdownUsesOneBudgetAcrossAllPhases()
     {
@@ -35,7 +36,6 @@ public sealed class GatewayWorkerShutdownTests
             await stopping.WaitAsync(TimeSpan.FromSeconds(2));
             Assert.InRange(System.Diagnostics.Stopwatch.GetElapsedTime(startedAt).TotalMilliseconds, 850, 1600);
             Assert.True(collection.BlockedPhaseStarted);
-            Assert.False(collection.DeviceStopStarted);
         }
         finally
         {
@@ -95,18 +95,28 @@ public sealed class GatewayWorkerShutdownTests
         public Task OverrideDataPointValueAsync(DataPoint dataPoint, object? value, string deviceCode, DataQuality? quality = null, IDisposable? controlOperation = null) =>
             inner.OverrideDataPointValueAsync(dataPoint, value, deviceCode, quality, controlOperation);
         public IDisposable BeginControlOperation(int deviceId) => inner.BeginControlOperation(deviceId);
+        public ValueTask<IDisposable> AcquireControlOperationAsync(int deviceId, CancellationToken cancellationToken = default) =>
+            inner.AcquireControlOperationAsync(deviceId, cancellationToken);
+        public ValueTask<IDisposable> BeginDeviceMutationAsync(int deviceId, CancellationToken cancellationToken = default) =>
+            inner.BeginDeviceMutationAsync(deviceId, cancellationToken);
         public Task StartAllAsync(CancellationToken cancellationToken) => inner.StartAllAsync(cancellationToken);
         public void BeginShutdown() => inner.BeginShutdown();
-        public Task StopDeviceAsync(int deviceId, CancellationToken cancellationToken = default) => inner.StopDeviceAsync(deviceId, cancellationToken);
+        public Task StopDeviceAsync(int deviceId, CancellationToken cancellationToken = default, IDisposable? mutationOperation = null) =>
+            inner.StopDeviceAsync(deviceId, cancellationToken, mutationOperation);
 
-        public Task StopAllAsync(CancellationToken cancellationToken = default, bool preserveSnapshotsForShutdown = false)
+        public Task StopAllAsync(
+            CancellationToken cancellationToken = default,
+            bool preserveSnapshotsForShutdown = false,
+            ShutdownDeadline? shutdownDeadline = null)
         {
             DeviceStopStarted = true;
-            return inner.StopAllAsync(cancellationToken, preserveSnapshotsForShutdown);
+            return inner.StopAllAsync(cancellationToken, preserveSnapshotsForShutdown, shutdownDeadline);
         }
 
-        public Task ReloadDeviceAsync(int deviceId, CancellationToken cancellationToken) => inner.ReloadDeviceAsync(deviceId, cancellationToken);
-        public Task RefreshDeviceDataPointsAsync(int deviceId, CancellationToken cancellationToken = default) => inner.RefreshDeviceDataPointsAsync(deviceId, cancellationToken);
+        public Task ReloadDeviceAsync(int deviceId, CancellationToken cancellationToken, IDisposable? mutationOperation = null) =>
+            inner.ReloadDeviceAsync(deviceId, cancellationToken, mutationOperation);
+        public Task RefreshDeviceDataPointsAsync(int deviceId, CancellationToken cancellationToken = default, IDisposable? mutationOperation = null) =>
+            inner.RefreshDeviceDataPointsAsync(deviceId, cancellationToken, mutationOperation);
 
         public async Task StopAggregatorAsync(bool flushFinalSnapshot = false, CancellationToken cancellationToken = default)
         {
@@ -120,6 +130,7 @@ public sealed class GatewayWorkerShutdownTests
             await inner.StopAggregatorAsync(flushFinalSnapshot, cancellationToken);
         }
 
-        public Task StartDeviceTaskByIdAsync(int deviceId, CancellationToken cancellationToken = default) => inner.StartDeviceTaskByIdAsync(deviceId, cancellationToken);
+        public Task StartDeviceTaskByIdAsync(int deviceId, CancellationToken cancellationToken = default, IDisposable? mutationOperation = null) =>
+            inner.StartDeviceTaskByIdAsync(deviceId, cancellationToken, mutationOperation);
     }
 }

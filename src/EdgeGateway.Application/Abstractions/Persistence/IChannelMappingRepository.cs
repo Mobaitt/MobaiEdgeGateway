@@ -22,6 +22,9 @@ public interface IChannelMappingRepository
     /// <summary>获取指定数据点的所有通道映射（含通道导航属性）</summary>
     Task<IEnumerable<ChannelDataPointMapping>> GetByDataPointIdAsync(int dataPointId);
 
+    /// <summary>按映射 ID 读取其所属通道，用于修改映射前关闭对应的发送入口。</summary>
+    Task<ChannelDataPointMapping?> GetByIdAsync(int id);
+
     /// <summary>新增单条映射关系</summary>
     Task<ChannelDataPointMapping> AddAsync(ChannelDataPointMapping mapping);
 

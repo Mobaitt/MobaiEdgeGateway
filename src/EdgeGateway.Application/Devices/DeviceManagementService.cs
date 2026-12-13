@@ -73,8 +73,15 @@ public class DeviceManagementService
     }
 
     /// <summary>更新设备信息</summary>
-    public async Task UpdateDeviceAsync(Device device, string? driverConfigurationJson = null)
+    public async Task UpdateDeviceAsync(
+        Device device,
+        string? driverConfigurationJson = null,
+        CancellationToken cancellationToken = default,
+        IDisposable? mutationOperation = null)
     {
+        var ownsMutation = mutationOperation is null;
+        using var ownedMutation = ownsMutation ? await _collectionService.BeginDeviceMutationAsync(device.Id, cancellationToken) : null;
+        var activeMutation = mutationOperation ?? ownedMutation!;
         // 验证设备编码唯一性（排除当前设备）
         var existingDevices = await _deviceRepo.GetAllAsync();
         if (existingDevices.Any(d => d.Code == device.Code && d.Id != device.Id))
@@ -85,6 +92,10 @@ public class DeviceManagementService
         ResolveConnection(device, existingDevices, device.Id, driverConfigurationJson);
 
         await _deviceRepo.UpdateAsync(device);
+        if (device.IsEnabled)
+            await _collectionService.ReloadDeviceAsync(device.Id, cancellationToken, activeMutation);
+        else
+            await _collectionService.StopDeviceAsync(device.Id, cancellationToken, activeMutation);
         _logger.LogInformation("更新设备：{DeviceName} (ID={Id})", device.Name, device.Id);
     }
 
@@ -333,32 +344,46 @@ public class DeviceManagementService
     }
 
     /// <summary>启用设备采集</summary>
-    public async Task EnableDeviceAsync(int deviceId)
+    public async Task EnableDeviceAsync(int deviceId, CancellationToken cancellationToken = default, IDisposable? mutationOperation = null)
     {
+        var ownsMutation = mutationOperation is null;
+        using var ownedMutation = ownsMutation ? await _collectionService.BeginDeviceMutationAsync(deviceId, cancellationToken) : null;
+        var activeMutation = mutationOperation ?? ownedMutation!;
         var device = await _deviceRepo.GetByIdAsync(deviceId);
         if (device == null)
             throw new InvalidOperationException($"设备 ID={deviceId} 不存在");
 
         device.IsEnabled = true;
         await _deviceRepo.UpdateAsync(device);
+        await _collectionService.StartDeviceTaskByIdAsync(deviceId, cancellationToken, activeMutation);
         _logger.LogInformation("启用设备采集：{DeviceName} (ID={Id})", device.Name, deviceId);
     }
 
     /// <summary>禁用设备采集</summary>
-    public async Task DisableDeviceAsync(int deviceId)
+    public async Task DisableDeviceAsync(int deviceId, CancellationToken cancellationToken = default, IDisposable? mutationOperation = null)
     {
+        var ownsMutation = mutationOperation is null;
+        using var ownedMutation = ownsMutation ? await _collectionService.BeginDeviceMutationAsync(deviceId, cancellationToken) : null;
+        var activeMutation = mutationOperation ?? ownedMutation!;
         var device = await _deviceRepo.GetByIdAsync(deviceId);
         if (device == null)
             throw new InvalidOperationException($"设备 ID={deviceId} 不存在");
 
         device.IsEnabled = false;
         await _deviceRepo.UpdateAsync(device);
+        await _collectionService.StopDeviceAsync(deviceId, cancellationToken, activeMutation);
         _logger.LogInformation("禁用设备采集：{DeviceName} (ID={Id})", device.Name, deviceId);
     }
 
     /// <summary>删除设备（级联删除数据点和映射关系）</summary>
-    public async Task DeleteDeviceAsync(int id)
+    public async Task DeleteDeviceAsync(int id, CancellationToken cancellationToken = default, IDisposable? mutationOperation = null)
     {
+        var ownsMutation = mutationOperation is null;
+        using var ownedMutation = ownsMutation ? await _collectionService.BeginDeviceMutationAsync(id, cancellationToken) : null;
+        var activeMutation = mutationOperation ?? ownedMutation!;
+        var device = await _deviceRepo.GetFreshByIdAsync(id, cancellationToken)
+            ?? throw new GatewayNotFoundException($"Device ID={id} was not found");
+        await _collectionService.StopDeviceAsync(id, cancellationToken, activeMutation);
         await _deviceRepo.DeleteAsync(id);
         _logger.LogInformation("删除设备 ID={Id}", id);
     }
@@ -378,8 +403,14 @@ public class DeviceManagementService
         _dataPointRepo.GetByIdAsync(id);
 
     /// <summary>新增数据点</summary>
-    public async Task<DataPoint> CreateDataPointAsync(DataPoint dataPoint)
+    public async Task<DataPoint> CreateDataPointAsync(
+        DataPoint dataPoint,
+        CancellationToken cancellationToken = default,
+        IDisposable? mutationOperation = null)
     {
+        var ownsMutation = mutationOperation is null;
+        using var ownedMutation = ownsMutation ? await _collectionService.BeginDeviceMutationAsync(dataPoint.DeviceId, cancellationToken) : null;
+        var activeMutation = mutationOperation ?? ownedMutation!;
         // 验证同一设备下 Tag 唯一性
         var existingPoints = await _dataPointRepo.GetByDeviceIdAsync(dataPoint.DeviceId);
         if (existingPoints.Any(p => p.Tag == dataPoint.Tag))
@@ -388,6 +419,7 @@ public class DeviceManagementService
         }
 
         var created = await _dataPointRepo.AddAsync(dataPoint);
+        await _collectionService.RefreshDeviceDataPointsAsync(dataPoint.DeviceId, cancellationToken, activeMutation);
         _logger.LogInformation("新增数据点：{Tag} (设备 ID={DeviceId})", created.Tag, created.DeviceId);
         return created;
     }
@@ -396,8 +428,12 @@ public class DeviceManagementService
     public async Task<DataPointImportResult> ImportDataPointsAsync(
         Device device,
         IReadOnlyCollection<DataPoint> importedPoints,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        IDisposable? mutationOperation = null)
     {
+        var ownsMutation = mutationOperation is null;
+        using var ownedMutation = ownsMutation ? await _collectionService.BeginDeviceMutationAsync(device.Id, cancellationToken) : null;
+        var activeMutation = mutationOperation ?? ownedMutation!;
         var existingTags = (await _dataPointRepo.GetByDeviceIdAsync(device.Id))
             .Select(point => point.Tag)
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
@@ -419,8 +455,7 @@ public class DeviceManagementService
         if (pointsToCreate.Count > 0)
         {
             await _dataPointRepo.SaveRangeAsync(pointsToCreate, cancellationToken);
-            if (device.IsEnabled)
-                await _collectionService.RefreshDeviceDataPointsAsync(device.Id, cancellationToken);
+            await _collectionService.RefreshDeviceDataPointsAsync(device.Id, cancellationToken, activeMutation);
         }
 
         _logger.LogInformation("设备 {DeviceId} 批量导入点位：新增 {Created}，跳过 {Skipped}",
@@ -429,8 +464,14 @@ public class DeviceManagementService
     }
 
     /// <summary>更新数据点</summary>
-    public async Task UpdateDataPointAsync(DataPoint dataPoint)
+    public async Task UpdateDataPointAsync(
+        DataPoint dataPoint,
+        CancellationToken cancellationToken = default,
+        IDisposable? mutationOperation = null)
     {
+        var ownsMutation = mutationOperation is null;
+        using var ownedMutation = ownsMutation ? await _collectionService.BeginDeviceMutationAsync(dataPoint.DeviceId, cancellationToken) : null;
+        var activeMutation = mutationOperation ?? ownedMutation!;
         // 验证同一设备下 Tag 唯一性（排除当前数据点）
         var existingPoints = await _dataPointRepo.GetByDeviceIdAsync(dataPoint.DeviceId);
         if (existingPoints.Any(p => p.Tag == dataPoint.Tag && p.Id != dataPoint.Id))
@@ -439,14 +480,27 @@ public class DeviceManagementService
         }
 
         await _dataPointRepo.UpdateAsync(dataPoint);
+        await _collectionService.RefreshDeviceDataPointsAsync(dataPoint.DeviceId, cancellationToken, activeMutation);
         _logger.LogInformation("更新数据点：{Tag} (ID={Id})", dataPoint.Tag, dataPoint.Id);
     }
 
     /// <summary>删除数据点</summary>
-    public async Task DeleteDataPointAsync(int dataPointId)
+    public async Task DeleteDataPointAsync(
+        int deviceId,
+        int dataPointId,
+        CancellationToken cancellationToken = default,
+        IDisposable? mutationOperation = null)
     {
+        var ownsMutation = mutationOperation is null;
+        using var ownedMutation = ownsMutation ? await _collectionService.BeginDeviceMutationAsync(deviceId, cancellationToken) : null;
+        var activeMutation = mutationOperation ?? ownedMutation!;
+        var point = await _dataPointRepo.GetFreshByIdAsync(dataPointId, cancellationToken);
+        if (point is null || point.DeviceId != deviceId)
+            throw new GatewayNotFoundException($"Data point ID={dataPointId} was not found for device ID={deviceId}");
+
         await _dataPointRepo.DeleteAsync(dataPointId);
-        _logger.LogInformation("删除数据点 ID={Id}", dataPointId);
+        await _collectionService.RefreshDeviceDataPointsAsync(deviceId, cancellationToken, activeMutation);
+        _logger.LogInformation("删除设备 {DeviceId} 下的数据点 ID={Id}", deviceId, dataPointId);
     }
 
     // ==================== 通道映射管理 ====================
@@ -479,7 +533,13 @@ public class DeviceManagementService
 
         if (newMappings.Any())
         {
+            if (channel.IsEnabled)
+                await _sendService.DisableChannelAsync(channelId);
+
             await _mappingRepo.AddRangeAsync(newMappings);
+            if (channel.IsEnabled)
+                await _sendService.EnableChannelAsync(channelId);
+
             _logger.LogInformation("通道 [{ChannelName}] 成功绑定 {Count} 个数据点",
                 channel.Name, newMappings.Count);
         }
@@ -508,7 +568,18 @@ public class DeviceManagementService
     /// <summary>删除映射关系</summary>
     public async Task DeleteMappingAsync(int mappingId)
     {
+        var mapping = await _mappingRepo.GetByIdAsync(mappingId);
+        if (mapping is null)
+            return;
+
+        var channelId = mapping.ChannelId;
+        var reenableChannel = mapping.Channel?.IsEnabled == true;
+        if (reenableChannel)
+            await _sendService.DisableChannelAsync(channelId);
+
         await _mappingRepo.DeleteAsync(mappingId);
+        if (reenableChannel)
+            await _sendService.EnableChannelAsync(channelId);
         _logger.LogInformation("删除映射关系 ID={Id}", mappingId);
     }
 
@@ -536,10 +607,9 @@ public class DeviceManagementService
             throw new InvalidOperationException($"通道 ID={channelId} 不存在");
 
         channel.IsEnabled = false;
-        await _channelRepo.UpdateAsync(channel);
-
         // 动态停用发送服务
         await _sendService.DisableChannelAsync(channelId);
+        await _channelRepo.UpdateAsync(channel);
 
         _logger.LogInformation("停用发送通道：{ChannelName} (ID={Id})", channel.Name, channelId);
     }
@@ -547,12 +617,11 @@ public class DeviceManagementService
     /// <summary>更新发送通道</summary>
     public async Task UpdateChannelAsync(Channel channel)
     {
-        await _channelRepo.UpdateAsync(channel);
         // 无论协议或启用状态如何变化，都释放旧策略，再按最新配置创建。
         await _sendService.DisableChannelAsync(channel.Id);
+        await _channelRepo.UpdateAsync(channel);
         if (channel.IsEnabled)
             await _sendService.EnableChannelAsync(channel.Id);
-        await _sendService.RefreshChannelsCacheForceAsync();
         _logger.LogInformation("更新发送通道：{ChannelName} (ID={Id})", channel.Name, channel.Id);
     }
 

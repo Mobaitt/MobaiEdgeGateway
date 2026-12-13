@@ -61,11 +61,11 @@ public class ChannelsController : ControllerBase
             MqttTopic = req.MqttTopic,
             MqttClientId = req.MqttClientId,
             MqttUsername = req.MqttUsername,
-            MqttPassword = req.MqttPassword,
+            MqttPassword = string.IsNullOrWhiteSpace(req.MqttPassword) ? null : req.MqttPassword,
             MqttQos = req.MqttQos,
             // HTTP 配置
             HttpMethod = req.HttpMethod,
-            HttpToken = req.HttpToken,
+            HttpToken = string.IsNullOrWhiteSpace(req.HttpToken) ? null : req.HttpToken,
             HttpTimeout = req.HttpTimeout,
             HttpMode = req.HttpMode,
             // WebSocket 配置
@@ -182,11 +182,15 @@ public class ChannelsController : ControllerBase
         target.MqttTopic = req.MqttTopic;
         target.MqttClientId = req.MqttClientId;
         target.MqttUsername = req.MqttUsername;
-        target.MqttPassword = req.MqttPassword;
+        target.MqttPassword = req.ClearMqttPassword
+            ? null
+            : string.IsNullOrWhiteSpace(req.MqttPassword) ? target.MqttPassword : req.MqttPassword;
         target.MqttQos = req.MqttQos;
         // HTTP 配置
         target.HttpMethod = req.HttpMethod;
-        target.HttpToken = req.HttpToken;
+        target.HttpToken = req.ClearHttpToken
+            ? null
+            : string.IsNullOrWhiteSpace(req.HttpToken) ? target.HttpToken : req.HttpToken;
         target.HttpTimeout = req.HttpTimeout;
         target.HttpMode = req.HttpMode;
         // WebSocket 配置
@@ -257,8 +261,11 @@ public class ChannelsController : ControllerBase
 
     // ==================== 映射方法 ====================
 
-    private static ChannelResponse MapToResponse(Channel c) => new()
+    private ChannelResponse MapToResponse(Channel c)
     {
+        var runtime = _sendService.GetChannelRuntimeStatus(c.Id);
+        return new ChannelResponse
+        {
         Id                   = c.Id,
         Name                 = c.Name,
         Code                 = c.Code,
@@ -270,11 +277,13 @@ public class ChannelsController : ControllerBase
         MqttTopic = c.MqttTopic,
         MqttClientId = c.MqttClientId,
         MqttUsername = c.MqttUsername,
-        MqttPassword = c.MqttPassword,
+        MqttPassword = null,
+        HasMqttPassword = !string.IsNullOrEmpty(c.MqttPassword),
         MqttQos = c.MqttQos,
         // HTTP 配置
         HttpMethod = c.HttpMethod,
-        HttpToken = c.HttpToken,
+        HttpToken = null,
+        HasHttpToken = !string.IsNullOrEmpty(c.HttpToken),
         HttpTimeout = c.HttpTimeout,
         HttpMode = c.HttpMode,
         // WebSocket 配置
@@ -289,6 +298,16 @@ public class ChannelsController : ControllerBase
         MaxRetries = c.MaxRetries,
         IsEnabled            = c.IsEnabled,
         MappedDataPointCount = c.DataPointMappings.Count,
+        IngressReady = runtime.IngressReady,
+        WorkerState = runtime.WorkerState,
+        TransportState = runtime.TransportState,
+        WorkerRestartCount = runtime.WorkerRestartCount,
+        Generation = runtime.Generation,
+        ResourcesReleased = runtime.ResourcesReleased,
+        LastError = runtime.LastError,
+        LastSuccessAt = runtime.LastSuccessAt,
+        NextRetryAt = runtime.NextRetryAt,
         CreatedAt            = c.CreatedAt
-    };
+        };
+    }
 }

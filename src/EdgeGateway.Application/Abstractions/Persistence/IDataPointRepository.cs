@@ -12,7 +12,13 @@ public interface IDataPointRepository
     /// <summary>根据ID获取数据点</summary>
     Task<DataPoint?> GetByIdAsync(int id);
 
+    /// <summary>读取点位当前已提交配置快照；控制和版本检查使用此方法。</summary>
+    Task<DataPoint?> GetFreshByIdAsync(int id, CancellationToken cancellationToken = default) => GetByIdAsync(id);
+
     Task<DataPoint?> GetByTagAsync(string tag);
+
+    /// <summary>按 Tag 读取最新点位映射，避免控制请求从旧跟踪实体解析目标。</summary>
+    Task<DataPoint?> GetFreshByTagAsync(string tag, CancellationToken cancellationToken = default) => GetByTagAsync(tag);
 
     /// <summary>获取指定设备下的所有数据点</summary>
     Task<IEnumerable<DataPoint>> GetByDeviceIdAsync(int deviceId);

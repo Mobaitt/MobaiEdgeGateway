@@ -45,6 +45,9 @@ public class CreateChannelRequest : IValidatableObject
     /// <summary>MQTT 密码</summary>
     public string? MqttPassword { get; set; }
 
+    /// <summary>明确清除已保存 MQTT 密码；未设置时，更新请求留空表示保留原凭证。</summary>
+    public bool ClearMqttPassword { get; set; }
+
     /// <summary>MQTT QoS (0,1,2)</summary>
     public int? MqttQos { get; set; }
 
@@ -54,6 +57,9 @@ public class CreateChannelRequest : IValidatableObject
 
     /// <summary>HTTP 认证 Token</summary>
     public string? HttpToken { get; set; }
+
+    /// <summary>明确清除已保存 HTTP Token；未设置时，更新请求留空表示保留原凭证。</summary>
+    public bool ClearHttpToken { get; set; }
 
     /// <summary>HTTP 超时时间 (毫秒)</summary>
     public int? HttpTimeout { get; set; } = 5000;
@@ -106,5 +112,8 @@ public class CreateChannelRequest : IValidatableObject
 
         if (Protocol == SendProtocol.Http && string.Equals(HttpMode, "server", StringComparison.OrdinalIgnoreCase))
             yield return new ValidationResult("HTTP 服务端模式不提供发送确认，不能启用离线可靠队列", [nameof(HttpMode)]);
+
+        if (Protocol == SendProtocol.WebSocket)
+            yield return new ValidationResult("WebSocket 主题广播没有应用层 ACK，不能启用离线可靠队列", [nameof(EnableOfflineStorage)]);
     }
 }

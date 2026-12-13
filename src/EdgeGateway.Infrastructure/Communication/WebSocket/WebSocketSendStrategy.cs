@@ -44,6 +44,9 @@ public class WebSocketSendStrategy : ISendStrategy
     /// <inheritdoc/>
     public Task InitializeAsync(Channel channel, CancellationToken cancellationToken = default)
     {
+        if (channel.EnableOfflineStorage)
+            throw new InvalidOperationException("WebSocket 匿名主题广播没有应用层 ACK，不能启用离线可靠队列。");
+
         // 使用通道配置中的订阅主题
         _subscribeTopic = channel.WsSubscribeTopic ?? "device/data";
 
@@ -96,11 +99,23 @@ public class WebSocketSendStrategy : ISendStrategy
             var json = JsonSerializer.Serialize(payload);
 
             // 推送给订阅该主题的客户端
-            var recipients = await _connectionManager.BroadcastToTopicAsync(_subscribeTopic, json, cancellationToken);
-            if (package.Channel.EnableOfflineStorage && recipients == 0)
-                return SendResult.Failure("No connected subscriber for reliable WebSocket delivery.");
+            var broadcast = await _connectionManager.BroadcastToTopicAsync(_subscribeTopic, json, cancellationToken);
+            if (broadcast.SuccessCount == 0)
+                return SendResult.Failure(
+                    broadcast.RequestedCount == 0
+                        ? "No WebSocket subscriber matched the topic; the snapshot was skipped."
+                        : "No WebSocket subscriber accepted the snapshot.",
+                    countsAsDeliveryAttempt: false);
 
-            return SendResult.Success(package.DataList.Count());
+            var dataCount = package.DataList.Count();
+            var result = SendResult.Success(broadcast.SuccessCount * dataCount);
+            result.FailedCount = broadcast.FailedCount * dataCount;
+            if (broadcast.FailedCount > 0)
+            {
+                result.IsSuccess = false;
+                result.ErrorMessage = $"WebSocket broadcast partially failed: {broadcast.SuccessCount} client(s) received the frame; {broadcast.FailedCount} failed.";
+            }
+            return result;
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -116,9 +131,7 @@ public class WebSocketSendStrategy : ISendStrategy
     /// <inheritdoc/>
     public async Task DisposeAsync()
     {
-        // 关闭所有客户端连接
-        await _connectionManager.CloseTopicAsync(_subscribeTopic);
-
+        // 客户端由连接管理器和宿主连接生命周期持有；通道停止只释放本策略，不关闭共享主题订阅者。
         _logger.LogInformation("WebSocket 服务端策略已停止");
     }
 }

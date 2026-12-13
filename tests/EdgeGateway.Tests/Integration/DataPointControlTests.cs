@@ -2,6 +2,7 @@
 using EdgeGateway.Application.Abstractions.Collection;
 using EdgeGateway.Application.Collection.Models;
 using EdgeGateway.Application.DataPoints;
+using EdgeGateway.Application.Abstractions.Persistence;
 using EdgeGateway.Application.Exceptions;
 using EdgeGateway.Domain.DataPoints;
 using EdgeGateway.Domain.Devices;
@@ -9,6 +10,7 @@ using EdgeGateway.Domain.Rules;
 using EdgeGateway.Infrastructure.Communication;
 using EdgeGateway.Infrastructure.Communication.Simulator;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.EntityFrameworkCore;
 using Xunit;
 
 namespace EdgeGateway.Tests;
@@ -38,7 +40,7 @@ public class DataPointControlTests
         }
         await reader.DisconnectAsync();
         Assert.Equal((short)123, Assert.Single(context.Collection.GetDeviceSnapshotData(point.DeviceId)).Value);
-        await Assert.ThrowsAsync<OverflowException>(() => control.ControlAsync(point.DeviceId, point.Id, 100000));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => control.ControlAsync(point.DeviceId, point.Id, 100000));
     }
 
     [Theory]
@@ -72,9 +74,51 @@ public class DataPointControlTests
         context.Services.GetRequiredService<CollectionStrategyRegistry>().Register<FailedReadBackStrategy>(CollectionProtocol.Simulator);
         var control = context.Scope.ServiceProvider.GetRequiredService<DataPointControlService>();
 
-        var error = await Assert.ThrowsAsync<UnknownControlOutcomeException>(() => control.ControlAsync(point.DeviceId, point.Id, 123));
+        var error = await Assert.ThrowsAsync<UnknownControlOutcomeException>(() =>
+            control.ControlAsync(point.DeviceId, point.Id, 123, actor: "operator", commandId: "write-timeout-1"));
+        var replay = await Assert.ThrowsAsync<UnknownControlOutcomeException>(() =>
+            control.ControlAsync(point.DeviceId, point.Id, 123, actor: "operator", commandId: "write-timeout-1"));
 
         Assert.Contains("设备是否执行未知", error.Message);
+        Assert.Contains("设备是否执行未知", replay.Message);
+        Assert.Equal(1, strategy.WriteAttempts);
+    }
+
+    [Fact]
+    public async Task ConfirmedCommandId_ReplaysAuditResultWithoutWritingTwice()
+    {
+        var strategy = new FailedReadBackStrategy { ConfirmWrite = true };
+        await using var context = await GatewayTestContext.CreateAsync(services => services.AddSingleton(strategy));
+        var point = await context.AddPointAsync();
+        context.Services.GetRequiredService<CollectionStrategyRegistry>().Register<FailedReadBackStrategy>(CollectionProtocol.Simulator);
+        var control = context.Scope.ServiceProvider.GetRequiredService<DataPointControlService>();
+
+        var first = await control.ControlAsync(point.DeviceId, point.Id, 123, actor: "operator", commandId: "confirmed-command-1");
+        var duplicate = await control.ControlAsync(point.DeviceId, point.Id, 123, actor: "operator", commandId: "confirmed-command-1");
+
+        Assert.Equal((short)123, first);
+        Assert.IsType<System.Text.Json.JsonElement>(duplicate);
+        Assert.Equal(1, strategy.WriteAttempts);
+        var audit = await context.Db.ControlCommandAudits.AsNoTracking().SingleAsync();
+        Assert.Equal("Confirmed", audit.Status);
+        Assert.Equal("operator", audit.Actor);
+        Assert.NotNull(audit.TargetFingerprint);
+        Assert.Equal("123", audit.TargetValueJson);
+    }
+
+    [Fact]
+    public async Task ReusingCommandIdForDifferentValue_IsRejectedWithoutAnotherWrite()
+    {
+        var strategy = new FailedReadBackStrategy { ConfirmWrite = true };
+        await using var context = await GatewayTestContext.CreateAsync(services => services.AddSingleton(strategy));
+        var point = await context.AddPointAsync();
+        context.Services.GetRequiredService<CollectionStrategyRegistry>().Register<FailedReadBackStrategy>(CollectionProtocol.Simulator);
+        var control = context.Scope.ServiceProvider.GetRequiredService<DataPointControlService>();
+
+        await control.ControlAsync(point.DeviceId, point.Id, 123, actor: "operator", commandId: "same-id-1");
+
+        await Assert.ThrowsAsync<GatewayConflictException>(() =>
+            control.ControlAsync(point.DeviceId, point.Id, 124, actor: "operator", commandId: "same-id-1"));
         Assert.Equal(1, strategy.WriteAttempts);
     }
 
@@ -104,13 +148,39 @@ public class DataPointControlTests
         var strategy = new FailedReadBackStrategy();
         await using var context = await GatewayTestContext.CreateAsync(services => services.AddSingleton(strategy));
         var point = await context.AddPointAsync();
-        strategy.OnConnect = () => point.Address = "40002";
+        strategy.OnConnect = () =>
+        {
+            point.Address = "40002";
+            context.Db.SaveChanges();
+        };
         context.Services.GetRequiredService<CollectionStrategyRegistry>().Register<FailedReadBackStrategy>(CollectionProtocol.Simulator);
         var control = context.Scope.ServiceProvider.GetRequiredService<DataPointControlService>();
 
         await Assert.ThrowsAsync<InvalidOperationException>(() => control.ControlAsync(point.DeviceId, point.Id, 123));
 
         Assert.Equal(0, strategy.WriteAttempts);
+    }
+
+    [Fact]
+    public async Task FreshPointRead_SeesAnotherDbContextsCommittedConfiguration()
+    {
+        await using var context = await GatewayTestContext.CreateAsync();
+        var point = await context.AddPointAsync();
+        var repository = context.Scope.ServiceProvider.GetRequiredService<IDataPointRepository>();
+        var tracked = await repository.GetByIdAsync(point.Id);
+        Assert.Equal(point.Address, tracked!.Address);
+
+        var factory = context.Services.GetRequiredService<IDbContextFactory<EdgeGateway.Infrastructure.Persistence.Sqlite.GatewayDbContext>>();
+        await using (var secondContext = await factory.CreateDbContextAsync())
+        {
+            var freshEntity = await secondContext.DataPoints.SingleAsync(item => item.Id == point.Id);
+            freshEntity.Address = "fresh-address";
+            await secondContext.SaveChangesAsync();
+        }
+
+        Assert.Equal(point.Address, tracked.Address);
+        var fresh = await repository.GetFreshByIdAsync(point.Id);
+        Assert.Equal("fresh-address", fresh!.Address);
     }
 
     [Fact]
@@ -145,6 +215,9 @@ public class DataPointControlTests
 
     public sealed class FailedReadBackStrategy : ICollectionStrategy
     {
+        private object? _writtenValue;
+
+        public bool ConfirmWrite { get; init; }
         public bool ThrowOnRead { get; init; }
         public bool ThrowOnWrite { get; init; }
         public bool Uncertain { get; init; }
@@ -170,6 +243,7 @@ public class DataPointControlTests
         {
             WriteAttempts++;
             Written = true;
+            _writtenValue = value;
             if (ThrowOnWrite)
                 throw new IOException("Simulated write acknowledgement loss after device execution");
             return Task.FromResult(value);
@@ -177,6 +251,11 @@ public class DataPointControlTests
         public async Task ReadAsync(IEnumerable<DataPoint> points, Func<CollectedData, Task> callback, CancellationToken cancellationToken = default)
         {
             if (ThrowOnRead) throw new IOException("Read failed");
+            if (ConfirmWrite && Written)
+            {
+                await callback(new CollectedData { Value = _writtenValue, RawValue = _writtenValue, Quality = DataQuality.Good });
+                return;
+            }
             await callback(new CollectedData { Value = Uncertain ? 12 : null, Quality = Uncertain ? DataQuality.Uncertain : DataQuality.Bad });
         }
     }

@@ -68,6 +68,12 @@ public class ChannelMappingRepository : IChannelMappingRepository
             .ToListAsync();
 
     /// <inheritdoc/>
+    public Task<ChannelDataPointMapping?> GetByIdAsync(int id) =>
+        _db.ChannelDataPointMappings
+            .Include(mapping => mapping.Channel)
+            .SingleOrDefaultAsync(mapping => mapping.Id == id);
+
+    /// <inheritdoc/>
     public async Task<ChannelDataPointMapping> AddAsync(ChannelDataPointMapping mapping)
     {
         mapping.CreatedAt = DateTime.UtcNow;

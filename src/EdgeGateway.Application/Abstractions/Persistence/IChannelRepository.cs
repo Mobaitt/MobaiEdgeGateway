@@ -15,6 +15,9 @@ public interface IChannelRepository
     /// <summary>根据 ID 获取通道（无跟踪，用于获取原始值）</summary>
     Task<Channel?> GetByIdNoTrackingAsync(int id);
 
+    /// <summary>为单通道路由刷新读取已提交配置及映射，避免刷新任务依赖陈旧的全量实体快照。</summary>
+    Task<Channel?> GetByIdForRoutingAsync(int id, CancellationToken cancellationToken = default);
+
     /// <summary>获取所有通道</summary>
     Task<IEnumerable<Channel>> GetAllAsync();
 

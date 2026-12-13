@@ -1,6 +1,7 @@
 // 业务说明：本通信适配模块负责设备采集、数据处理与实时快照的协议交互，把设备或目标端的数据格式转换为网关统一契约。
 using EdgeGateway.Application.Abstractions.Collection;
 using EdgeGateway.Application.Collection.Models;
+using EdgeGateway.Application.DataPoints;
 using EdgeGateway.Domain.DataPoints;
 using EdgeGateway.Domain.Devices;
 using EdgeGateway.Infrastructure.Communication.Conversion;
@@ -118,7 +119,7 @@ public class SimulatorCollectionStrategy : ICollectionStrategy, IPollingReader
             throw new InvalidOperationException("Device is not connected. Call ConnectAsync first.");
 
         cancellationToken.ThrowIfCancellationRequested();
-        value = DataPointWriteValueConverter.Normalize(dataPoint, value);
+        value = ControlValueNormalizer.Normalize(dataPoint, value);
         _values.Write(_currentDevice.Id, dataPoint.Id, value);
         // 使用与真实协议相同的类型校验，并保存到共享模拟寄存器。
         _logger.LogInformation(

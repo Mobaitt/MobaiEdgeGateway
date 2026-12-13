@@ -22,6 +22,12 @@ public class DeviceRepository : IDeviceRepository
             .Include(d => d.Connection)
             .FirstOrDefaultAsync(d => d.Id == id);
 
+    /// <summary>以无跟踪查询读取设备和物理连接最新配置，供控制快照及二次版本校验使用。</summary>
+    public Task<Device?> GetFreshByIdAsync(int id, CancellationToken cancellationToken = default) =>
+        _db.Devices.AsNoTracking()
+            .Include(device => device.Connection)
+            .SingleOrDefaultAsync(device => device.Id == id, cancellationToken);
+
     /// <inheritdoc/>
     public async Task<IEnumerable<Device>> GetAllAsync() =>
         await _db.Devices

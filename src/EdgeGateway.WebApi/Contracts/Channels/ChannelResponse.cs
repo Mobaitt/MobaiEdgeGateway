@@ -28,8 +28,11 @@ public class ChannelResponse
     /// <summary>MQTT 用户名</summary>
     public string? MqttUsername { get; set; }
 
-    /// <summary>MQTT 密码</summary>
+    /// <summary>MQTT 密码不随通道查询返回，避免凭证暴露。</summary>
     public string? MqttPassword { get; set; }
+
+    /// <summary>指示 MQTT 密码是否已在服务端配置。</summary>
+    public bool HasMqttPassword { get; set; }
 
     /// <summary>MQTT QoS (0,1,2)</summary>
     public int? MqttQos { get; set; }
@@ -38,8 +41,11 @@ public class ChannelResponse
     /// <summary>HTTP 方法 (GET/POST)</summary>
     public string? HttpMethod { get; set; }
 
-    /// <summary>HTTP 认证 Token</summary>
+    /// <summary>HTTP Token 不随通道查询返回，避免凭证暴露。</summary>
     public string? HttpToken { get; set; }
+
+    /// <summary>指示 HTTP Token 是否已在服务端配置。</summary>
+    public bool HasHttpToken { get; set; }
 
     /// <summary>HTTP 超时时间 (毫秒)</summary>
     public int? HttpTimeout { get; set; }
@@ -73,6 +79,33 @@ public class ChannelResponse
 
     /// <summary>已绑定的数据点数量</summary>
     public int MappedDataPointCount { get; set; }
+
+    /// <summary>本地通道配置是否已建立可接收数据的路由入口。</summary>
+    public bool IngressReady { get; set; }
+
+    /// <summary>发送循环的实际状态，例如 Running、Quarantined 或 Stopped。</summary>
+    public string WorkerState { get; set; } = "Stopped";
+
+    /// <summary>协议连接的实际观测状态；不支持上报的协议显示 NotReported。</summary>
+    public string TransportState { get; set; } = "Unknown";
+
+    /// <summary>发送循环意外退出后已恢复的次数。</summary>
+    public long WorkerRestartCount { get; set; }
+
+    /// <summary>当前可靠队列配置代际；旧 Worker 不得向新代际投递。</summary>
+    public long Generation { get; set; }
+
+    /// <summary>通道是否仍持有发送 Worker 或协议资源。</summary>
+    public bool ResourcesReleased { get; set; }
+
+    /// <summary>最近一次脱敏发送故障原因。</summary>
+    public string? LastError { get; set; }
+
+    /// <summary>最近一次成功完成协议发送的 UTC 时间。</summary>
+    public DateTimeOffset? LastSuccessAt { get; set; }
+
+    /// <summary>初始化失败后的下一次自动重试时间。</summary>
+    public DateTimeOffset? NextRetryAt { get; set; }
 
     public DateTime CreatedAt { get; set; }
 }

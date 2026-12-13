@@ -110,10 +110,12 @@ export interface ChannelItem {
   mqttTopic?: string
   mqttClientId?: string
   mqttUsername?: string
-  mqttPassword?: string
+  mqttPassword?: never
+  hasMqttPassword?: boolean
   mqttQos?: number
   httpMethod?: string
-  httpToken?: string
+  httpToken?: never
+  hasHttpToken?: boolean
   httpTimeout?: number
   httpMode?: string
   wsSubscribeTopic?: string
@@ -125,6 +127,15 @@ export interface ChannelItem {
   enableOfflineStorage?: boolean
   maxRetries?: number
   mappedDataPointCount: number
+  ingressReady?: boolean
+  workerState?: string
+  transportState?: string
+  workerRestartCount?: number
+  generation?: number
+  resourcesReleased?: boolean
+  lastError?: string
+  lastSuccessAt?: string
+  nextRetryAt?: string
   isEnabled: boolean
   createdAt?: string
 }

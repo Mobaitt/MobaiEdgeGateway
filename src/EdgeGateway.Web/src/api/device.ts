@@ -62,8 +62,8 @@ export const getDeviceRealtimeData = (deviceId) =>
   request.get(`/devices/${deviceId}/datapoints/realtime`)
 
 /** 对具备控制权限的点位提交目标值；是否允许写入由后端结合设备和点位状态判定。 */
-export const controlDataPoint = (tag, value) =>
-  request.post('/devices/datapoints/control', { tag, value })
+export const controlDataPoint = (tag, value, commandId) =>
+  request.post('/devices/datapoints/control', { tag, value, commandId })
 
 
 /** 描述点位单次 Modbus 读取诊断结果，包含原始寄存器、解析值、质量和耗时。 */

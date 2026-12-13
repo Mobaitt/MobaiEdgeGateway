@@ -13,7 +13,7 @@ using MQTTnet.Protocol;
 namespace EdgeGateway.Infrastructure.Communication.Mqtt;
 
 /// <summary>通过 MQTT Broker 发布采集数据，每个通道持有独立连接。</summary>
-public class MqttSendStrategy : ISendStrategy
+public class MqttSendStrategy : ISendStrategy, ITransportAwareSendStrategy
 {
     private readonly ILogger<MqttSendStrategy> _logger;
     private readonly GatewayIdentityOptions _gatewayIdentity;
@@ -22,6 +22,9 @@ public class MqttSendStrategy : ISendStrategy
     private MqttClientOptions? _options;
     private string _topic = "edge/data";
     private MqttQualityOfServiceLevel _qos;
+    private int _connectionFailureCount;
+    private int _connecting;
+    private DateTimeOffset _nextConnectionAttemptAt;
 
     public MqttSendStrategy(ILogger<MqttSendStrategy> logger, IOptions<GatewayOptions>? gatewayOptions = null)
     {
@@ -29,6 +32,18 @@ public class MqttSendStrategy : ISendStrategy
         _gatewayIdentity = gatewayOptions?.Value.Identity ?? new GatewayIdentityOptions();
     }
     public string ProtocolName => "Mqtt";
+
+    /// <summary>区分本地已准备、正在连接、已连接及 Broker 暂不可用状态。</summary>
+    public string TransportState
+    {
+        get
+        {
+            if (Volatile.Read(ref _connecting) != 0)
+                return "Connecting";
+            var client = Volatile.Read(ref _client);
+            return client is null ? "NotPrepared" : client.IsConnected ? "Online" : "Offline";
+        }
+    }
 
     public async Task InitializeAsync(Channel channel, CancellationToken cancellationToken = default)
     {
@@ -63,14 +78,26 @@ public class MqttSendStrategy : ISendStrategy
             _options = options.Build();
             _topic = topic;
             _qos = (MqttQualityOfServiceLevel)qos;
-            await _client.ConnectAsync(_options, cancellationToken);
-            _logger.LogInformation("MQTT channel {ChannelName} connected", channel.Name);
+            _connectionFailureCount = 0;
+            _nextConnectionAttemptAt = DateTimeOffset.MinValue;
+            _logger.LogInformation("MQTT 通道 [{ChannelName}] 本地发送配置已准备，网络连接将在发送 Worker 中建立", channel.Name);
         }
         catch
         {
             _client?.Dispose();
             _client = null;
             throw;
+        }
+        finally { _connectionLock.Release(); }
+    }
+
+    /// <summary>在可靠 Worker 领取消息前建立 Broker 连接，离线失败只触发退避而不占用队列重试。</summary>
+    public async Task<bool> EnsureTransportReadyAsync(CancellationToken cancellationToken = default)
+    {
+        await _connectionLock.WaitAsync(cancellationToken);
+        try
+        {
+            return await EnsureConnectedLockedAsync(cancellationToken).ConfigureAwait(false);
         }
         finally { _connectionLock.Release(); }
     }
@@ -82,9 +109,8 @@ public class MqttSendStrategy : ISendStrategy
         {
             if (_client == null || _options == null)
                 return SendResult.Failure("MQTT channel is not initialized.");
-            // 掉线后由下一轮发送重连，失败交给调度层记录。
-            if (!_client.IsConnected)
-                await _client.ConnectAsync(_options, cancellationToken);
+            if (!await EnsureConnectedLockedAsync(cancellationToken).ConfigureAwait(false))
+                return SendResult.Failure("MQTT transport is offline; the reliable message was not published.", countsAsDeliveryAttempt: false);
 
             var data = package.DataList.ToList();
             var payload = new Dictionary<string, object?>
@@ -116,6 +142,44 @@ public class MqttSendStrategy : ISendStrategy
             return SendResult.Failure(ex.Message);
         }
         finally { _connectionLock.Release(); }
+    }
+
+    private async Task<bool> EnsureConnectedLockedAsync(CancellationToken cancellationToken)
+    {
+        if (_client == null || _options == null)
+            return false;
+        if (_client.IsConnected)
+            return true;
+        if (DateTimeOffset.UtcNow < _nextConnectionAttemptAt)
+            return false;
+
+        try
+        {
+            Interlocked.Exchange(ref _connecting, 1);
+            await _client.ConnectAsync(_options, cancellationToken).ConfigureAwait(false);
+            _connectionFailureCount = 0;
+            _nextConnectionAttemptAt = DateTimeOffset.MinValue;
+            _logger.LogInformation("MQTT Broker 连接已建立");
+            return true;
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception exception)
+        {
+            _connectionFailureCount = Math.Min(_connectionFailureCount + 1, 10);
+            var baseDelayMs = Math.Min(60000, 500 * (1 << (_connectionFailureCount - 1)));
+            var jitteredDelayMs = (int)(baseDelayMs * (0.8 + Random.Shared.NextDouble() * 0.4));
+            _nextConnectionAttemptAt = DateTimeOffset.UtcNow.AddMilliseconds(jitteredDelayMs);
+            _logger.LogWarning("MQTT Broker 暂不可用；将在约 {RetryDelayMs}ms 后重试。原因：{ErrorType}",
+                jitteredDelayMs, exception.GetType().Name);
+            return false;
+        }
+        finally
+        {
+            Interlocked.Exchange(ref _connecting, 0);
+        }
     }
 
     public async Task DisposeAsync()

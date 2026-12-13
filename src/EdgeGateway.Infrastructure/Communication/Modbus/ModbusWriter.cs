@@ -1,7 +1,7 @@
 // 业务说明：本通信适配模块负责Modbus 点位地址、寄存器读写与设备连接的协议交互，把设备或目标端的数据格式转换为网关统一契约。
 using EdgeGateway.Domain.DataPoints;
 using EdgeGateway.Domain.Modbus;
-using EdgeGateway.Infrastructure.Communication.Conversion;
+using EdgeGateway.Application.DataPoints;
 using NModbus;
 
 namespace EdgeGateway.Infrastructure.Communication.Modbus;
@@ -15,7 +15,7 @@ internal sealed class ModbusWriter
         var parsedAddress = ModbusAddress.Parse(dataPoint.Address);
         var functionCode = parsedAddress.FunctionCode;
         var address = parsedAddress.Offset;
-        var typedValue = DataPointWriteValueConverter.Normalize(dataPoint, value);
+        var typedValue = ControlValueNormalizer.Normalize(dataPoint, value);
 
         if (parsedAddress.BitIndex is { } bitIndex)
         {
