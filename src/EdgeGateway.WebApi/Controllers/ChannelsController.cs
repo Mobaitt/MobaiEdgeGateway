@@ -50,6 +50,15 @@ public class ChannelsController : ControllerBase
     [ProducesResponseType(typeof(ApiResponse), 400)]
     public async Task<IActionResult> Create([FromBody] CreateChannelRequest req)
     {
+        var capability = ChannelCapabilityValidator.Validate(req.Protocol, req.EnableOfflineStorage, req.MqttQos, req.HttpMode);
+        if (!capability.IsSupported)
+            return BadRequest(new ApiResponse<ChannelResponse>
+            {
+                Success = false,
+                ErrorCode = capability.ErrorCode,
+                Message = capability.ErrorMessage ?? "发送通道配置不受支持。"
+            });
+
         var channel = new Channel
         {
             Name        = req.Name,
@@ -82,6 +91,7 @@ public class ChannelsController : ControllerBase
         };
 
         var created = await _deviceService.CreateChannelAsync(channel);
+        await _sendService.RefreshChannelsCacheForceAsync();
         _logger.LogInformation("新增通道：{Name} (ID={Id})", created.Name, created.Id);
 
         return CreatedAtAction(nameof(GetAll), null,
@@ -167,6 +177,15 @@ public class ChannelsController : ControllerBase
     [ProducesResponseType(typeof(ApiResponse), 404)]
     public async Task<IActionResult> Update(int channelId, [FromBody] CreateChannelRequest req)
     {
+        var capability = ChannelCapabilityValidator.Validate(req.Protocol, req.EnableOfflineStorage, req.MqttQos, req.HttpMode);
+        if (!capability.IsSupported)
+            return BadRequest(new ApiResponse<ChannelResponse>
+            {
+                Success = false,
+                ErrorCode = capability.ErrorCode,
+                Message = capability.ErrorMessage ?? "发送通道配置不受支持。"
+            });
+
         var channel = await _deviceService.GetAllChannelsAsync();
         var target = channel.FirstOrDefault(c => c.Id == channelId);
 
@@ -206,6 +225,7 @@ public class ChannelsController : ControllerBase
         target.MaxRetries = req.MaxRetries;
 
         await _deviceService.UpdateChannelAsync(target);
+        await _sendService.RefreshChannelsCacheForceAsync();
         _logger.LogInformation("通道已更新：{Name} (ID={Id})", target.Name, channelId);
 
         return Ok(ApiResponse<ChannelResponse>.Ok(MapToResponse(target), "通道已更新"));
@@ -295,6 +315,7 @@ public class ChannelsController : ControllerBase
         SendIntervalMs = c.SendIntervalMs,
         SendTimeoutMs = c.SendTimeoutMs,
         EnableOfflineStorage = c.EnableOfflineStorage,
+        ReliableConfirmationBoundary = ChannelCapabilityValidator.Validate(c).ConfirmationBoundary,
         MaxRetries = c.MaxRetries,
         IsEnabled            = c.IsEnabled,
         MappedDataPointCount = c.DataPointMappings.Count,
@@ -305,6 +326,8 @@ public class ChannelsController : ControllerBase
         Generation = runtime.Generation,
         ResourcesReleased = runtime.ResourcesReleased,
         LastError = runtime.LastError,
+        ConfigurationErrorCode = runtime.ConfigurationErrorCode,
+        ConfigurationError = runtime.ConfigurationError,
         LastSuccessAt = runtime.LastSuccessAt,
         NextRetryAt = runtime.NextRetryAt,
         CreatedAt            = c.CreatedAt

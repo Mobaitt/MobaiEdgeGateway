@@ -75,6 +75,9 @@ public class ChannelResponse
 
     public bool EnableOfflineStorage { get; set; }
 
+    /// <summary>可靠队列的确认边界；MQTT QoS 确认代表 Broker 协议确认，不代表业务系统已处理。</summary>
+    public string? ReliableConfirmationBoundary { get; set; }
+
     public int MaxRetries { get; set; }
 
     /// <summary>已绑定的数据点数量</summary>
@@ -106,6 +109,12 @@ public class ChannelResponse
 
     /// <summary>初始化失败后的下一次自动重试时间。</summary>
     public DateTimeOffset? NextRetryAt { get; set; }
+
+    /// <summary>可靠队列能力配置错误；存在时通道不会接收新消息或自动投递。</summary>
+    public string? ConfigurationErrorCode { get; set; }
+
+    /// <summary>可靠队列能力配置错误原因；存在时通道不会接收新消息或自动投递。</summary>
+    public string? ConfigurationError { get; set; }
 
     public DateTime CreatedAt { get; set; }
 }

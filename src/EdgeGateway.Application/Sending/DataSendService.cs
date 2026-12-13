@@ -33,6 +33,7 @@ public sealed class DataSendService
     private readonly ConcurrentDictionary<int, ChannelSendRuntime> _runtimes = new();
     private readonly ConcurrentDictionary<int, DateTimeOffset> _channelInitializationRetryAfter = new();
     private readonly ConcurrentDictionary<int, string> _channelInitializationLastError = new();
+    private readonly ConcurrentDictionary<int, ChannelCapabilityValidationResult> _channelCapabilityErrors = new();
     private readonly ConcurrentDictionary<int, ActiveChannelGeneration> _activeChannelGenerations = new();
     private readonly ConcurrentDictionary<int, Task> _scheduledChannelInitializations = new();
     private readonly ConcurrentDictionary<long, Task> _deferredCleanupTasks = new();
@@ -83,7 +84,7 @@ public sealed class DataSendService
         _queueMaintenanceTask = Task.Run(MaintainReliableQueueAsync);
     }
 
-    /// <summary>Loads and starts each enabled channel independently.</summary>
+    /// <summary>先发布可靠队列入口，再在后台独立启动各通道网络连接。</summary>
     public async Task InitializeChannelsAsync(CancellationToken cancellationToken = default)
     {
         ObjectDisposedException.ThrowIf(IsDisposed, this);
@@ -103,35 +104,35 @@ public sealed class DataSendService
             _logger.LogWarning(exception, "清理历史可靠队列消息失败；队列 Worker 会稍后重试");
         }
 
-        var initializationTasks = enabledChannels.Select(async channel =>
+        // 路由刷新只读取配置、验证能力并激活本地队列代际；它会登记网络初始化任务，但不等待连接。
+        await RefreshChannelsCacheAsync(force: true, cancellationToken);
+
+        var initializationTasks = _scheduledChannelInitializations.Values.ToArray();
+        if (initializationTasks.Length == 0)
+        {
+            _logger.LogInformation("发送通道本地路由已就绪，成功启动：{Count}/{Total}", _runtimes.Count, enabledChannels.Count);
+            return;
+        }
+
+        var allInitializations = Task.WhenAll(initializationTasks);
+        var startupBudget = TimeSpan.FromMilliseconds(Math.Clamp(_sendOptions.StartupChannelInitializationBudgetMs, 0, 120000));
+        if (startupBudget > TimeSpan.Zero)
         {
             try
             {
-                await InitializeChannelRuntimeAsync(channel.Id, cancellationToken);
+                await allInitializations.WaitAsync(startupBudget, cancellationToken);
+            }
+            catch (TimeoutException)
+            {
+                var pendingCount = enabledChannels.Count(channel => !_runtimes.ContainsKey(channel.Id));
+                _logger.LogWarning("仍有 {PendingCount} 个发送通道正在后台连接；本地可靠入口已就绪，采集继续启动", pendingCount);
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
-                _logger.LogDebug("发送通道 [{ChannelName}] 初始化已取消", channel.Name);
+                throw;
             }
-            catch (Exception ex)
-            {
-                _channelInitializationRetryAfter[channel.Id] = _timeProvider.GetUtcNow().AddSeconds(5);
-                _logger.LogError(ex, "初始化通道 [{ChannelName}] 失败", channel.Name);
-            }
-        }).ToArray();
-        var allInitializations = Task.WhenAll(initializationTasks);
-        try
-        {
-            // Do not hold device collection startup behind one slow or unavailable destination.
-            await allInitializations.WaitAsync(TimeSpan.FromSeconds(5), cancellationToken);
-        }
-        catch (TimeoutException)
-        {
-            var pendingCount = enabledChannels.Count(channel => !_runtimes.ContainsKey(channel.Id));
-            _logger.LogWarning("仍有 {PendingCount} 个发送通道正在后台初始化；设备采集将继续启动", pendingCount);
         }
 
-        await RefreshChannelsCacheAsync(force: true, cancellationToken);
         _logger.LogInformation("发送通道初始化完成，成功：{Count}/{Total}", _runtimes.Count, enabledChannels.Count);
     }
 
@@ -179,20 +180,26 @@ public sealed class DataSendService
                 runtime.ResourcesReleased,
                 runtime.LastError ?? _channelInitializationLastError.GetValueOrDefault(channelId),
                 runtime.LastSuccessAt,
-                nextRetryAt);
+                nextRetryAt,
+                _channelCapabilityErrors.GetValueOrDefault(channelId)?.ErrorCode,
+                _channelCapabilityErrors.GetValueOrDefault(channelId)?.ErrorMessage);
 
         return new ChannelRuntimeStatus(
             ingressReady,
-            channel?.IsEnabled == true
-                ? _channelInitializationRetryAfter.ContainsKey(channelId) ? "WaitingToRetry" : "Starting"
-                : "Stopped",
+            _channelCapabilityErrors.ContainsKey(channelId)
+                ? "ConfigurationError"
+                : channel?.IsEnabled == true
+                    ? _channelInitializationRetryAfter.ContainsKey(channelId) ? "WaitingToRetry" : "Starting"
+                    : "Stopped",
             "Unknown",
             0,
             route?.Generation ?? 0,
             true,
             _channelInitializationLastError.GetValueOrDefault(channelId),
             null,
-            nextRetryAt);
+            nextRetryAt,
+            _channelCapabilityErrors.GetValueOrDefault(channelId)?.ErrorCode,
+            _channelCapabilityErrors.GetValueOrDefault(channelId)?.ErrorMessage);
     }
 
     /// <summary>返回仍由发送服务持有的通道 Runtime 数量，供关停报告标明未完成资源。</summary>
@@ -292,6 +299,14 @@ public sealed class DataSendService
 
         if (channel.EnableOfflineStorage)
         {
+            var capability = ChannelCapabilityValidator.Validate(channel);
+            if (!capability.IsSupported)
+            {
+                _channelCapabilityErrors[channel.Id] = capability;
+                return new IngressResult(channel.Id, IngressStatus.Rejected, package.MessageId,
+                    $"{capability.ErrorCode}: {capability.ErrorMessage}");
+            }
+
             var createdAt = _timeProvider.GetUtcNow();
             var ttlHours = Math.Clamp(_reliableQueueOptions.MessageTtlHours, 1, 8760);
             var queuedMessage = new ReliableQueueMessage
@@ -796,6 +811,21 @@ public sealed class DataSendService
         }
 
         latestChannel = ChannelSnapshot.Copy(latestChannel);
+        var capability = ChannelCapabilityValidator.Validate(latestChannel);
+        if (!capability.IsSupported)
+        {
+            _channelCapabilityErrors[channelId] = capability;
+            _activeChannelGenerations.TryRemove(channelId, out _);
+            RemoveChannelFromCache(channelId);
+            _channelInitializationRetryAfter.TryRemove(channelId, out _);
+            if (_runtimes.ContainsKey(channelId))
+                await StopChannelRuntimeLockedAsync(channelId);
+            _logger.LogError("通道 [{ChannelId}] 配置不具备可靠发送确认能力，已暂停入队及投递：{Reason}",
+                channelId, capability.ErrorMessage);
+            return;
+        }
+
+        _channelCapabilityErrors.TryRemove(channelId, out _);
         var latestVersion = ChannelConfigurationVersion.Compute(latestChannel);
         var changed = currentChannel is null ||
                       !string.Equals(ChannelConfigurationVersion.Compute(currentChannel), latestVersion, StringComparison.Ordinal);
@@ -931,12 +961,9 @@ public sealed class DataSendService
 
     private async Task<ISendStrategy> CreateStrategyAsync(Channel channel, CancellationToken cancellationToken)
     {
-        if (channel.EnableOfflineStorage && channel.Protocol == SendProtocol.WebSocket)
-            throw new InvalidOperationException("WebSocket 主题广播没有应用层 ACK，不能启用离线可靠队列；历史消息保留待管理员处理。");
-        if (channel.EnableOfflineStorage && channel.Protocol == SendProtocol.Mqtt && channel.MqttQos.GetValueOrDefault() == 0)
-            throw new InvalidOperationException("启用可靠队列时 MQTT QoS 必须为 1 或 2，以使用 Broker 发布确认。");
-        if (channel.EnableOfflineStorage && channel.Protocol == SendProtocol.Http && string.Equals(channel.HttpMode, "server", StringComparison.OrdinalIgnoreCase))
-            throw new InvalidOperationException("HTTP 服务端模式不提供发送确认，不能启用离线可靠队列。");
+        var capability = ChannelCapabilityValidator.Validate(channel);
+        if (!capability.IsSupported)
+            throw new InvalidOperationException($"{capability.ErrorCode}: {capability.ErrorMessage}");
 
         var strategy = _strategyRegistry.Resolve(channel.Protocol);
         try

@@ -50,7 +50,10 @@
             {{ ch.endpoint }}
           </div>
           <div v-if="ch.description" class="card-description">{{ ch.description }}</div>
-          <div v-if="ch.lastError && ch.isEnabled" class="channel-runtime-error" :title="ch.lastError">{{ ch.lastError }}</div>
+          <div v-if="ch.configurationErrorCode && ch.isEnabled" class="channel-runtime-error" role="alert" :title="ch.configurationError">
+            {{ ch.configurationErrorCode }}：{{ ch.configurationError }}
+          </div>
+          <div v-else-if="ch.lastError && ch.isEnabled" class="channel-runtime-error" :title="ch.lastError">{{ ch.lastError }}</div>
         </div>
 
         <!-- 卡片底部 -->
@@ -130,6 +133,7 @@ const channelStatusClass = (channel: ChannelItem) => {
 
 const channelIngressLabel = (channel: ChannelItem) => {
   if (!channel.isEnabled) return '已禁用'
+  if (channel.configurationErrorCode) return '配置不支持'
   if (!channel.ingressReady) return '入口准备中'
   if (channel.workerState === 'Quarantined') return 'Worker 已隔离'
   if (channel.workerState === 'WaitingToRetry') return '等待自动重试'

@@ -145,6 +145,9 @@ public class SendOptions
 
     /// <summary>发送超时后等待驱动实际退出的宽限期；超出后保留许可并隔离通道。</summary>
     public int DriverExitGraceMs { get; set; } = 2000;
+
+    /// <summary>网关发布可靠路由后，等待快速通道启动的预算；超时后慢连接继续在受监管后台重试。</summary>
+    public int StartupChannelInitializationBudgetMs { get; set; } = 5000;
 }
 
 /// <summary>独立 SQLite 可靠消息队列配置。</summary>

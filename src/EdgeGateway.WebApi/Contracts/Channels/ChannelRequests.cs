@@ -5,7 +5,7 @@ using System.ComponentModel.DataAnnotations;
 namespace EdgeGateway.WebApi.Contracts.Channels;
 
 /// <summary>创建发送通道请求</summary>
-public class CreateChannelRequest : IValidatableObject
+public class CreateChannelRequest
 {
     /// <summary>通道名称（如 "云端 MQTT"）</summary>
     [Required(ErrorMessage = "通道名称不能为空")]
@@ -98,22 +98,4 @@ public class CreateChannelRequest : IValidatableObject
     /// <summary>达到该重试次数后将消息移入死信队列。</summary>
     [Range(0, 100)]
     public int MaxRetries { get; set; } = 10;
-
-    /// <summary>
-    /// 校验发送通道协议、目标地址和运行模式等业务参数。
-    /// </summary>
-    public IEnumerable<ValidationResult> Validate(ValidationContext validationContext)
-    {
-        if (!EnableOfflineStorage)
-            yield break;
-
-        if (Protocol == SendProtocol.Mqtt && MqttQos.GetValueOrDefault() == 0)
-            yield return new ValidationResult("启用可靠队列时 MQTT QoS 必须为 1 或 2", [nameof(MqttQos)]);
-
-        if (Protocol == SendProtocol.Http && string.Equals(HttpMode, "server", StringComparison.OrdinalIgnoreCase))
-            yield return new ValidationResult("HTTP 服务端模式不提供发送确认，不能启用离线可靠队列", [nameof(HttpMode)]);
-
-        if (Protocol == SendProtocol.WebSocket)
-            yield return new ValidationResult("WebSocket 主题广播没有应用层 ACK，不能启用离线可靠队列", [nameof(EnableOfflineStorage)]);
-    }
 }

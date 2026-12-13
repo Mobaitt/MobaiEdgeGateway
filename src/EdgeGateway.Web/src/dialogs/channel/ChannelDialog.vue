@@ -66,14 +66,14 @@
         <p class="field-note">周期为 0 时，每个新聚合快照都可发送；超时后该通道记录失败并继续处理后续快照。</p>
         <div class="fields-grid">
           <el-form-item label="离线可靠队列">
-            <el-switch v-model="form.enableOfflineStorage" :disabled="form.protocol === 5 && !form.enableOfflineStorage" active-text="启用" inactive-text="关闭" />
+            <el-switch v-model="form.enableOfflineStorage" :disabled="!form.enableOfflineStorage && !!reliabilityCapabilityError" active-text="启用" inactive-text="关闭" />
           </el-form-item>
           <el-form-item v-if="form.enableOfflineStorage" label="最大重试次数">
             <el-input-number v-model="form.maxRetries" :min="0" :max="100" controls-position="right" />
           </el-form-item>
         </div>
-        <p v-if="form.protocol === 5" class="field-note">WebSocket 主题广播没有应用层 ACK，不能使用离线可靠队列。历史配置若已启用，请关闭该选项后保存；已有队列数据会保留，不会由匿名客户端确认。</p>
-        <p v-else-if="form.enableOfflineStorage" class="field-note">遥测先写入本机 SQLite 队列，再按至少一次语义补发；远端已接收但本机确认前崩溃时可能重复，请接收端按 MessageId 去重。</p>
+        <p v-if="reliabilityCapabilityError" class="field-note field-note-error">{{ reliabilityCapabilityError }}。已有队列消息会保留并按状态统计；请修正配置或关闭可靠队列。</p>
+        <p v-else-if="form.enableOfflineStorage" class="field-note">遥测先写入本机 SQLite 队列，再按至少一次语义补发；MQTT 的确认来自 Broker，不代表业务系统已处理。远端已接收但本机确认前崩溃时可能重复，请接收端按 MessageId 去重。</p>
         <template v-if="form.protocol !== null">
           <el-form-item v-if="form.protocol !== 5" :label="endpointLabel" prop="endpoint">
             <el-input v-model="form.endpoint" :placeholder="endpointPlaceholder" />
@@ -301,6 +301,13 @@ watch(
 )
 
 const isHttpClient = computed(() => form.value.protocol === 2 && form.value.httpMode === 'client')
+const reliabilityCapabilityError = computed(() => {
+  if (form.value.protocol === 1 && ![1, 2].includes(form.value.mqttQos)) return 'MQTT 离线可靠队列要求 QoS 1 或 2'
+  if (form.value.protocol === 2 && form.value.httpMode !== 'client') return 'HTTP 服务端模式没有远端发送确认，不能启用离线可靠队列'
+  if (form.value.protocol === 3) return 'Kafka 发送策略未提供可验证的可靠确认能力'
+  if (form.value.protocol === 5) return 'WebSocket 主题广播没有应用层 ACK，不能使用离线可靠队列'
+  return ''
+})
 const hasAuthentication = computed(() => form.value.protocol === 1 || isHttpClient.value)
 const endpointLabel = computed(() => {
   if (form.value.protocol === 1) return 'MQTT 服务器'
@@ -398,6 +405,7 @@ const handleClose = () => {
 .input-field { flex: 1; min-width: 0; }
 .btn-auto-generate { flex-shrink: 0; }
 .field-note { margin: -4px 0 14px; font-size: 12px; color: var(--text-muted); line-height: 1.6; }
+.field-note-error { color: var(--danger, #f56c6c); }
 .link-input :deep(.el-input__inner) { font-family: var(--font-mono); font-size: 12px; }
 .link-input :deep(.el-input-group__append) {
   width: 48px;

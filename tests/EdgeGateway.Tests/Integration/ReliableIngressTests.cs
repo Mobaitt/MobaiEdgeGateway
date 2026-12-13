@@ -3,12 +3,26 @@ using EdgeGateway.Application.Abstractions.Persistence;
 using EdgeGateway.Application.Abstractions.Sending;
 using EdgeGateway.Application.Collection.Models;
 using EdgeGateway.Application.Sending.Models;
+using EdgeGateway.Application.Sending;
 using EdgeGateway.Domain.Channels;
 using EdgeGateway.Domain.DataPoints;
 using Microsoft.Extensions.DependencyInjection;
 using EdgeGateway.Infrastructure.Persistence.Sqlite;
 using Microsoft.Data.Sqlite;
 using EdgeGateway.Infrastructure.Communication;
+using EdgeGateway.Application.Configuration;
+using System.Collections.Concurrent;
+using System.Diagnostics;
+using System.Net;
+using System.Net.Sockets;
+using System.Text;
+using System.Text.Json;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
+using MQTTnet;
+using MQTTnet.Client;
+using MQTTnet.Protocol;
+using MQTTnet.Server;
 using Xunit;
 
 namespace EdgeGateway.Tests.Integration;
@@ -114,14 +128,322 @@ public sealed class ReliableIngressTests
             }
 
             var statistics = await store.GetStatisticsAsync();
+            var statuses = await ReadQueueStatusCountsAsync(Path.Combine(directory, "message-queue.db"));
             Assert.Equal(1000, accepted);
-            Assert.Equal(1000, statistics.PendingCount + statistics.SendingCount + statistics.RetryCount + statistics.DeadLetterCount);
+            Assert.Equal(1000, statistics.PendingCount + statistics.SendingCount + statistics.RetryCount);
+            Assert.Equal(0, statistics.DeadLetterCount);
+            Assert.Equal(0, statuses.GetValueOrDefault("Expired"));
         }
         finally
         {
             await context.DisposeAsync();
             SqliteConnection.ClearAllPools();
             Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    /// <summary>验证 1000 个离线 Accepted 在发送服务重启后经本地 MQTT Broker 恢复并逐条得到 QoS1 发布确认。</summary>
+    [Fact]
+    public async Task OfflineMqttMessages_AreRestoredAfterServiceRestartAndAcknowledgedByLocalBroker()
+    {
+        const int messageCount = 1000;
+        var directory = Path.Combine(Path.GetTempPath(), $"gateway-mqtt-recovery-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(directory);
+        var databasePath = Path.Combine(directory, "message-queue.db");
+        var store = new SqliteReliableMessageStore(databasePath, minimumFreeSpaceBytes: 0);
+        var context = await GatewayTestContext.CreateAsync(services =>
+        {
+            services.AddSingleton<IReliableMessageStore>(store);
+            services.Configure<GatewayOptions>(options =>
+            {
+                options.Send.StartupChannelInitializationBudgetMs = 1000;
+                options.ReliableQueue.PollIntervalMs = 100;
+                options.ReliableQueue.TerminalRetentionDays = 7;
+                options.ReliableQueue.MessageTtlHours = 24;
+            });
+        });
+
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(120));
+        using var reservation = new TcpListener(IPAddress.Loopback, 0);
+        reservation.Start();
+        var port = ((IPEndPoint)reservation.LocalEndpoint).Port;
+        reservation.Stop();
+
+        var factory = new MqttFactory();
+        using var server = factory.CreateMqttServer(new MqttServerOptionsBuilder()
+            .WithDefaultEndpoint()
+            .WithDefaultEndpointBoundIPAddress(IPAddress.Loopback)
+            .WithDefaultEndpointPort(port)
+            .Build());
+        using var subscriber = factory.CreateMqttClient();
+        var acceptedIds = new HashSet<string>(StringComparer.Ordinal);
+        var receivedIds = new ConcurrentDictionary<string, byte>(StringComparer.Ordinal);
+        var allMessagesReceived = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        DataSendService? restartedSender = null;
+        var serverStarted = false;
+
+        try
+        {
+            await store.InitializeAsync(timeout.Token);
+            var point = await context.AddPointAsync();
+            var topic = $"gateway/round6/{Guid.NewGuid():N}";
+            var channel = new Channel
+            {
+                Code = "round6-mqtt-recovery",
+                Name = "Round6 本地 Broker 恢复验证",
+                Protocol = SendProtocol.Mqtt,
+                Endpoint = $"mqtt://127.0.0.1:{port}",
+                MqttTopic = topic,
+                MqttQos = 1,
+                IsEnabled = true,
+                EnableOfflineStorage = true,
+                MaxRetries = 100
+            };
+            context.Db.Channels.Add(channel);
+            await context.Db.SaveChangesAsync(timeout.Token);
+            context.Db.ChannelDataPointMappings.Add(new ChannelDataPointMapping
+            {
+                ChannelId = channel.Id,
+                DataPointId = point.Id,
+                IsEnabled = true
+            });
+            await context.Db.SaveChangesAsync(timeout.Token);
+
+            // Broker 尚未启动时只验证本地配置、可靠队列代际和 SQLite 入队，不触发物理网络重试。
+            await context.Sender.InitializeChannelsAsync(timeout.Token);
+            for (var index = 0; index < messageCount; index++)
+            {
+                var result = Assert.Single(await context.Sender.DispatchWithResultAsync([new CollectedData
+                {
+                    DataPointId = point.Id,
+                    DeviceId = point.DeviceId,
+                    Tag = point.Tag,
+                    DataPointName = point.Name,
+                    Value = index,
+                    Quality = DataQuality.Good,
+                    Timestamp = DateTime.UtcNow
+                }], timeout.Token));
+                Assert.Equal(IngressStatus.Accepted, result.Status);
+                Assert.False(string.IsNullOrWhiteSpace(result.MessageId));
+                Assert.True(acceptedIds.Add(result.MessageId));
+            }
+
+            var offlineStatuses = await ReadQueueStatusCountsAsync(databasePath, timeout.Token);
+            Assert.Equal(messageCount, offlineStatuses.GetValueOrDefault("Pending") + offlineStatuses.GetValueOrDefault("Sending") + offlineStatuses.GetValueOrDefault("Retry"));
+            Assert.Equal(0, offlineStatuses.GetValueOrDefault("DeadLetter"));
+            Assert.Equal(0, offlineStatuses.GetValueOrDefault("Expired"));
+
+            // 关闭旧发送服务模拟网关进程重启，保留独立 SQLite 队列与数据库中的通道配置。
+            await context.Sender.DisposeAllAsync();
+
+            subscriber.ApplicationMessageReceivedAsync += args =>
+            {
+                var json = Encoding.UTF8.GetString(args.ApplicationMessage.PayloadSegment);
+                using var payload = JsonDocument.Parse(json);
+                var messageId = payload.RootElement.GetProperty("messageId").GetString();
+                if (!string.IsNullOrWhiteSpace(messageId) && receivedIds.TryAdd(messageId, 0) && receivedIds.Count == messageCount)
+                    allMessagesReceived.TrySetResult();
+                return Task.CompletedTask;
+            };
+            await server.StartAsync();
+            serverStarted = true;
+            await subscriber.ConnectAsync(new MqttClientOptionsBuilder()
+                .WithTcpServer("127.0.0.1", port)
+                .WithClientId("round6-test-subscriber")
+                .Build(), timeout.Token);
+            await subscriber.SubscribeAsync(new MqttClientSubscribeOptionsBuilder()
+                .WithTopicFilter(filter => filter
+                    .WithTopic(topic)
+                    .WithQualityOfServiceLevel(MqttQualityOfServiceLevel.AtLeastOnce))
+                .Build(), timeout.Token);
+
+            restartedSender = new DataSendService(
+                context.Services,
+                context.Services.GetRequiredService<ISendStrategyRegistry>(),
+                context.Services.GetRequiredService<ILogger<DataSendService>>(),
+                context.Services.GetRequiredService<IOptions<GatewayOptions>>(),
+                store);
+            await restartedSender.InitializeChannelsAsync(timeout.Token);
+            await allMessagesReceived.Task.WaitAsync(timeout.Token);
+
+            Assert.Equal(acceptedIds, receivedIds.Keys.ToHashSet(StringComparer.Ordinal));
+            var finalStatuses = await ReadQueueStatusCountsAsync(databasePath, timeout.Token);
+            Assert.Equal(messageCount, finalStatuses.GetValueOrDefault("Acknowledged"));
+            Assert.Equal(0, finalStatuses.GetValueOrDefault("Pending"));
+            Assert.Equal(0, finalStatuses.GetValueOrDefault("Sending"));
+            Assert.Equal(0, finalStatuses.GetValueOrDefault("Retry"));
+            Assert.Equal(0, finalStatuses.GetValueOrDefault("DeadLetter"));
+            Assert.Equal(0, finalStatuses.GetValueOrDefault("Expired"));
+        }
+        finally
+        {
+            if (restartedSender is not null)
+                await restartedSender.DisposeAllAsync();
+            if (subscriber.IsConnected)
+                await subscriber.DisconnectAsync();
+            if (serverStarted)
+                await server.StopAsync();
+            await context.DisposeAsync();
+            SqliteConnection.ClearAllPools();
+            Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    /// <summary>验证数据库中遗留的 QoS0 可靠通道被隔离，不能产生可靠队列 Accepted。</summary>
+    [Fact]
+    public async Task UnsupportedHistoricalReliableChannel_IsExcludedFromIngressAndReported()
+    {
+        var store = new InMemoryReliableStore();
+        await using var context = await GatewayTestContext.CreateAsync(services => services.AddSingleton<IReliableMessageStore>(store));
+        var point = await context.AddPointAsync();
+        var channel = new Channel
+        {
+            Code = "legacy-invalid-qos0",
+            Name = "历史非法 QoS0 通道",
+            Protocol = SendProtocol.Mqtt,
+            MqttQos = 0,
+            IsEnabled = true,
+            EnableOfflineStorage = true
+        };
+        context.Db.Channels.Add(channel);
+        context.Db.ChannelDataPointMappings.Add(new ChannelDataPointMapping { Channel = channel, DataPoint = point, IsEnabled = true });
+        await context.Db.SaveChangesAsync();
+
+        await context.Sender.InitializeChannelsAsync();
+        var status = context.Sender.GetChannelRuntimeStatus(channel.Id);
+        var results = await context.Sender.DispatchWithResultAsync([new CollectedData
+        {
+            DataPointId = point.Id,
+            DeviceId = point.DeviceId,
+            Tag = point.Tag,
+            DataPointName = point.Name,
+            Value = 1,
+            Quality = DataQuality.Good,
+            Timestamp = DateTime.UtcNow
+        }]);
+
+        Assert.Equal(ChannelCapabilityValidator.UnsupportedCode, status.ConfigurationErrorCode);
+        Assert.False(status.IngressReady);
+        Assert.DoesNotContain(results, result => result.Status == IngressStatus.Accepted);
+        Assert.Empty(store.Messages);
+    }
+
+    /// <summary>验证可靠通道变为非法配置时保留既有消息，配置修复后也不会把旧代际重新绑定到新目标。</summary>
+    [Fact]
+    public async Task UnsupportedConfigurationTransition_PreservesOldMessagesWithoutRebinding()
+    {
+        var store = new InMemoryReliableStore();
+        var strategy = new CountingSendStrategy();
+        await using var context = await GatewayTestContext.CreateAsync(services =>
+        {
+            services.AddSingleton<IReliableMessageStore>(store);
+            services.AddSingleton(strategy);
+        });
+        context.Services.GetRequiredService<SendStrategyRegistry>().Register<CountingSendStrategy>(SendProtocol.Mqtt);
+        var point = await context.AddPointAsync();
+        var channel = new Channel
+        {
+            Code = "reliable-capability-transition",
+            Name = "可靠能力变更通道",
+            Protocol = SendProtocol.Mqtt,
+            Endpoint = "mqtt://old-target:1883",
+            MqttTopic = "gateway/old-target",
+            MqttQos = 1,
+            IsEnabled = true,
+            EnableOfflineStorage = true
+        };
+        context.Db.Channels.Add(channel);
+        context.Db.ChannelDataPointMappings.Add(new ChannelDataPointMapping { Channel = channel, DataPoint = point, IsEnabled = true });
+        await context.Db.SaveChangesAsync();
+        await context.Sender.InitializeChannelsAsync();
+        var accepted = Assert.Single(await context.Sender.DispatchWithResultAsync([new CollectedData
+        {
+            DataPointId = point.Id,
+            DeviceId = point.DeviceId,
+            Tag = point.Tag,
+            DataPointName = point.Name,
+            Value = 5,
+            Quality = DataQuality.Good,
+            Timestamp = DateTime.UtcNow
+        }]));
+        Assert.Equal(IngressStatus.Accepted, accepted.Status);
+        var oldMessage = Assert.Single(store.Messages);
+
+        channel.MqttQos = 0;
+        await context.Db.SaveChangesAsync();
+        await context.Sender.RefreshChannelsCacheForceAsync();
+
+        Assert.Equal(ChannelCapabilityValidator.UnsupportedCode, context.Sender.GetChannelRuntimeStatus(channel.Id).ConfigurationErrorCode);
+        Assert.Same(oldMessage, Assert.Single(store.Messages));
+        Assert.Equal("Pending", oldMessage.Status);
+        Assert.Equal(0, strategy.SendCount);
+
+        channel.MqttQos = 1;
+        channel.Endpoint = "mqtt://new-target:1883";
+        channel.MqttTopic = "gateway/new-target";
+        await context.Db.SaveChangesAsync();
+        await context.Sender.RefreshChannelsCacheForceAsync();
+
+        var repairedStatus = context.Sender.GetChannelRuntimeStatus(channel.Id);
+        Assert.True(repairedStatus.IngressReady);
+        Assert.Null(repairedStatus.ConfigurationErrorCode);
+        Assert.NotEqual(oldMessage.ChannelGeneration, repairedStatus.Generation);
+        Assert.Equal(1, Assert.Single(store.Messages).ChannelGeneration);
+        Assert.Equal(0, strategy.SendCount);
+    }
+
+    /// <summary>验证慢网络策略初始化不占住启动路由准备，并且可靠入口可在连接恢复前持久化。</summary>
+    [Fact]
+    public async Task SlowChannelInitialization_DoesNotBlockStartupOrReliableIngress()
+    {
+        var store = new InMemoryReliableStore();
+        var strategy = new BlockingInitializationStrategy();
+        await using var context = await GatewayTestContext.CreateAsync(services =>
+        {
+            services.AddSingleton<IReliableMessageStore>(store);
+            services.AddSingleton(strategy);
+            services.Configure<GatewayOptions>(options => options.Send.StartupChannelInitializationBudgetMs = 50);
+        });
+        var point = await context.AddPointAsync();
+        var channel = new Channel
+        {
+            Code = "slow-channel-startup",
+            Name = "慢连接启动通道",
+            Protocol = SendProtocol.Mqtt,
+            MqttQos = 1,
+            IsEnabled = true,
+            EnableOfflineStorage = true
+        };
+        context.Db.Channels.Add(channel);
+        context.Db.ChannelDataPointMappings.Add(new ChannelDataPointMapping { Channel = channel, DataPoint = point, IsEnabled = true });
+        await context.Db.SaveChangesAsync();
+        context.Services.GetRequiredService<SendStrategyRegistry>().Register<BlockingInitializationStrategy>(SendProtocol.Mqtt);
+
+        try
+        {
+            var startedAt = Stopwatch.GetTimestamp();
+            await context.Sender.InitializeChannelsAsync();
+            var elapsed = Stopwatch.GetElapsedTime(startedAt);
+            await strategy.InitializationStarted.Task.WaitAsync(TimeSpan.FromSeconds(2));
+
+            Assert.True(elapsed < TimeSpan.FromSeconds(2), $"启动等待了 {elapsed}，超过了慢连接预算。");
+            Assert.True(context.Sender.GetChannelRuntimeStatus(channel.Id).IngressReady);
+            var result = Assert.Single(await context.Sender.DispatchWithResultAsync([new CollectedData
+            {
+                DataPointId = point.Id,
+                DeviceId = point.DeviceId,
+                Tag = point.Tag,
+                DataPointName = point.Name,
+                Value = 27,
+                Quality = DataQuality.Good,
+                Timestamp = DateTime.UtcNow
+            }]));
+            Assert.Equal(IngressStatus.Accepted, result.Status);
+            Assert.Single(store.Messages);
+        }
+        finally
+        {
+            strategy.ReleaseInitialization.TrySetResult();
         }
     }
 
@@ -527,6 +849,39 @@ public sealed class ReliableIngressTests
         public Task CleanupAsync(DateTimeOffset now, TimeSpan terminalRetention, CancellationToken cancellationToken = default) => Task.CompletedTask;
         public Task<ReliableQueueStatistics> GetStatisticsAsync(CancellationToken cancellationToken = default) => Task.FromResult(new ReliableQueueStatistics(Messages.Count, 0, 0, 0, 0));
         public Task CheckpointAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
+    }
+
+    /// <summary>读取 SQLite 队列每种终态和在途状态的真实行数。</summary>
+    private static async Task<Dictionary<string, long>> ReadQueueStatusCountsAsync(string databasePath, CancellationToken cancellationToken = default)
+    {
+        await using var connection = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = databasePath, Mode = SqliteOpenMode.ReadOnly }.ToString());
+        await connection.OpenAsync(cancellationToken);
+        await using var command = connection.CreateCommand();
+        command.CommandText = "SELECT \"Status\", COUNT(*) FROM \"ReliableMessages\" GROUP BY \"Status\"";
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        var counts = new Dictionary<string, long>(StringComparer.Ordinal);
+        while (await reader.ReadAsync(cancellationToken))
+            counts[reader.GetString(0)] = reader.GetInt64(1);
+        return counts;
+    }
+
+    /// <summary>为启动解耦测试阻塞策略初始化，直到测试显式放行网络准备。</summary>
+    private sealed class BlockingInitializationStrategy : ISendStrategy
+    {
+        public TaskCompletionSource InitializationStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource ReleaseInitialization { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public string ProtocolName => "BlockingInitialization";
+
+        public async Task InitializeAsync(Channel channel, CancellationToken cancellationToken = default)
+        {
+            InitializationStarted.TrySetResult();
+            await ReleaseInitialization.Task.WaitAsync(cancellationToken);
+        }
+
+        public Task<SendResult> SendAsync(SendPackage package, CancellationToken cancellationToken = default) =>
+            Task.FromResult(SendResult.Success(package.DataList.Count()));
+
+        public Task DisposeAsync() => Task.CompletedTask;
     }
 
     /// <summary>记录非可靠通道的实际发送次数，确认部分拒绝不会触发已接受路由的隐式重放。</summary>

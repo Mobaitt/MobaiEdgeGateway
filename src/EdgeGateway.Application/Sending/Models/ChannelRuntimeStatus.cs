@@ -11,4 +11,6 @@ public sealed record ChannelRuntimeStatus(
     bool ResourcesReleased,
     string? LastError,
     DateTimeOffset? LastSuccessAt,
-    DateTimeOffset? NextRetryAt);
+    DateTimeOffset? NextRetryAt,
+    string? ConfigurationErrorCode,
+    string? ConfigurationError);
