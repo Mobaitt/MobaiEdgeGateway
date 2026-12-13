@@ -532,6 +532,7 @@ public sealed class SqliteReliableMessageStore : IReliableMessageStore
                 COALESCE(SUM(CASE WHEN "Status" = 'Sending' THEN 1 ELSE 0 END), 0),
                 COALESCE(SUM(CASE WHEN "Status" = 'Retry' THEN 1 ELSE 0 END), 0),
                 COALESCE(SUM(CASE WHEN "Status" = 'DeadLetter' THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN "Status" = 'Expired' THEN 1 ELSE 0 END), 0),
                 COALESCE(SUM("PayloadBytes"), 0),
                 MIN(CASE WHEN "Status" IN ('Pending', 'Sending', 'Retry') THEN "CreatedAt" END)
             FROM "ReliableMessages";
@@ -542,8 +543,9 @@ public sealed class SqliteReliableMessageStore : IReliableMessageStore
         var sendingCount = reader.GetInt64(1);
         var retryCount = reader.GetInt64(2);
         var deadLetterCount = reader.GetInt64(3);
-        var payloadBytes = reader.GetInt64(4);
-        var oldestCreatedAt = reader.IsDBNull(5) ? (DateTimeOffset?)null : Parse(reader.GetString(5));
+        var expiredCount = reader.GetInt64(4);
+        var payloadBytes = reader.GetInt64(5);
+        var oldestCreatedAt = reader.IsDBNull(6) ? (DateTimeOffset?)null : Parse(reader.GetString(6));
         var oldestAgeSeconds = oldestCreatedAt.HasValue
             ? Math.Max(0, (DateTimeOffset.UtcNow - oldestCreatedAt.Value).TotalSeconds)
             : 0;
@@ -556,7 +558,8 @@ public sealed class SqliteReliableMessageStore : IReliableMessageStore
             deadLetterCount,
             payloadBytes,
             GetDatabaseStorageBytes(),
-            oldestAgeSeconds);
+            oldestAgeSeconds,
+            ExpiredCount: expiredCount);
         GatewayInstrumentation.UpdateQueue(
             statistics.PendingCount + statistics.SendingCount + statistics.RetryCount,
             statistics.OldestPendingAgeSeconds,

@@ -48,6 +48,37 @@ public sealed class SqliteReliableMessageStoreTests
         Assert.Equal(0, (await store.GetStatisticsAsync()).PendingCount);
     }
 
+    /// <summary>消息达到配置的有效期后进入可查询的 Expired 终态，并保存明确过期原因。</summary>
+    [Fact]
+    public async Task MessageTtlExpiresWithRecordedReasonInsteadOfBeingCountedAsDelivery()
+    {
+        var path = CreateDatabasePath();
+        var store = new SqliteReliableMessageStore(path);
+        await store.InitializeAsync();
+        var generation = await store.ActivateChannelGenerationAsync(4, "ttl-channel-v1");
+        var now = DateTimeOffset.UtcNow;
+        var message = CreateMessage("ttl-expired-message", "ttl-channel-v1", "{\"value\":42}", generation);
+        message.CreatedAt = now.AddMinutes(-2);
+        message.ExpiresAt = now.AddMinutes(-1);
+
+        Assert.True(await store.EnqueueAsync(message, 1_000_000, TimeSpan.FromDays(7)));
+        Assert.Null(await store.ClaimNextAsync(4, "ttl-channel-v1", generation, now, now.AddSeconds(30), 3));
+
+        var statistics = await store.GetStatisticsAsync();
+        Assert.Equal(1, statistics.ExpiredCount);
+        Assert.Equal(0, statistics.PendingCount);
+        Assert.Equal(0, statistics.DeadLetterCount);
+        await using var connection = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = path }.ToString());
+        await connection.OpenAsync();
+        await using var command = connection.CreateCommand();
+        command.CommandText = "SELECT \"Status\", \"LastError\" FROM \"ReliableMessages\" WHERE \"MessageId\" = $messageId";
+        command.Parameters.AddWithValue("$messageId", message.MessageId);
+        await using var reader = await command.ExecuteReaderAsync();
+        Assert.True(await reader.ReadAsync());
+        Assert.Equal("Expired", reader.GetString(0));
+        Assert.Equal("Message TTL expired", reader.GetString(1));
+    }
+
     /// <summary>磁盘余量不足预留值时，可靠入口拒绝消息并保持队列中没有待发送记录。</summary>
     [Fact]
     public async Task DiskReserveRejectsNewMessageWithoutCreatingPendingAcceptance()

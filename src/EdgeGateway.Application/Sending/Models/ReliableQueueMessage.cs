@@ -32,4 +32,5 @@ public sealed record ReliableQueueStatistics(
     long PayloadBytes,
     long StorageBytes = 0,
     double OldestPendingAgeSeconds = 0,
-    long StorageQuotaBytes = 0);
+    long StorageQuotaBytes = 0,
+    long ExpiredCount = 0);
