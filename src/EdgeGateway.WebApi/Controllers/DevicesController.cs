@@ -339,8 +339,19 @@ public class DevicesController : ControllerBase
                 ModbusByteOrder = item.ModbusByteOrder,
                 RegisterLength = item.RegisterLength,
                 IsEnabled = item.IsEnabled,
-                IsControllable = item.IsControllable
+                IsControllable = item.IsControllable,
+                ControlPolicyConfirmed = item.ControlPolicyConfirmed,
+                ControlPolicyVersion = item.ControlPolicyConfirmed ? 1 : 0,
+                ControlMin = item.ControlMin,
+                ControlMax = item.ControlMax,
+                ControlTolerance = item.ControlTolerance
             };
+
+            if (point.IsControllable && point.ControlPolicyConfirmed)
+            {
+                try { ControlPolicyValidator.ValidateConfiguration(point); }
+                catch (InvalidOperationException exception) { return BadRequest(ApiResponse.Fail($"第 {row} 个点位：{exception.Message}")); }
+            }
 
             if (device.Protocol == CollectionProtocol.Modbus)
             {
@@ -381,14 +392,20 @@ public class DevicesController : ControllerBase
     [HttpGet("{deviceId:int}/datapoints/realtime")]
     [ResponseCache(NoStore = true, Location = ResponseCacheLocation.None)]
     [ProducesResponseType(typeof(ApiResponse<List<DataPointRealtimeResponse>>), 200)]
-    public IActionResult GetDeviceRealtimeData(int deviceId)
+    public async Task<IActionResult> GetDeviceRealtimeData(int deviceId)
     {
         var realtimeData = _collectionService.GetDeviceRealtimeData(deviceId);
+        var pointTypes = (await _deviceService.GetDataPointsAsync(deviceId))
+            .ToDictionary(point => point.Id, point => point.DataType);
         var result = realtimeData.Select(d => new DataPointRealtimeResponse
         {
             DataPointId = d.DataPointId,
             Tag = d.Tag,
-            Value = d.Value,
+            Value = pointTypes.TryGetValue(d.DataPointId, out var dataType) ? ToExactResponseValue(dataType, d.Value) : d.Value,
+            ExactValue = pointTypes.TryGetValue(d.DataPointId, out var exactType) &&
+                         (exactType is DataValueType.Int64 or DataValueType.UInt64)
+                ? Convert.ToString(d.Value, System.Globalization.CultureInfo.InvariantCulture)
+                : null,
             Quality = d.Quality.ToString(),
             ErrorMessage = d.ErrorMessage,
             Timestamp = d.Timestamp
@@ -452,11 +469,23 @@ public class DevicesController : ControllerBase
             ModbusByteOrder = req.ModbusByteOrder,
             RegisterLength = req.RegisterLength,
             IsEnabled = req.IsEnabled,
-            IsControllable = req.IsControllable
+            IsControllable = req.IsControllable,
+            ControlPolicyConfirmed = req.ControlPolicyConfirmed,
+            ControlPolicyVersion = req.ControlPolicyConfirmed ? 1 : 0,
+            ControlMin = req.ControlMin,
+            ControlMax = req.ControlMax,
+            ControlTolerance = req.ControlTolerance
         };
 
         if (!double.IsFinite(dataPoint.Scale) || !double.IsFinite(dataPoint.Offset))
             return BadRequest(ApiResponse.Fail("Scale and offset must be finite numbers"));
+        if (dataPoint.IsControllable && dataPoint.ControlPolicyConfirmed)
+        {
+            try { ControlPolicyValidator.ValidateConfiguration(dataPoint); }
+            catch (InvalidOperationException exception) { return BadRequest(ApiResponse.Fail(exception.Message)); }
+            if (dataPoint.ControlPolicyVersion <= 0)
+                dataPoint.ControlPolicyVersion = 1;
+        }
         if (device.Protocol == CollectionProtocol.Modbus)
         {
             var error = ModbusPointConfiguration.Normalize(dataPoint);
@@ -489,6 +518,10 @@ public class DevicesController : ControllerBase
         if (dataPoint == null || dataPoint.DeviceId != deviceId)
             return NotFound(ApiResponse.Fail($"Data point ID={dataPointId} was not found"));
 
+        var oldScale = dataPoint.Scale;
+        var oldOffset = dataPoint.Offset;
+        var oldDataType = dataPoint.DataType;
+
         if (req.Scale.HasValue) dataPoint.Scale = req.Scale.Value;
         if (req.Offset.HasValue) dataPoint.Offset = req.Offset.Value;
         if (req.Name != null) dataPoint.Name = req.Name;
@@ -502,9 +535,33 @@ public class DevicesController : ControllerBase
         if (req.RegisterLength.HasValue) dataPoint.RegisterLength = req.RegisterLength.Value;
         if (req.IsEnabled.HasValue) dataPoint.IsEnabled = req.IsEnabled.Value;
         if (req.IsControllable.HasValue) dataPoint.IsControllable = req.IsControllable.Value;
+        var controlPolicyChanged = req.ControlPolicyConfirmed.HasValue &&
+                                   req.ControlPolicyConfirmed.Value != dataPoint.ControlPolicyConfirmed;
+        if (req.ControlPolicyConfirmed.HasValue) dataPoint.ControlPolicyConfirmed = req.ControlPolicyConfirmed.Value;
+        var oldMin = dataPoint.ControlMin;
+        var oldMax = dataPoint.ControlMax;
+        var oldTolerance = dataPoint.ControlTolerance;
+        if (req.HasControlMin) dataPoint.ControlMin = req.ControlMin;
+        if (req.HasControlMax) dataPoint.ControlMax = req.ControlMax;
+        if (req.HasControlTolerance) dataPoint.ControlTolerance = req.ControlTolerance;
+        controlPolicyChanged |= !string.Equals(oldMin, dataPoint.ControlMin, StringComparison.Ordinal) ||
+                                !string.Equals(oldMax, dataPoint.ControlMax, StringComparison.Ordinal) ||
+                                !string.Equals(oldTolerance, dataPoint.ControlTolerance, StringComparison.Ordinal);
+        if (req.Scale.HasValue && req.Scale.Value != oldScale) controlPolicyChanged = true;
+        if (req.Offset.HasValue && req.Offset.Value != oldOffset) controlPolicyChanged = true;
+        if (req.DataType.HasValue && req.DataType.Value != oldDataType) controlPolicyChanged = true;
+        if (controlPolicyChanged && req.ControlPolicyConfirmed is not true)
+            dataPoint.ControlPolicyConfirmed = false;
+        if (controlPolicyChanged)
+            dataPoint.ControlPolicyVersion = checked(dataPoint.ControlPolicyVersion + 1);
 
         if (!double.IsFinite(dataPoint.Scale) || !double.IsFinite(dataPoint.Offset))
             return BadRequest(ApiResponse.Fail("Scale and offset must be finite numbers"));
+        if (dataPoint.IsControllable && dataPoint.ControlPolicyConfirmed)
+        {
+            try { ControlPolicyValidator.ValidateConfiguration(dataPoint); }
+            catch (InvalidOperationException exception) { return BadRequest(ApiResponse.Fail(exception.Message)); }
+        }
         if (device.Protocol == CollectionProtocol.Modbus)
         {
             var error = ModbusPointConfiguration.Normalize(dataPoint);
@@ -550,12 +607,14 @@ public class DevicesController : ControllerBase
         var controlValue = ConvertJsonValue(req.Value);
         var actor = User.FindFirstValue(ClaimTypes.NameIdentifier) ?? User.FindFirstValue("sub") ?? User.Identity?.Name ?? "unknown";
         var commandId = string.IsNullOrWhiteSpace(req.CommandId) ? Guid.NewGuid().ToString("N") : req.CommandId.Trim();
+        var valueMode = req.ValueMode ?? ControlValueMode.Raw;
         _logger.LogInformation("Point control requested by {Actor}: Tag={Tag}", actor, req.Tag);
 
         (EdgeGateway.Domain.DataPoints.DataPoint DataPoint, object? Value) result;
         try
         {
-            result = await _dataPointControlService.ControlByTagAsync(req.Tag, controlValue, HttpContext.RequestAborted, actor, commandId);
+            result = await _dataPointControlService.ControlByTagAsync(
+                req.Tag, controlValue, HttpContext.RequestAborted, actor, commandId, valueMode, req.ExpiresAt);
         }
         catch (Exception exception)
         {
@@ -571,7 +630,18 @@ public class DevicesController : ControllerBase
             DataPointId = result.DataPoint.Id,
             CommandId = commandId,
             Tag = result.DataPoint.Tag,
-            Value = result.Value,
+            Value = ToExactResponseValue(result.DataPoint.DataType, result.Value),
+            ExactValue = result.DataPoint.DataType is DataValueType.Int64 or DataValueType.UInt64
+                ? Convert.ToString(result.Value, System.Globalization.CultureInfo.InvariantCulture)
+                : null,
+            ValueMode = valueMode.ToString(),
+            TargetRawValue = ToExactResponseValue(result.DataPoint.DataType, ControlValueNormalizer.Normalize(result.DataPoint, controlValue, valueMode)),
+            ActualRawValue = ToExactResponseValue(result.DataPoint.DataType, result.Value),
+            ActualEngineeringValue = ControlPolicyValidator.IsNumeric(result.DataPoint.DataType)
+                ? ControlPolicyValidator.ToEngineeringValue(result.DataPoint, ControlValueNormalizer.Normalize(result.DataPoint, result.Value)).ToString(System.Globalization.CultureInfo.InvariantCulture)
+                : null,
+            Unit = result.DataPoint.Unit,
+            Outcome = "Confirmed",
             Quality = "Good",
             Timestamp = DateTime.UtcNow
         };
@@ -770,6 +840,11 @@ public class DevicesController : ControllerBase
         Offset = dp.Offset,
         IsEnabled = dp.IsEnabled,
         IsControllable = dp.IsControllable,
+        ControlPolicyConfirmed = dp.ControlPolicyConfirmed,
+        ControlPolicyVersion = dp.ControlPolicyVersion,
+        ControlMin = dp.ControlMin,
+        ControlMax = dp.ControlMax,
+        ControlTolerance = dp.ControlTolerance,
         CreatedAt = dp.CreatedAt,
         ModbusSlaveId = dp.ModbusSlaveId,
         ModbusByteOrder = dp.ModbusByteOrder.HasValue ? (byte)dp.ModbusByteOrder.Value : (byte?)null,
@@ -783,10 +858,18 @@ public class DevicesController : ControllerBase
             JsonValueKind.True => true,
             JsonValueKind.False => false,
             JsonValueKind.Number when value.TryGetInt64(out var intValue) => intValue,
-            JsonValueKind.Number when value.TryGetDouble(out var doubleValue) => doubleValue,
+            JsonValueKind.Number when value.TryGetUInt64(out var unsignedValue) => unsignedValue,
+            // 保留 JSON 数字原文；直到点位原始类型已知后才解析，避免先转换为 double 损失 64 位精度。
+            JsonValueKind.Number => value.GetRawText(),
             JsonValueKind.String => value.GetString(),
             JsonValueKind.Null => null,
-            _ => value.ToString()
+            _ => throw new InvalidOperationException("控制值必须是数字、字符串或布尔值。")
         };
     }
+
+    private static object? ToExactResponseValue(DataValueType type, object? value) =>
+        type is DataValueType.Int64 or DataValueType.UInt64
+            ? Convert.ToString(value, System.Globalization.CultureInfo.InvariantCulture)
+            : value;
+
 }

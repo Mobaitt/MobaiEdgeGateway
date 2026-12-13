@@ -18,4 +18,18 @@ public class DeviceCommunicationException(string message, Exception? inner = nul
 public sealed class UnknownControlOutcomeException(string message, Exception? inner = null) : DeviceCommunicationException(message, inner);
 
 /// <summary>设备写入已应答，但当前回读值与目标不一致，命令不能按成功处理。</summary>
-public sealed class ControlValueMismatchException(string message) : DeviceCommunicationException(message);
+/// <summary>记录可信设备回读与控制目标不一致的现场证据。</summary>
+public sealed class ControlValueMismatchException(
+    string message,
+    object? targetRawValue = null,
+    object? actualRawValue = null,
+    object? actualEngineeringValue = null,
+    string? unit = null,
+    DateTime? readBackAt = null) : DeviceCommunicationException(message)
+{
+    public object? TargetRawValue { get; } = targetRawValue;
+    public object? ActualRawValue { get; } = actualRawValue;
+    public object? ActualEngineeringValue { get; } = actualEngineeringValue;
+    public string? Unit { get; } = unit;
+    public DateTime? ReadBackAt { get; } = readBackAt;
+}

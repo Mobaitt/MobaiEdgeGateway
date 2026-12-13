@@ -33,6 +33,11 @@ public class DataPointResponse
 
     public bool IsEnabled { get; set; }
     public bool IsControllable { get; set; }
+    public bool ControlPolicyConfirmed { get; set; }
+    public int ControlPolicyVersion { get; set; }
+    public string? ControlMin { get; set; }
+    public string? ControlMax { get; set; }
+    public string? ControlTolerance { get; set; }
     public DateTime CreatedAt { get; set; }
 
     // Modbus 配置字段
@@ -53,6 +58,15 @@ public class DataPointRealtimeResponse
     public string Tag { get; set; } = string.Empty;
     
     public object? Value { get; set; }
+    /// <summary>大整数使用精确文本，供浏览器展示时避免 JavaScript Number 精度损失。</summary>
+    public string? ExactValue { get; set; }
+    /// <summary>控制接口专用字段，普通采集响应保持为空。</summary>
+    public string? ValueMode { get; set; }
+    public object? TargetRawValue { get; set; }
+    public object? ActualRawValue { get; set; }
+    public string? ActualEngineeringValue { get; set; }
+    public string? Unit { get; set; }
+    public string? Outcome { get; set; }
     public string Quality { get; set; } = string.Empty;
     public string? ErrorMessage { get; set; }
     public DateTime Timestamp { get; set; }

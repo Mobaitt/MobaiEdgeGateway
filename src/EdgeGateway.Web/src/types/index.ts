@@ -75,6 +75,11 @@ export interface DataPointItem {
   registerLength?: number
   scale?: number
   offset?: number
+  controlPolicyConfirmed?: boolean
+  controlPolicyVersion?: number
+  controlMin?: string | null
+  controlMax?: string | null
+  controlTolerance?: string | null
 }
 
 /** 定义网关设备接入和采集管理所需的 DataPointTemplateItem 数据结构，保持表单字段与后端接口契约一致。 */
@@ -125,6 +130,7 @@ export interface ChannelItem {
   sendIntervalMs?: number
   sendTimeoutMs?: number
   enableOfflineStorage?: boolean
+  reliableConfirmationBoundary?: string
   maxRetries?: number
   mappedDataPointCount: number
   ingressReady?: boolean
@@ -134,6 +140,8 @@ export interface ChannelItem {
   generation?: number
   resourcesReleased?: boolean
   lastError?: string
+  configurationErrorCode?: string
+  configurationError?: string
   lastSuccessAt?: string
   nextRetryAt?: string
   isEnabled: boolean
@@ -189,6 +197,13 @@ export interface RealtimeDataItem {
   dataPointId: number
   tag: string
   value: unknown
+  exactValue?: string | null
+  valueMode?: string | null
+  targetRawValue?: unknown
+  actualRawValue?: unknown
+  actualEngineeringValue?: string | null
+  unit?: string | null
+  outcome?: string | null
   quality: string
   timestamp: string
 }

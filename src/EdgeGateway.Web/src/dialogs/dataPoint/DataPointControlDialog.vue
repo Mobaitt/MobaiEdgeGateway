@@ -16,12 +16,32 @@
       </div>
 
       <div class="current-value">
-        <span class="label">当前值</span>
+        <span class="label">当前采集值</span>
         <span class="value mono">{{ formattedCurrentValue }}</span>
       </div>
 
+      <div v-if="supportsEngineering" class="value-mode">
+        <span class="label">指令值语义</span>
+        <el-radio-group v-model="valueMode" size="small" @change="resetInputForModeChange">
+          <el-radio-button value="Raw">Raw 原始值</el-radio-button>
+          <el-radio-button value="Engineering">Engineering 工程值</el-radio-button>
+        </el-radio-group>
+      </div>
+
+      <el-alert
+        v-if="dataPoint.isControllable && !dataPoint.controlPolicyConfirmed"
+        title="控制策略尚未确认，此点位目前禁止下发命令。"
+        type="warning"
+        :closable="false"
+        show-icon
+      />
+      <div v-else-if="dataPoint.isControllable && supportsEngineering" class="control-policy-summary">
+        工程范围：{{ dataPoint.controlMin ?? '未配置' }} ～ {{ dataPoint.controlMax ?? '未配置' }} {{ dataPoint.unit || '' }}
+        · 回读容差：{{ dataPoint.controlTolerance ?? '0' }} {{ dataPoint.unit || '' }}
+      </div>
+
       <el-form label-position="top">
-        <el-form-item label="指令值">
+        <el-form-item :label="valueMode === 'Engineering' ? '工程目标值' : 'Raw 原始目标值'">
           <el-switch
             v-if="isBoolPoint"
             v-model="boolValue"
@@ -42,7 +62,7 @@
 
     <template #footer>
       <el-button @click="$emit('update:modelValue', false)">取消</el-button>
-      <el-button type="primary" :loading="submitting" @click="handleSubmit">发送指令</el-button>
+      <el-button type="primary" :loading="submitting" :disabled="!dataPoint?.isControllable || !dataPoint.controlPolicyConfirmed" @click="handleSubmit">发送指令</el-button>
     </template>
   </el-dialog>
 </template>
@@ -77,6 +97,7 @@ const emit = defineEmits<Emits>()
 
 const boolValue = ref(false)
 const inputValue = ref('')
+const valueMode = ref<'Raw' | 'Engineering'>('Raw')
 
 const pointTypeValue = computed(() => {
   if (!props.dataPoint) return null
@@ -88,6 +109,7 @@ const pointTypeValue = computed(() => {
 })
 
 const isBoolPoint = computed(() => pointTypeValue.value === 1)
+const supportsEngineering = computed(() => [2, 3, 4, 5, 6, 7, 8, 9].includes(pointTypeValue.value ?? -1))
 
 const formattedCurrentValue = computed(() => {
   if (props.currentValue === null || props.currentValue === undefined || props.currentValue === '') {
@@ -105,21 +127,21 @@ watch(
   () => [props.modelValue, props.dataPoint?.id],
   ([visible]) => {
     if (!visible) return
-
-    if (isBoolPoint.value) {
-      boolValue.value = props.currentValue === true || props.currentValue === 'true' || props.currentValue === 1 || props.currentValue === '1'
-    } else {
-      inputValue.value = props.currentValue === null || props.currentValue === undefined
-        ? ''
-        : String(props.currentValue)
-    }
+    // 当前采集值和控制目标不是同一语义，打开窗口时不自动填充目标输入框。
+    boolValue.value = false
+    inputValue.value = ''
+    valueMode.value = 'Raw'
   },
   { immediate: true }
 )
 
+const resetInputForModeChange = () => {
+  inputValue.value = ''
+}
+
 const handleSubmit = () => {
   if (isBoolPoint.value) {
-    emit('submit', boolValue.value)
+    emit('submit', { value: boolValue.value, valueMode: 'Raw' })
     return
   }
 
@@ -128,12 +150,13 @@ const handleSubmit = () => {
     return
   }
 
-  emit('submit', inputValue.value.trim())
+  emit('submit', { value: inputValue.value.trim(), valueMode: valueMode.value })
 }
 
 const handleClose = () => {
   inputValue.value = ''
   boolValue.value = false
+  valueMode.value = 'Raw'
   emit('close')
 }
 </script>
@@ -179,4 +202,7 @@ const handleClose = () => {
   font-size: 16px;
   font-weight: 700;
 }
+
+.value-mode { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.control-policy-summary { color: var(--text-muted); font-size: 12px; line-height: 1.5; }
 </style>

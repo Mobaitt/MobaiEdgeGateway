@@ -107,6 +107,103 @@ public class DataPointControlTests
     }
 
     [Fact]
+    public async Task GoodRawReadBackMismatch_IsAuditedAndReplayedWithoutAnotherWrite()
+    {
+        var strategy = new FailedReadBackStrategy { ConfirmWrite = true, ReadBackValue = (short)90 };
+        await using var context = await GatewayTestContext.CreateAsync(services => services.AddSingleton(strategy));
+        var point = await context.AddPointAsync();
+        context.Services.GetRequiredService<CollectionStrategyRegistry>().Register<FailedReadBackStrategy>(CollectionProtocol.Simulator);
+        var control = context.Scope.ServiceProvider.GetRequiredService<DataPointControlService>();
+
+        var error = await Assert.ThrowsAsync<ControlValueMismatchException>(() =>
+            control.ControlAsync(point.DeviceId, point.Id, 100, actor: "operator", commandId: "mismatch-command-1"));
+        var replay = await Assert.ThrowsAsync<ControlValueMismatchException>(() =>
+            control.ControlAsync(point.DeviceId, point.Id, 100, actor: "operator", commandId: "mismatch-command-1"));
+
+        Assert.Equal((short)100, error.TargetRawValue);
+        Assert.Equal((short)90, error.ActualRawValue);
+        Assert.Equal("90", replay.ActualRawValue?.ToString());
+        Assert.Equal(1, strategy.WriteAttempts);
+        var audit = await context.Db.ControlCommandAudits.AsNoTracking().SingleAsync();
+        Assert.Equal("Mismatch", audit.Status);
+        Assert.Contains("actualRawValue", audit.ResultValueJson);
+    }
+
+    [Fact]
+    public async Task GoodReadBackWithoutRawValue_IsUnknownAndCannotBeReplayed()
+    {
+        var strategy = new FailedReadBackStrategy { GoodReadBackWithoutRaw = true };
+        await using var context = await GatewayTestContext.CreateAsync(services => services.AddSingleton(strategy));
+        var point = await context.AddPointAsync();
+        context.Services.GetRequiredService<CollectionStrategyRegistry>().Register<FailedReadBackStrategy>(CollectionProtocol.Simulator);
+        var control = context.Scope.ServiceProvider.GetRequiredService<DataPointControlService>();
+
+        await Assert.ThrowsAsync<UnknownControlOutcomeException>(() =>
+            control.ControlAsync(point.DeviceId, point.Id, 123, commandId: "missing-raw-1"));
+        await Assert.ThrowsAsync<UnknownControlOutcomeException>(() =>
+            control.ControlAsync(point.DeviceId, point.Id, 123, commandId: "missing-raw-1"));
+
+        Assert.Equal(1, strategy.WriteAttempts);
+    }
+
+    [Fact]
+    public async Task EngineeringModeUsesExactReverseScalingAndValidatesBusinessRange()
+    {
+        await using var context = await GatewayTestContext.CreateAsync();
+        var point = await context.AddPointAsync();
+        point.Scale = 0.01;
+        point.ControlMin = "0";
+        point.ControlMax = "20";
+        await context.Db.SaveChangesAsync();
+        var control = context.Scope.ServiceProvider.GetRequiredService<DataPointControlService>();
+
+        var result = await control.ControlAsync(point.DeviceId, point.Id, "15.0", valueMode: ControlValueMode.Engineering);
+
+        Assert.Equal((short)1500, result);
+        Assert.Equal((short)15, await control.ControlAsync(point.DeviceId, point.Id, "15", valueMode: ControlValueMode.Raw));
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            control.ControlAsync(point.DeviceId, point.Id, "21", valueMode: ControlValueMode.Engineering));
+    }
+
+    [Fact]
+    public async Task LegacyControllablePointWithoutConfirmedPolicyIsRejectedBeforeWrite()
+    {
+        var strategy = new FailedReadBackStrategy { ConfirmWrite = true };
+        await using var context = await GatewayTestContext.CreateAsync(services => services.AddSingleton(strategy));
+        var point = await context.AddPointAsync();
+        point.ControlPolicyConfirmed = false;
+        await context.Db.SaveChangesAsync();
+        context.Services.GetRequiredService<CollectionStrategyRegistry>().Register<FailedReadBackStrategy>(CollectionProtocol.Simulator);
+        var control = context.Scope.ServiceProvider.GetRequiredService<DataPointControlService>();
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => control.ControlAsync(point.DeviceId, point.Id, 123));
+
+        Assert.Equal(0, strategy.ConnectCount);
+        Assert.Equal(0, strategy.WriteAttempts);
+    }
+
+    [Fact]
+    public void UInt64JsonNumberRemainsExactThroughRawNormalization()
+    {
+        var point = new DataPoint
+        {
+            DataType = DataValueType.UInt64,
+            RegisterLength = 4,
+            Scale = 1,
+            ControlMin = "0",
+            ControlMax = "18446744073709551615",
+            ControlPolicyConfirmed = true,
+            IsControllable = true
+        };
+        using var json = System.Text.Json.JsonDocument.Parse("18446744073709551615");
+
+        var value = ControlValueNormalizer.Normalize(point, json.RootElement);
+
+        Assert.Equal(ulong.MaxValue, Assert.IsType<ulong>(value));
+        Assert.Equal("18446744073709551615", ControlPolicyValidator.ToEngineeringValue(point, value).ToString(System.Globalization.CultureInfo.InvariantCulture));
+    }
+
+    [Fact]
     public async Task ReusingCommandIdForDifferentValue_IsRejectedWithoutAnotherWrite()
     {
         var strategy = new FailedReadBackStrategy { ConfirmWrite = true };
@@ -221,6 +318,8 @@ public class DataPointControlTests
         public bool ThrowOnRead { get; init; }
         public bool ThrowOnWrite { get; init; }
         public bool Uncertain { get; init; }
+        public bool GoodReadBackWithoutRaw { get; init; }
+        public object? ReadBackValue { get; init; }
         public Action? OnConnect { get; set; }
         public bool Written { get; private set; }
         public int ConnectCount { get; private set; }
@@ -253,7 +352,18 @@ public class DataPointControlTests
             if (ThrowOnRead) throw new IOException("Read failed");
             if (ConfirmWrite && Written)
             {
-                await callback(new CollectedData { Value = _writtenValue, RawValue = _writtenValue, Quality = DataQuality.Good });
+                var actual = ReadBackValue ?? _writtenValue;
+                await callback(new CollectedData
+                {
+                    Value = actual,
+                    RawValue = GoodReadBackWithoutRaw ? null : actual,
+                    Quality = DataQuality.Good
+                });
+                return;
+            }
+            if (GoodReadBackWithoutRaw && Written)
+            {
+                await callback(new CollectedData { Value = _writtenValue, Quality = DataQuality.Good });
                 return;
             }
             await callback(new CollectedData { Value = Uncertain ? 12 : null, Quality = Uncertain ? DataQuality.Uncertain : DataQuality.Bad });

@@ -118,6 +118,18 @@
           <el-table-column label="允许控制" width="95" align="center">
             <template #default="{ row }"><el-switch v-if="editing" v-model="row.isControllable" size="small" /><span v-else>{{ row.isControllable ? '是' : '否' }}</span></template>
           </el-table-column>
+          <el-table-column label="工程下限" width="125">
+            <template #default="{ row }"><el-input v-if="editing" v-model="row.controlMin" @input="row.controlPolicyConfirmed = false" /><span v-else class="mono">{{ row.controlMin ?? '-' }}</span></template>
+          </el-table-column>
+          <el-table-column label="工程上限" width="125">
+            <template #default="{ row }"><el-input v-if="editing" v-model="row.controlMax" @input="row.controlPolicyConfirmed = false" /><span v-else class="mono">{{ row.controlMax ?? '-' }}</span></template>
+          </el-table-column>
+          <el-table-column label="回读容差" width="125">
+            <template #default="{ row }"><el-input v-if="editing" v-model="row.controlTolerance" @input="row.controlPolicyConfirmed = false" /><span v-else class="mono">{{ row.controlTolerance ?? '-' }}</span></template>
+          </el-table-column>
+          <el-table-column label="策略已确认" width="120" align="center">
+            <template #default="{ row }"><el-switch v-if="editing" v-model="row.controlPolicyConfirmed" size="small" /><span v-else>{{ row.controlPolicyConfirmed ? '是' : '否' }}</span></template>
+          </el-table-column>
           </AppTable>
         </div>
       </el-form>

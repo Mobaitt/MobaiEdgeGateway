@@ -3,6 +3,7 @@ using EdgeGateway.Domain.DataPoints;
 using EdgeGateway.Domain.Modbus;
 using System.ComponentModel.DataAnnotations;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 
 namespace EdgeGateway.WebApi.Contracts.DataPoints;
 /// <summary>
@@ -31,6 +32,12 @@ public class ControlDataPointRequest
 
     [Required(ErrorMessage = "Target value is required")]
     public JsonElement Value { get; set; }
+
+    /// <summary>控制目标语义；省略时保持旧客户端的 Raw 原始协议值语义。</summary>
+    public EdgeGateway.Application.DataPoints.ControlValueMode? ValueMode { get; set; }
+
+    /// <summary>客户端给本次命令设定的 UTC 截止时间；重放沿用首次登记的截止时间。</summary>
+    public DateTimeOffset? ExpiresAt { get; set; }
 }
 /// <summary>
 /// 定义点位配置、实时值、诊断与控制操作的请求数据契约，承载业务所需输入并作为接口校验边界。
@@ -85,6 +92,12 @@ public class CreateDataPointRequest
     public byte RegisterLength { get; set; } = 1;
     public bool IsEnabled { get; set; } = true;
     public bool IsControllable { get; set; }
+
+    /// <summary>管理员明确确认的控制业务范围策略。</summary>
+    public bool ControlPolicyConfirmed { get; set; }
+    [MaxLength(64)] public string? ControlMin { get; set; }
+    [MaxLength(64)] public string? ControlMax { get; set; }
+    [MaxLength(64)] public string? ControlTolerance { get; set; }
 }
 /// <summary>
 /// 定义点位配置、实时值、诊断与控制操作的请求数据契约，承载业务所需输入并作为接口校验边界。
@@ -102,6 +115,10 @@ public class ImportDataPointsRequest
 
 public class UpdateDataPointRequest
 {
+    private string? _controlMin;
+    private string? _controlMax;
+    private string? _controlTolerance;
+
     public double? Scale { get; set; }
     public double? Offset { get; set; }
 
@@ -126,4 +143,17 @@ public class UpdateDataPointRequest
     public byte? RegisterLength { get; set; }
     public bool? IsEnabled { get; set; }
     public bool? IsControllable { get; set; }
+
+    /// <summary>更新控制范围时可显式置空；策略确认状态与范围共同提交。</summary>
+    public bool? ControlPolicyConfirmed { get; set; }
+    /// <summary>Setter 记录字段是否提交，使显式 null 与字段缺失保持不同更新语义。</summary>
+    [JsonIgnore] public bool HasControlMin { get; private set; }
+    [JsonIgnore] public bool HasControlMax { get; private set; }
+    [JsonIgnore] public bool HasControlTolerance { get; private set; }
+    [MaxLength(64), JsonPropertyName("controlMin")]
+    public string? ControlMin { get => _controlMin; set { HasControlMin = true; _controlMin = value; } }
+    [MaxLength(64), JsonPropertyName("controlMax")]
+    public string? ControlMax { get => _controlMax; set { HasControlMax = true; _controlMax = value; } }
+    [MaxLength(64), JsonPropertyName("controlTolerance")]
+    public string? ControlTolerance { get => _controlTolerance; set { HasControlTolerance = true; _controlTolerance = value; } }
 }

@@ -50,7 +50,20 @@ internal sealed class GatewayTestContext : IAsyncDisposable
     public async Task<DataPoint> AddPointAsync()
     {
         var device = new Device { Code = "test-device", Name = "Test", Protocol = CollectionProtocol.Simulator, IsEnabled = true };
-        var point = new DataPoint { Device = device, Name = "Value", Tag = "test.value", DataType = DataValueType.Int16, IsEnabled = true, IsControllable = true };
+        var point = new DataPoint
+        {
+            Device = device,
+            Name = "Value",
+            Tag = "test.value",
+            DataType = DataValueType.Int16,
+            IsEnabled = true,
+            IsControllable = true,
+            ControlPolicyConfirmed = true,
+            ControlPolicyVersion = 1,
+            ControlMin = "-32768",
+            ControlMax = "32767",
+            ControlTolerance = "0"
+        };
         Db.DataPoints.Add(point);
         await Db.SaveChangesAsync();
         return point;

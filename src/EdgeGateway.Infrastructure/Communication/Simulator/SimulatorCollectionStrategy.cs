@@ -99,6 +99,7 @@ public class SimulatorCollectionStrategy : ICollectionStrategy, IPollingReader
                 DeviceId = device.Id,
                 DeviceName = device.Code,
                 Value = value,
+                RawValue = value,
                 Unit = dp.Unit,
                 Quality = quality,
                 Timestamp = DateTime.UtcNow

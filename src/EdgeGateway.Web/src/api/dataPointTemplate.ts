@@ -27,6 +27,11 @@ export interface DataPointTemplatePoint {
   registerLength: number
   isEnabled: boolean
   isControllable: boolean
+  controlPolicyConfirmed?: boolean
+  controlPolicyVersion?: number
+  controlMin?: string | null
+  controlMax?: string | null
+  controlTolerance?: string | null
 }
 
 /** 定义点位模板所需的 DataPointTemplateDetail 数据结构，保持表单字段与后端接口契约一致。 */

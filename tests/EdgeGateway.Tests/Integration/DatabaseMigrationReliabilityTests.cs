@@ -15,6 +15,71 @@ namespace EdgeGateway.Tests.Integration;
 public sealed class DatabaseMigrationReliabilityTests
 {
     [Fact]
+    public async Task LegacyControllablePointPolicyColumns_AreAddedIdempotentlyAndRemainUnconfirmed()
+    {
+        var directory = CreateTemporaryDirectory();
+        var databasePath = Path.Combine(directory, "gateway.db");
+        try
+        {
+            await using var services = CreateServices(databasePath);
+            int pointId;
+            await using (var scope = services.CreateAsyncScope())
+            {
+                var db = scope.ServiceProvider.GetRequiredService<GatewayDbContext>();
+                await db.Database.EnsureCreatedAsync();
+                var device = new Device
+                {
+                    Code = "legacy-policy-device",
+                    Name = "旧版控制策略设备",
+                    Protocol = CollectionProtocol.Simulator,
+                    IsEnabled = true
+                };
+                var point = new DataPoint
+                {
+                    Device = device,
+                    Name = "旧版可控点位",
+                    Tag = "legacy.controlled.point",
+                    Address = "1",
+                    DataType = DataValueType.Int16,
+                    RegisterLength = 1,
+                    IsEnabled = true,
+                    IsControllable = true
+                };
+                db.DataPoints.Add(point);
+                await db.SaveChangesAsync();
+                pointId = point.Id;
+
+                // 用已有实体表删去本轮新增列，模拟真实旧版 SQLite 数据库并保留点位业务数据。
+                await db.Database.ExecuteSqlRawAsync("ALTER TABLE \"DataPoints\" DROP COLUMN \"ControlPolicyConfirmed\"");
+                await db.Database.ExecuteSqlRawAsync("ALTER TABLE \"DataPoints\" DROP COLUMN \"ControlPolicyVersion\"");
+                await db.Database.ExecuteSqlRawAsync("ALTER TABLE \"DataPoints\" DROP COLUMN \"ControlMin\"");
+                await db.Database.ExecuteSqlRawAsync("ALTER TABLE \"DataPoints\" DROP COLUMN \"ControlMax\"");
+                await db.Database.ExecuteSqlRawAsync("ALTER TABLE \"DataPoints\" DROP COLUMN \"ControlTolerance\"");
+            }
+
+            SqliteConnection.ClearAllPools();
+            await services.InitializeDatabaseAsync();
+            await services.InitializeDatabaseAsync();
+
+            await using var verifyScope = services.CreateAsyncScope();
+            var migrated = await verifyScope.ServiceProvider.GetRequiredService<GatewayDbContext>()
+                .DataPoints.AsNoTracking().SingleAsync(point => point.Id == pointId);
+            Assert.True(migrated.IsControllable);
+            Assert.False(migrated.ControlPolicyConfirmed);
+            Assert.Equal(0, migrated.ControlPolicyVersion);
+            Assert.Null(migrated.ControlMin);
+            Assert.Null(migrated.ControlMax);
+            Assert.Null(migrated.ControlTolerance);
+            Assert.Single(Directory.GetFiles(directory, "gateway.db.before-migration-*.bak"));
+        }
+        finally
+        {
+            SqliteConnection.ClearAllPools();
+            Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    [Fact]
     public async Task LegacyRtuConfiguration_PreservesDevicePointAndSlaveIdentity()
     {
         await using var context = await GatewayTestContext.CreateAsync();

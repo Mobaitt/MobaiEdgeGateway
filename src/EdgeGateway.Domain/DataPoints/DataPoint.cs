@@ -51,6 +51,21 @@ public class DataPoint
 
     public bool IsControllable { get; set; }
 
+    /// <summary>管理员确认的业务控制策略；历史点位迁移后默认为未确认，控制入口据此拒绝下发。</summary>
+    public bool ControlPolicyConfirmed { get; set; }
+
+    /// <summary>控制策略版本；策略内容改变时递增，供审计与排队控制许可识别配置变化。</summary>
+    public int ControlPolicyVersion { get; set; }
+
+    /// <summary>允许写入的工程值下限，以文本保存以避免数据库浮点格式损失精度。</summary>
+    public string? ControlMin { get; set; }
+
+    /// <summary>允许写入的工程值上限，以文本保存以避免数据库浮点格式损失精度。</summary>
+    public string? ControlMax { get; set; }
+
+    /// <summary>回读确认的工程值绝对容差；空值表示数值点位按零容差比较。</summary>
+    public string? ControlTolerance { get; set; }
+
     /// <summary>创建时间</summary>
     public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
 

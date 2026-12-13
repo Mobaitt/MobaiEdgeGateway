@@ -38,6 +38,11 @@ export interface DataPoint {
   registerLength: number
   isEnabled: boolean
   isControllable?: boolean
+  controlPolicyConfirmed?: boolean
+  controlPolicyVersion?: number
+  controlMin?: string | null
+  controlMax?: string | null
+  controlTolerance?: string | null
   createdAt: string
 }
 
@@ -89,6 +94,10 @@ export interface CreateDataPointRequest {
   registerLength?: number
   isEnabled?: boolean
   isControllable?: boolean
+  controlPolicyConfirmed?: boolean
+  controlMin?: string | null
+  controlMax?: string | null
+  controlTolerance?: string | null
 }
 
 /**
@@ -108,4 +117,8 @@ export interface UpdateDataPointRequest {
   registerLength?: number
   isEnabled: boolean
   isControllable?: boolean
+  controlPolicyConfirmed?: boolean
+  controlMin?: string | null
+  controlMax?: string | null
+  controlTolerance?: string | null
 }

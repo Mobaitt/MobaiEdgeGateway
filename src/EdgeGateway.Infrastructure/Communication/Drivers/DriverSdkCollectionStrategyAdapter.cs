@@ -139,7 +139,8 @@ internal class DriverSdkCollectionStrategyAdapter : ICollectionStrategy
                 DeviceId = device.Id,
                 DeviceName = device.Code,
                 Value = value.Value,
-                RawValue = value.RawValue ?? value.Value,
+                // 驱动没有提供原始值时保留 null；控制回读不能把工程值冒充成协议原始值。
+                RawValue = value.RawValue,
                 RawRegisters = value.RawRegisters?.ToArray(),
                 ErrorMessage = value.ErrorMessage,
                 Unit = point.Unit,
@@ -292,7 +293,8 @@ internal sealed class DriverSdkSubscriptionCollectionStrategyAdapter(DriverDefin
                     DeviceId = device.Id,
                     DeviceName = device.Code,
                     Value = update.Value,
-                    RawValue = update.RawValue ?? update.Value,
+                    // 推送驱动未上报原始值时保留 null，由控制确认流程按 Unknown 安全处理。
+                    RawValue = update.RawValue,
                     RawRegisters = update.RawRegisters?.ToArray(),
                     ErrorMessage = update.ErrorMessage,
                     Unit = point.Unit,

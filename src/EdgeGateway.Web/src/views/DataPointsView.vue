@@ -152,6 +152,7 @@ import { getDataValueTypes } from '@/api/enums'
 import { modbusDataTypes, modbusByteOrders, isModbusBitTable } from '@/utils/modbusFormat'
 import { CollectionProtocol, formatDateTime } from '@/api/constants'
 import type { DataPointItem, DataPointTemplateItem, RealtimeDataItem } from '@/types'
+import {controlCommandIdentity, reuseOrCreateControlCommand} from '@/utils/controlCommand'
 import { applyDataPointTemplate, createDataPointTemplateFromDevice, getDataPointTemplates } from '@/api/dataPointTemplate'
 import DataPointDialog from '@/dialogs/dataPoint/DataPointDialog.vue'
 import DataPointDiagnosticDialog from '@/dialogs/dataPoint/DataPointDiagnosticDialog.vue'
@@ -209,7 +210,7 @@ const openDiagnostic = (point: DataPointItem) => { diagnosticPoint.value = point
 const controlDialogVisible = ref(false)
 const controllingDataPoint = ref<DataPointItem | null>(null)
 const controlSubmitting = ref(false)
-const pendingControlCommand = ref<{ identity: string; commandId: string } | null>(null)
+const pendingControlCommand = ref<{ identity: string; commandId: string; expiresAt: string } | null>(null)
 const templates = ref<DataPointTemplateItem[]>([])
 const selectedTemplateId = ref<number | null>(null)
 const csvInput = ref<HTMLInputElement | null>(null)
@@ -532,12 +533,13 @@ const handleSubmit = async (data: DataPointForm) => {
   }
 }
 
-const handleControlSubmit = async (value: unknown) => {
+const handleControlSubmit = async (request: { value: unknown; valueMode: 'Raw' | 'Engineering' }) => {
   if (!controllingDataPoint.value) return
+  const { value, valueMode } = request
 
   try {
     await ElMessageBox.confirm(
-      '确认向点位 "' + controllingDataPoint.value.tag + '" 发送指令值 "' + String(value) + '" 吗？',
+      `确认向点位「${controllingDataPoint.value.name}」发送 ${valueMode} 指令值「${String(value)}」吗？`,
       '确认发送指令',
       {
         type: 'warning',
@@ -550,13 +552,12 @@ const handleControlSubmit = async (value: unknown) => {
   }
 
   controlSubmitting.value = true
-  const identity = JSON.stringify([controllingDataPoint.value.tag, value])
-  const commandId = pendingControlCommand.value?.identity === identity
-    ? pendingControlCommand.value.commandId
-    : (globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(16).slice(2)}`)
-  pendingControlCommand.value = { identity, commandId }
+  const identity = controlCommandIdentity(controllingDataPoint.value.tag, valueMode, value)
+  const command = reuseOrCreateControlCommand(identity, pendingControlCommand.value)
+  const {commandId, expiresAt} = command
+  pendingControlCommand.value = command
   try {
-    const res = await controlDataPoint(controllingDataPoint.value.tag, value, commandId)
+    const res = await controlDataPoint(controllingDataPoint.value.tag, value, commandId, valueMode, expiresAt)
     const latest = (res as { data?: RealtimeDataItem }).data
 
     if (latest?.tag) {
@@ -575,8 +576,12 @@ const handleControlSubmit = async (value: unknown) => {
   } catch (error: any) {
     const errorCode = error.response?.data?.errorCode
     const responseStatus = Number(error.response?.status ?? 0)
-    if (errorCode === 'CONTROL_OUTCOME_UNKNOWN' || !error.response || responseStatus >= 500) {
-      ElMessage.error('设备是否执行暂时无法确认。请先查看设备当前值；再次提交相同目标时会复用原命令编号，不会重复下发。')
+    if (errorCode === 'CONTROL_VALUE_MISMATCH') {
+      const evidence = error.response?.data?.errorDetails
+      const actual = evidence?.actualRawValue !== undefined ? `；设备回读 ${String(evidence.actualRawValue)}` : ''
+      ElMessage.warning(`设备回读与目标不一致${actual}，请读取当前值并人工核对。`)
+    } else if (errorCode === 'CONTROL_OUTCOME_UNKNOWN' || !error.response || responseStatus >= 500) {
+      ElMessage.error('设备是否执行暂时无法确认。请读取设备当前值；本页面不会自动重发该命令。')
     } else {
       pendingControlCommand.value = null
       ElMessage.error(error.message || '指令发送失败')
@@ -628,6 +633,7 @@ const handleDialogClose = () => {
 
 const handleControlClose = () => {
   controllingDataPoint.value = null
+  pendingControlCommand.value = null
 }
 
 onMounted(() => {

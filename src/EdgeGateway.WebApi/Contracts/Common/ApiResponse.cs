@@ -14,6 +14,8 @@ public class ApiResponse<T>
     public string Message { get; set; } = string.Empty;
     public string? ErrorCode { get; set; }
     public string? TraceId { get; set; }
+    /// <summary>业务失败时携带可核对的现场证据；常规错误不包含额外数据。</summary>
+    public object? ErrorDetails { get; set; }
 
     /// <summary>响应数据（失败时为 null）</summary>
     public T? Data { get; set; }

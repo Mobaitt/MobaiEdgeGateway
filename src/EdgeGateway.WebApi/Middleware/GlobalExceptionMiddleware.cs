@@ -78,6 +78,16 @@ public class GlobalExceptionMiddleware
         var response = ApiResponse.Fail(message);
         response.ErrorCode = code;
         response.TraceId = context.TraceIdentifier;
+        if (ex is ControlValueMismatchException mismatch)
+            response.ErrorDetails = new
+            {
+                outcome = "Mismatch",
+                targetRawValue = mismatch.TargetRawValue,
+                actualRawValue = mismatch.ActualRawValue,
+                actualEngineeringValue = mismatch.ActualEngineeringValue,
+                unit = mismatch.Unit,
+                readBackAt = mismatch.ReadBackAt
+            };
         var json     = JsonSerializer.Serialize(response, new JsonSerializerOptions
         {
             PropertyNamingPolicy = JsonNamingPolicy.CamelCase

@@ -157,6 +157,11 @@ public class GatewayDbContext : DbContext
 
             entity.Property(e => e.Scale).HasDefaultValue(1d).HasSentinel(1d);
             entity.Property(e => e.Offset).HasDefaultValue(0d);
+            entity.Property(e => e.ControlPolicyConfirmed).HasDefaultValue(false);
+            entity.Property(e => e.ControlPolicyVersion).HasDefaultValue(0);
+            entity.Property(e => e.ControlMin).HasColumnType("TEXT");
+            entity.Property(e => e.ControlMax).HasColumnType("TEXT");
+            entity.Property(e => e.ControlTolerance).HasColumnType("TEXT");
 
             // Tag 全局唯一
             entity.HasIndex(e => e.Tag).IsUnique();

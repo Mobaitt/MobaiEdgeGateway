@@ -204,7 +204,12 @@ public class DataPointTemplateService
             Scale = point.Scale,
             Offset = point.Offset,
             IsEnabled = point.IsEnabled,
-            IsControllable = point.IsControllable
+            IsControllable = point.IsControllable,
+            ControlPolicyConfirmed = point.ControlPolicyConfirmed,
+            ControlPolicyVersion = point.ControlPolicyVersion,
+            ControlMin = point.ControlMin,
+            ControlMax = point.ControlMax,
+            ControlTolerance = point.ControlTolerance
         };
     }
 
@@ -223,6 +228,11 @@ public class DataPointTemplateService
         point.Offset = item.Offset;
         point.IsEnabled = item.IsEnabled;
         point.IsControllable = item.IsControllable;
+        point.ControlPolicyConfirmed = item.ControlPolicyConfirmed;
+        point.ControlPolicyVersion = item.ControlPolicyVersion;
+        point.ControlMin = item.ControlMin;
+        point.ControlMax = item.ControlMax;
+        point.ControlTolerance = item.ControlTolerance;
     }
 
     private static void ValidateTemplateItem(DataPointTemplateItem item, CollectionProtocol protocol)
@@ -237,10 +247,18 @@ public class DataPointTemplateService
             ApplyItem(point, item, item.TagSuffix);
             var error = ModbusPointConfiguration.Normalize(point);
             if (error != null) throw new InvalidOperationException(error);
+            if (point.IsControllable && point.ControlPolicyConfirmed)
+                ControlPolicyValidator.ValidateConfiguration(point);
             item.Address = point.Address;
             item.DataType = point.DataType;
             item.RegisterLength = point.RegisterLength;
             item.ModbusByteOrder = point.ModbusByteOrder;
+        }
+        else if (item.IsControllable && item.ControlPolicyConfirmed)
+        {
+            var point = new DataPoint();
+            ApplyItem(point, item, item.TagSuffix);
+            ControlPolicyValidator.ValidateConfiguration(point);
         }
     }
 }

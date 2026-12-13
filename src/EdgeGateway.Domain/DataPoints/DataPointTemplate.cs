@@ -33,4 +33,10 @@ public sealed class DataPointTemplateItem
     public byte RegisterLength { get; set; } = 1;
     public bool IsEnabled { get; set; } = true;
     public bool IsControllable { get; set; }
+    /// <summary>模板管理员确认的控制业务策略及其工程值边界。</summary>
+    public bool ControlPolicyConfirmed { get; set; }
+    public int ControlPolicyVersion { get; set; }
+    public string? ControlMin { get; set; }
+    public string? ControlMax { get; set; }
+    public string? ControlTolerance { get; set; }
 }

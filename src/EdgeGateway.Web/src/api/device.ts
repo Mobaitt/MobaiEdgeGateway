@@ -61,9 +61,14 @@ export const toggleDataPoint = (deviceId, dataPointId, isEnabled) =>
 export const getDeviceRealtimeData = (deviceId) =>
   request.get(`/devices/${deviceId}/datapoints/realtime`)
 
-/** 对具备控制权限的点位提交目标值；是否允许写入由后端结合设备和点位状态判定。 */
-export const controlDataPoint = (tag, value, commandId) =>
-  request.post('/devices/datapoints/control', { tag, value, commandId })
+/** 提交包含稳定幂等号、值语义和绝对截止时间的单次物理控制命令。 */
+export const controlDataPoint = (
+  tag: string,
+  value: unknown,
+  commandId: string,
+  valueMode: 'Raw' | 'Engineering',
+  expiresAt: string
+) => request.post('/devices/datapoints/control', { tag, value, commandId, valueMode, expiresAt })
 
 
 /** 描述点位单次 Modbus 读取诊断结果，包含原始寄存器、解析值、质量和耗时。 */

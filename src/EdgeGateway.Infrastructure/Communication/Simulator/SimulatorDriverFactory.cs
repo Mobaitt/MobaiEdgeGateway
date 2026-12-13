@@ -69,7 +69,9 @@ internal sealed class SimulatorDriverSession(int deviceId, SimulatorValueStore v
             }
 
             results.Add(new DriverPointValue(point.Id, value, quality, DateTimeOffset.UtcNow,
-                quality == DriverDataQuality.Bad ? "模拟采集质量异常" : null));
+                quality == DriverDataQuality.Bad ? "模拟采集质量异常" : null,
+                // 模拟器返回的 Value 就是协议原始值，显式提供给控制回读核验。
+                RawValue: value));
         }
 
         return Task.FromResult(new DriverReadResult(
