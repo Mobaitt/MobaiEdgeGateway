@@ -67,6 +67,9 @@ public class CreateChannelRequest
     /// <summary>HTTP 模式 (client/server)</summary>
     public string? HttpMode { get; set; } = "client";
 
+    /// <summary>允许匿名读取 HTTP 服务端数据；更新时省略则沿用该服务端通道的设置。</summary>
+    public bool? HttpAllowAnonymous { get; set; }
+
     // WebSocket 配置
     /// <summary>WebSocket 订阅主题</summary>
     public string? WsSubscribeTopic { get; set; }

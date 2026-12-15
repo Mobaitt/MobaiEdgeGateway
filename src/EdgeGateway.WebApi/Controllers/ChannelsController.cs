@@ -77,6 +77,8 @@ public class ChannelsController : ControllerBase
             HttpToken = string.IsNullOrWhiteSpace(req.HttpToken) ? null : req.HttpToken,
             HttpTimeout = req.HttpTimeout,
             HttpMode = req.HttpMode,
+            HttpAllowAnonymous = req.Protocol == SendProtocol.Http && req.HttpMode == "server" &&
+                                 req.HttpAllowAnonymous == true,
             // WebSocket 配置
             WsSubscribeTopic = req.WsSubscribeTopic,
             WsHeartbeatInterval = req.WsHeartbeatInterval,
@@ -212,6 +214,8 @@ public class ChannelsController : ControllerBase
             : string.IsNullOrWhiteSpace(req.HttpToken) ? target.HttpToken : req.HttpToken;
         target.HttpTimeout = req.HttpTimeout;
         target.HttpMode = req.HttpMode;
+        target.HttpAllowAnonymous = req.Protocol == SendProtocol.Http && req.HttpMode == "server" &&
+                                    (req.HttpAllowAnonymous ?? target.HttpAllowAnonymous);
         // WebSocket 配置
         target.WsSubscribeTopic = req.WsSubscribeTopic;
         target.WsHeartbeatInterval = req.WsHeartbeatInterval;
@@ -306,6 +310,7 @@ public class ChannelsController : ControllerBase
         HasHttpToken = !string.IsNullOrEmpty(c.HttpToken),
         HttpTimeout = c.HttpTimeout,
         HttpMode = c.HttpMode,
+        HttpAllowAnonymous = c.HttpAllowAnonymous,
         // WebSocket 配置
         WsSubscribeTopic = c.WsSubscribeTopic,
         WsHeartbeatInterval = c.WsHeartbeatInterval,

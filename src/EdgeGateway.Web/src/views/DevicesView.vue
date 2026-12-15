@@ -37,6 +37,7 @@
             <div class="pulse-dot" :class="getStatusClass(device)" />
             <span class="status-text">{{ getStatusText(device) }}</span>
           </div>
+          <span v-if="device.lastError" class="runtime-error">{{ device.lastError }}</span>
           <el-switch
             :model-value="device.isEnabled"
             size="small"
@@ -73,10 +74,6 @@
           <div v-if="device.lastReadAt" class="device-runtime">
             <span class="runtime-label">最后读取</span>
             <span class="runtime-value">{{ formatDateTime(device.lastReadAt) }}</span>
-          </div>
-          <div v-if="device.lastError" class="device-runtime runtime-error" :title="device.lastError">
-            <span class="runtime-label">异常信息</span>
-            <span class="runtime-value">{{ device.lastError }}</span>
           </div>
           <div v-if="device.description" class="card-description">{{ device.description }}</div>
         </div>
@@ -457,8 +454,24 @@ onUnmounted(() => {
   word-break: break-all;
 }
 
-.runtime-error .runtime-value {
+.card-head {
+  gap: 8px;
+}
+
+.card-head > .status-indicator,
+.card-head > .el-switch {
+  flex: none;
+}
+
+.runtime-error {
+  flex: 1 1 0;
+  min-width: 0;
+  overflow: hidden;
   color: #ef6b73;
+  font-size: 12px;
+  line-height: 1.5;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 

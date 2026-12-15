@@ -27,6 +27,7 @@ internal static class ChannelSnapshot
             HttpToken = source.HttpToken,
             HttpTimeout = source.HttpTimeout,
             HttpMode = source.HttpMode,
+            HttpAllowAnonymous = source.HttpAllowAnonymous,
             WsSubscribeTopic = source.WsSubscribeTopic,
             WsHeartbeatInterval = source.WsHeartbeatInterval,
             FileFormat = source.FileFormat,

@@ -6,9 +6,14 @@ using EdgeGateway.Application.Sending.Models;
 using EdgeGateway.Domain.Channels;
 using EdgeGateway.Infrastructure.Communication;
 using EdgeGateway.Infrastructure.Communication.Http;
+using EdgeGateway.WebApi.Contracts.Channels;
+using EdgeGateway.WebApi.Controllers;
 using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using Xunit;
+using ChannelApiResponse = EdgeGateway.WebApi.Contracts.Common.ApiResponse<EdgeGateway.WebApi.Contracts.Channels.ChannelResponse>;
 
 namespace EdgeGateway.Tests;
 /// <summary>
@@ -65,12 +70,76 @@ public class ChannelLifecycleTests
         }
         // 客户端模式不实际请求外部地址；其他场景继续发送，确认旧缓存不会复活。
         if (action != "client") await context.Sender.DispatchAsync([data]);
-        context.Services.GetRequiredService<HttpListenerService>().UpdateData("/api/http-data/original", "late data");
+        context.Services.GetRequiredService<HttpListenerService>().UpdateData("/api/http-data/original", new object(), "late data");
         var oldResponse = await ReadEndpointAsync(context, "/api/http-data/original");
         Assert.Equal(404, oldResponse.Status);
         Assert.Equal("Not Found", oldResponse.Body);
         if (action == "rename")
             Assert.Equal(200, (await WaitForEndpointStatusAsync(context, "/api/http-data/new-path", 200)).Status);
+    }
+
+    [Fact]
+    public async Task UpdatingHttpAccessPolicy_ChangesOnlyTheConfiguredEndpoint()
+    {
+        await using var context = await GatewayTestContext.CreateAsync();
+        var (channel, data) = await AddChannelAsync(context, SendProtocol.Http);
+        const string path = "/api/http-data/original";
+        const string otherPath = "/api/http-data/other";
+        var listener = context.Services.GetRequiredService<HttpListenerService>();
+        var otherOwner = new object();
+        listener.RegisterEndpoint(otherPath, otherOwner, allowAnonymous: false);
+        listener.UpdateData(otherPath, otherOwner, "other data");
+        var controller = new ChannelsController(
+            context.Management, context.Sender, context.Services.GetRequiredService<ILogger<ChannelsController>>());
+        var request = new CreateChannelRequest
+        {
+            Name = channel.Name,
+            Code = channel.Code,
+            Protocol = SendProtocol.Http,
+            Endpoint = channel.Endpoint,
+            HttpMode = "server",
+            IsEnabled = true
+        };
+
+        await context.Sender.InitializeChannelsAsync();
+        await context.Sender.DispatchAsync([data]);
+        await WaitForEndpointStatusAsync(context, path, 200);
+        Assert.Equal(401, (await ReadEndpointAsync(context, path, hasValidKey: false)).Status);
+
+        request.HttpAllowAnonymous = true;
+        var result = Assert.IsType<OkObjectResult>(await controller.Update(channel.Id, request));
+        Assert.True(Assert.IsType<ChannelApiResponse>(result.Value).Data!.HttpAllowAnonymous);
+        await context.Sender.DispatchAsync([data]);
+        await WaitForEndpointStatusAsync(context, path, 200);
+        Assert.Equal(200, (await ReadEndpointAsync(context, path, hasValidKey: false)).Status);
+        Assert.Equal(401, (await ReadEndpointAsync(context, path, hasValidKey: false, method: "POST")).Status);
+        Assert.Equal(401, (await ReadEndpointAsync(context, otherPath, hasValidKey: false)).Status);
+
+        request.HttpAllowAnonymous = false;
+        result = Assert.IsType<OkObjectResult>(await controller.Update(channel.Id, request));
+        Assert.False(Assert.IsType<ChannelApiResponse>(result.Value).Data!.HttpAllowAnonymous);
+        await context.Sender.DispatchAsync([data]);
+        await WaitForEndpointStatusAsync(context, path, 200);
+        Assert.Equal(401, (await ReadEndpointAsync(context, path, hasValidKey: false)).Status);
+    }
+
+    [Fact]
+    public async Task DuplicateHttpEndpoint_CannotChangeAccessPolicyOrReplaceCachedData()
+    {
+        await using var context = await GatewayTestContext.CreateAsync();
+        var listener = context.Services.GetRequiredService<HttpListenerService>();
+        const string path = "/api/http-data/test";
+        var owner = new object();
+        var duplicate = new object();
+        listener.RegisterEndpoint(path, owner, allowAnonymous: false);
+        listener.UpdateData(path, owner, "protected data");
+
+        Assert.Throws<InvalidOperationException>(() => listener.RegisterEndpoint(path, duplicate, allowAnonymous: true));
+        listener.UpdateData(path, duplicate, "other data");
+        await listener.StopAsync(path, duplicate);
+
+        Assert.Equal(401, (await ReadEndpointAsync(context, path, hasValidKey: false)).Status);
+        Assert.Equal((200, "protected data"), await ReadEndpointAsync(context, path));
     }
 
     [Fact]
@@ -220,14 +289,15 @@ public class ChannelLifecycleTests
         return (channel, new CollectedData { DataPointId = point.Id, Tag = point.Tag, Value = 42, Quality = DataQuality.Good });
     }
 
-    private static async Task<(int Status, string Body)> ReadEndpointAsync(GatewayTestContext context, string path)
+    private static async Task<(int Status, string Body)> ReadEndpointAsync(
+        GatewayTestContext context, string path, bool hasValidKey = true, string method = "GET")
     {
         var http = new DefaultHttpContext();
-        http.Request.Method = "GET";
+        http.Request.Method = method;
         http.Request.Path = path;
         using var stream = new MemoryStream();
         http.Response.Body = stream;
-        await context.Services.GetRequiredService<HttpListenerService>().HandleRequestAsync(http);
+        await context.Services.GetRequiredService<HttpListenerService>().HandleRequestAsync(http, () => hasValidKey);
         stream.Position = 0;
         using var reader = new StreamReader(stream);
         return (http.Response.StatusCode, await reader.ReadToEndAsync());

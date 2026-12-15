@@ -265,15 +265,15 @@ app.Use(async (context, next) =>
         path.StartsWithSegments("/api/gateway-management/updates", out var updatePath) &&
         updatePath.Value?.Trim('/').Split('/', StringSplitOptions.RemoveEmptyEntries) is { Length: 3 } updateSegments &&
         string.Equals(updateSegments[2], "status", StringComparison.Ordinal);
-    var isTokenAuthenticatedIngress = path.StartsWithSegments("/api/http-data") ||
-                                     path.StartsWithSegments("/api/gateway-management/heartbeats") ||
-                                     isGatewayUpdateReport;
+    var usesIndependentAccessPolicy = path.StartsWithSegments("/api/http-data") ||
+                                      path.StartsWithSegments("/api/gateway-management/heartbeats") ||
+                                      isGatewayUpdateReport;
     var isUnsafeMethod = !HttpMethods.IsGet(context.Request.Method) &&
                          !HttpMethods.IsHead(context.Request.Method) &&
                          !HttpMethods.IsOptions(context.Request.Method) &&
                          !HttpMethods.IsTrace(context.Request.Method);
 
-    if (isUnsafeMethod && path.StartsWithSegments("/api") && !isTokenAuthenticatedIngress)
+    if (isUnsafeMethod && path.StartsWithSegments("/api") && !usesIndependentAccessPolicy)
     {
         try
         {
@@ -307,19 +307,12 @@ app.UseWebSocketServer();
 // 拦截所有以 /api/http-data 开头的请求
 app.Use(async (context, next) =>
 {
-    // 这类请求不经过控制器，直接交给监听服务处理，便于实现设备主动上报模式。
-    // 检查是否是 HTTP 服务端模式的请求
     if (context.Request.Path.StartsWithSegments("/api/http-data"))
     {
-        var apiKey = context.Request.Headers["X-API-Key"].FirstOrDefault();
-        if (!context.RequestServices.GetRequiredService<HttpIngressApiKeyValidator>().IsValid(apiKey))
-        {
-            context.Response.StatusCode = StatusCodes.Status401Unauthorized;
-            return;
-        }
-
         var httpListenerService = context.RequestServices.GetRequiredService<HttpListenerService>();
-        await httpListenerService.HandleRequestAsync(context);
+        await httpListenerService.HandleRequestAsync(context, () =>
+            context.RequestServices.GetRequiredService<HttpIngressApiKeyValidator>()
+                .IsValid(context.Request.Headers["X-API-Key"].FirstOrDefault()));
         return;
     }
 

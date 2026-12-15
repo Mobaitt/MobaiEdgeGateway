@@ -1,4 +1,4 @@
-// 业务说明：接收设备通过 HTTP 主动上报的点位数据，按 API Key 和上报契约校验后交给采集处理链路。
+// 业务说明：根据 HTTP 服务端通道的访问配置，提供最新遥测快照。
 using System.Text.Json;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.Logging;
@@ -9,53 +9,68 @@ namespace EdgeGateway.Infrastructure.Communication.Http;
 public class HttpListenerService : IHttpListenerService, IDisposable
 {
     private readonly ILogger<HttpListenerService> _logger;
-    private readonly Dictionary<string, string?> _endpoints = new();
+    private readonly Dictionary<string, Endpoint> _endpoints = new(StringComparer.Ordinal);
     private readonly object _syncRoot = new();
     private bool _disposed;
 
     public HttpListenerService(ILogger<HttpListenerService> logger) => _logger = logger;
 
-    public void RegisterEndpoint(string path)
+    public void RegisterEndpoint(string path, object owner, bool allowAnonymous)
     {
         lock (_syncRoot)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
-            _endpoints.TryAdd(path, null);
+            if (_endpoints.TryGetValue(path, out var endpoint) && !ReferenceEquals(endpoint.Owner, owner))
+                throw new InvalidOperationException($"HTTP 服务端路径已被其他通道占用：{path}");
+
+            _endpoints[path] = new Endpoint(owner, allowAnonymous);
         }
         _logger.LogInformation("HTTP 服务端点已注册：{Path}", path);
     }
 
-    public void UpdateData(string path, string jsonData)
+    public void UpdateData(string path, object owner, string jsonData)
     {
         lock (_syncRoot)
         {
             // 注销后的迟到更新不能重新创建端点。
-            if (!_disposed && _endpoints.ContainsKey(path))
-                _endpoints[path] = jsonData;
+            if (_endpoints.TryGetValue(path, out var endpoint) && ReferenceEquals(endpoint.Owner, owner))
+                _endpoints[path] = endpoint with { JsonData = jsonData };
         }
     }
 
-    public Task StopAsync(string path)
+    public Task StopAsync(string path, object owner)
     {
-        lock (_syncRoot) { _endpoints.Remove(path); }
+        lock (_syncRoot)
+        {
+            if (!_endpoints.TryGetValue(path, out var endpoint) || !ReferenceEquals(endpoint.Owner, owner))
+                return Task.CompletedTask;
+            _endpoints.Remove(path);
+        }
         _logger.LogInformation("HTTP 服务端点已注销：{Path}", path);
         return Task.CompletedTask;
     }
 
-    public async Task HandleRequestAsync(HttpContext context)
+    public async Task HandleRequestAsync(HttpContext context, Func<bool> validateApiKey)
     {
         var path = context.Request.Path.Value ?? "/";
-        if (context.Request.Method != "GET")
+        Endpoint? endpoint;
+        lock (_syncRoot) { _endpoints.TryGetValue(path, out endpoint); }
+
+        var isGet = HttpMethods.IsGet(context.Request.Method);
+        if (!(isGet && endpoint is { AllowAnonymous: true }) && !validateApiKey())
+        {
+            context.Response.StatusCode = StatusCodes.Status401Unauthorized;
+            return;
+        }
+
+        if (!isGet)
         {
             context.Response.StatusCode = StatusCodes.Status405MethodNotAllowed;
             await context.Response.WriteAsync($"Method Not Allowed: {context.Request.Method}", context.RequestAborted);
             return;
         }
 
-        bool registered;
-        string? jsonData;
-        lock (_syncRoot) { registered = _endpoints.TryGetValue(path, out jsonData); }
-        if (!registered)
+        if (endpoint is null)
         {
             context.Response.StatusCode = StatusCodes.Status404NotFound;
             await context.Response.WriteAsync("Not Found", context.RequestAborted);
@@ -63,6 +78,8 @@ public class HttpListenerService : IHttpListenerService, IDisposable
         }
 
         context.Response.ContentType = "application/json";
+        context.Response.Headers.CacheControl = "no-store";
+        var jsonData = endpoint.JsonData;
         context.Response.StatusCode = jsonData == null ? StatusCodes.Status404NotFound : StatusCodes.Status200OK;
         await context.Response.WriteAsync(jsonData ?? JsonSerializer.Serialize(new
         {
@@ -78,4 +95,6 @@ public class HttpListenerService : IHttpListenerService, IDisposable
             _endpoints.Clear();
         }
     }
+
+    private sealed record Endpoint(object Owner, bool AllowAnonymous, string? JsonData = null);
 }

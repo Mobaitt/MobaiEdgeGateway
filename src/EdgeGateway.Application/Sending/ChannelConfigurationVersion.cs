@@ -57,6 +57,9 @@ public static class ChannelConfigurationVersion
         };
 
         var bytes = JsonSerializer.SerializeToUtf8Bytes(configuration);
+        // 默认配置使用原指纹，避免已有可靠队列消息在升级后失效。
+        if (channel.Protocol == SendProtocol.Http && channel.HttpMode == "server" && channel.HttpAllowAnonymous)
+            bytes = [.. bytes, 1];
         return Convert.ToHexString(SHA256.HashData(bytes));
     }
 }

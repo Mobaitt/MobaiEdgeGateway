@@ -32,6 +32,7 @@ public class HttpSendStrategy : ISendStrategy
     private readonly ILogger<HttpSendStrategy> _logger;
     private readonly IHttpClientFactory _httpClientFactory;
     private readonly IHttpListenerService _httpListenerService;
+    private readonly object _endpointOwner = new();
 
     private string _endpoint = string.Empty;
     private string _mode = "client"; // "client" 或 "server"
@@ -69,7 +70,7 @@ public class HttpSendStrategy : ISendStrategy
                 ? _endpoint 
                 : $"/api/http-data/{_endpoint.TrimStart('/')}";
             
-            _httpListenerService.RegisterEndpoint(endpointPath);
+            _httpListenerService.RegisterEndpoint(endpointPath, _endpointOwner, channel.HttpAllowAnonymous);
             _logger.LogInformation(
                 "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n" +
                 "HTTP 服务端模式已启动（复用 Web 端口）\n" +
@@ -97,7 +98,7 @@ public class HttpSendStrategy : ISendStrategy
                 ? oldEndpoint
                 : $"/api/http-data/{oldEndpoint.TrimStart('/')}";
 
-            await _httpListenerService.StopAsync(oldPath);
+            await _httpListenerService.StopAsync(oldPath, _endpointOwner);
         }
 
         // 重新初始化
@@ -144,7 +145,7 @@ public class HttpSendStrategy : ISendStrategy
                     ? _endpoint
                     : $"/api/http-data/{_endpoint.TrimStart('/')}";
 
-                _httpListenerService.UpdateData(endpointPath, json);
+                _httpListenerService.UpdateData(endpointPath, _endpointOwner, json);
                 return SendResult.Success(package.DataList.Count());
             }
             else
@@ -204,7 +205,7 @@ public class HttpSendStrategy : ISendStrategy
             var endpointPath = _endpoint.StartsWith("/api/http-data/", StringComparison.OrdinalIgnoreCase)
                 ? _endpoint
                 : $"/api/http-data/{_endpoint.TrimStart('/')}";
-            await _httpListenerService.StopAsync(endpointPath);
+            await _httpListenerService.StopAsync(endpointPath, _endpointOwner);
         }
     }
 }

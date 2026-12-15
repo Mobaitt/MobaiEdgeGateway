@@ -32,7 +32,9 @@ dotnet user-secrets set "Authentication:Users:0:Permissions:0" "system:admin"
 
 ## HTTP 主动上报
 
-`/api/http-data/*` 不接受浏览器登录 Cookie，必须提供独立的 `X-API-Key` 请求头。设置环境变量 `Authentication__HttpIngressApiKey`，值至少 32 个 UTF-8 字节，并通过部署环境的密钥管理功能分发给上报客户端。密钥轮换期间可配置 `Authentication__HttpIngressApiKeys__0`、`__1` 等新旧密钥，客户端切换完成后移除旧密钥。未配置密钥时，上报入口拒绝请求；入口按来源 IP 进行全局速率限制。
+`/api/http-data/*` 默认校验独立的 `X-API-Key` 请求头。设置环境变量 `Authentication__HttpIngressApiKey`，值至少 32 个 UTF-8 字节，并通过部署环境的密钥管理功能分发给访问客户端。密钥轮换期间可配置 `Authentication__HttpIngressApiKeys__0`、`__1` 等新旧密钥，客户端切换完成后移除旧密钥。未配置密钥时，需要校验的端点会拒绝请求。
+
+HTTP 通道在「提供数据接口」模式下可以将「访问校验」设为「不校验」。保存后，能够访问该通道地址的客户端可直接发起 `GET` 读取数据。其他通道各自使用自己的访问校验设置，入口按来源 IP 进行全局速率限制。
 
 ## 网络与开发环境
 

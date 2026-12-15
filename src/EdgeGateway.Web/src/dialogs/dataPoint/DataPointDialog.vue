@@ -324,7 +324,13 @@ const handleNameBlur = () => {
 
 const handleSubmit = async () => {
   await formRef.value?.validate()
-  emit('submit', { ...form.value, scale: scale.value, offset: offset.value })
+  const data = { ...form.value, scale: scale.value, offset: offset.value }
+  if (!isNumericPoint.value) {
+    data.controlMin = null
+    data.controlMax = null
+    data.controlTolerance = null
+  }
+  emit('submit', data)
 }
 
 const handleCancel = () => {

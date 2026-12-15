@@ -53,6 +53,9 @@ public class ChannelResponse
     /// <summary>HTTP 模式 (client/server)</summary>
     public string? HttpMode { get; set; }
 
+    /// <summary>是否允许匿名读取此 HTTP 服务端通道的数据。</summary>
+    public bool HttpAllowAnonymous { get; set; }
+
     // WebSocket 配置
     /// <summary>WebSocket 订阅主题</summary>
     public string? WsSubscribeTopic { get; set; }

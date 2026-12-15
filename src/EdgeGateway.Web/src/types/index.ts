@@ -123,6 +123,7 @@ export interface ChannelItem {
   hasHttpToken?: boolean
   httpTimeout?: number
   httpMode?: string
+  httpAllowAnonymous?: boolean
   wsSubscribeTopic?: string
   wsHeartbeatInterval?: number
   fileFormat?: string

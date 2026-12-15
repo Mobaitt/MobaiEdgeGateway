@@ -78,6 +78,12 @@
           <el-form-item v-if="form.protocol !== 5" :label="endpointLabel" prop="endpoint">
             <el-input v-model="form.endpoint" :placeholder="endpointPlaceholder" />
           </el-form-item>
+          <el-form-item v-if="isHttpServer" label="访问校验">
+            <el-radio-group v-model="form.httpAllowAnonymous" class="http-mode-toggle">
+              <el-radio-button :value="false">校验 X-API-Key</el-radio-button>
+              <el-radio-button :value="true">不校验</el-radio-button>
+            </el-radio-group>
+          </el-form-item>
           <div v-if="form.protocol === 1" class="fields-grid">
             <el-form-item label="发布主题"><el-input v-model="form.mqttTopic" placeholder="edge/device/data" /></el-form-item>
             <el-form-item label="客户端 ID"><el-input v-model="form.mqttClientId" placeholder="选填，留空自动生成" /></el-form-item>
@@ -147,6 +153,7 @@ interface ChannelForm {
   clearHttpToken: boolean
   httpTimeout: number
   httpMode: string
+  httpAllowAnonymous: boolean
   wsSubscribeTopic: string
   wsHeartbeatInterval: number
   fileFormat: string
@@ -198,6 +205,7 @@ const form = ref<ChannelForm>({
   clearHttpToken: false,
   httpTimeout: 5000,
   httpMode: 'client',
+  httpAllowAnonymous: false,
   wsSubscribeTopic: '',
   wsHeartbeatInterval: 30000,
   fileFormat: 'json',
@@ -247,6 +255,7 @@ const resetForm = () => {
     clearHttpToken: false,
     httpTimeout: 5000,
     httpMode: 'client',
+    httpAllowAnonymous: false,
     wsSubscribeTopic: '',
     wsHeartbeatInterval: 30000,
     fileFormat: 'json',
@@ -282,6 +291,7 @@ watch(
         clearHttpToken: false,
         httpTimeout: channel.httpTimeout ?? 5000,
         httpMode: channel.httpMode || 'client',
+        httpAllowAnonymous: channel.httpAllowAnonymous ?? false,
         wsSubscribeTopic: channel.wsSubscribeTopic || '',
         wsHeartbeatInterval: channel.wsHeartbeatInterval ?? 30000,
         fileFormat: channel.fileFormat || 'json',
@@ -301,6 +311,7 @@ watch(
 )
 
 const isHttpClient = computed(() => form.value.protocol === 2 && form.value.httpMode === 'client')
+const isHttpServer = computed(() => form.value.protocol === 2 && form.value.httpMode === 'server')
 const reliabilityCapabilityError = computed(() => {
   if (form.value.protocol === 1 && ![1, 2].includes(form.value.mqttQos)) return 'MQTT 离线可靠队列要求 QoS 1 或 2'
   if (form.value.protocol === 2 && form.value.httpMode !== 'client') return 'HTTP 服务端模式没有远端发送确认，不能启用离线可靠队列'
@@ -312,13 +323,13 @@ const hasAuthentication = computed(() => form.value.protocol === 1 || isHttpClie
 const endpointLabel = computed(() => {
   if (form.value.protocol === 1) return 'MQTT 服务器'
   if (form.value.protocol === 4) return '保存路径'
-  if (form.value.protocol === 2 && form.value.httpMode === 'server') return '访问路径'
+  if (isHttpServer.value) return '访问路径'
   return '目标地址'
 })
 const endpointPlaceholder = computed(() => {
   if (form.value.protocol === 1) return 'mqtt://192.168.1.10:1883'
   if (form.value.protocol === 4) return './output/data.json'
-  if (form.value.protocol === 2 && form.value.httpMode === 'server') return '如：device-data'
+  if (isHttpServer.value) return '如：device-data'
   return 'https://api.example.com/data/upload'
 })
 
@@ -341,7 +352,7 @@ const handleSubmit = async () => {
   if (form.value.protocol === 5) form.value.endpoint = '/ws'
   if (form.value.protocol === 4) { form.value.filePath = form.value.endpoint; form.value.fileFormat = 'json' }
   await formRef.value?.validate()
-  emit('submit', { ...form.value })
+  emit('submit', { ...form.value, httpAllowAnonymous: isHttpServer.value && form.value.httpAllowAnonymous })
 }
 
 const handleCancel = () => {

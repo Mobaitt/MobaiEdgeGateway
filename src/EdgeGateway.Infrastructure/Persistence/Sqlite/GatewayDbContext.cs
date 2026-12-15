@@ -198,6 +198,7 @@ public class GatewayDbContext : DbContext
             entity.Property(e => e.Code).IsRequired().HasMaxLength(50);
             entity.Property(e => e.Endpoint).IsRequired().HasMaxLength(500);
             entity.Property(e => e.SendIntervalMs).HasDefaultValue(0);
+            entity.Property(e => e.HttpAllowAnonymous).HasDefaultValue(false);
             entity.Property(e => e.SendTimeoutMs).HasDefaultValue(5000);
             entity.Property(e => e.EnableOfflineStorage).HasDefaultValue(false);
             entity.Property(e => e.MaxRetries).HasDefaultValue(10);
