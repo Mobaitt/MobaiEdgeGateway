@@ -9,7 +9,7 @@
           <div class="channel-tag mono">{{ route.query.channelName || `通道 #${route.params.id}` }}</div>
         </div>
       </div>
-      <el-button class="eg-primary-action" type="primary" :icon="Plus" @click="openBindDialog">绑定数据点</el-button>
+      <el-button class="eg-primary-action" type="primary" :icon="Plus" :loading="bindDialogLoading" @click="openBindDialog">编辑数据点映射</el-button>
     </div>
 
     <!-- 说明横幅 -->
@@ -98,7 +98,7 @@
         </div>
 
         <EmptyState v-if="mappings.length === 0 && !loading" message="尚未绑定任何数据点" icon="Connection">
-          <el-button class="eg-primary-action" type="primary" size="small" @click="openBindDialog">立即绑定</el-button>
+          <el-button class="eg-primary-action" type="primary" size="small" :loading="bindDialogLoading" @click="openBindDialog">立即绑定</el-button>
         </EmptyState>
       </div>
     </div>
@@ -152,7 +152,9 @@ const filterIsEnabled = ref<boolean | null>(null)
 
 const bindDialogVisible = ref(false)
 const binding = ref(false)
+const bindDialogLoading = ref(false)
 const deviceTree = ref<DeviceTreeItem[]>([])
+const currentMappings = ref<MappingItem[]>([])
 
 // 所有已绑定的 ID（用于对话框回显）
 const allMappedIds = ref<Set<number>>(new Set())
@@ -190,52 +192,58 @@ const handleFilterChange = () => {
 }
 
 const openBindDialog = async () => {
-  bindDialogVisible.value = true
+  bindDialogLoading.value = true
+  try {
+    // 先加载当前映射，再同时构造左右两侧的设备点位树。
+    const [devRes, allMappingsRes] = await Promise.all([getDevices(), getMappings(channelId.value)])
+    const devList = ((devRes as { data?: Array<{ id: number; name: string; code: string }> })?.data ?? []) as Array<{
+      id: number
+      name: string
+      code: string
+    }>
+    const allMappings = ((allMappingsRes as { data?: MappingItem[] })?.data ?? []) as MappingItem[]
+    currentMappings.value = allMappings
+    allMappedIds.value = new Set(allMappings.map(mapping => mapping.dataPointId).filter((id): id is number => id !== undefined))
 
-  // 加载设备和普通数据点
-  const devRes = await getDevices()
-  const devList = ((devRes as { data?: Array<{ id: number; name: string; code: string }> })?.data ?? []) as Array<{
-    id: number
-    name: string
-    code: string
-  }>
-
-  // 获取所有已绑定的映射（不分页，用于回显）
-  const allMappingsRes = await getMappings(channelId.value)
-  const allMappings = ((allMappingsRes as { data?: MappingItem[] })?.data ?? []) as MappingItem[]
-  allMappedIds.value = new Set(allMappings.map(m => m.dataPointId))
-
-  deviceTree.value = await Promise.all(
-    devList.map(async (device) => {
-      const dpRes = await getDataPoints(device.id)
-      const dataPoints = ((dpRes as { data?: DataPointItem[] })?.data ?? []) as DataPointItem[]
-      return {
-        ...device,
-        dataPoints: dataPoints.filter((dp) => dp.isEnabled),
-      } as DeviceTreeItem
-    })
-  )
+    deviceTree.value = await Promise.all(
+      devList.map(async device => {
+        const dpRes = await getDataPoints(device.id)
+        const dataPoints = ((dpRes as { data?: DataPointItem[] })?.data ?? []) as DataPointItem[]
+        return {
+          ...device,
+          // 未绑定点位仅列出启用项；已绑定点位即使停用也要保留在右侧供用户查看和解绑。
+          dataPoints: dataPoints.filter(point => point.isEnabled || allMappedIds.value.has(point.id)),
+        } as DeviceTreeItem
+      })
+    )
+    bindDialogVisible.value = true
+  } catch (error: any) {
+    ElMessage.error(`加载点位映射失败：${error.message || '未知错误'}`)
+  } finally {
+    bindDialogLoading.value = false
+  }
 }
 
 const handleBindSubmit = async (selectedIds: Set<number>) => {
-  if (selectedIds.size === 0) return
-
   binding.value = true
   try {
-    if (selectedIds.size > 0) {
-      await bindDataPoints(channelId.value, [...selectedIds])
-    }
+    const existingIds = new Set(currentMappings.value
+      .map(mapping => mapping.dataPointId)
+      .filter((id): id is number => id !== undefined))
+    const addedIds = [...selectedIds].filter(id => !existingIds.has(id))
+    const removedMappings = currentMappings.value.filter(mapping =>
+      mapping.dataPointId !== undefined && !selectedIds.has(mapping.dataPointId)
+    )
 
-    // 刷新已绑定 ID 列表
-    const allMappingsRes = await getMappings(channelId.value)
-    const allMappings = ((allMappingsRes as { data?: MappingItem[] })?.data ?? []) as MappingItem[]
-    allMappedIds.value = new Set(allMappings.map(m => m.dataPointId))
-    
-    ElMessage.success(`成功绑定 ${selectedIds.size} 个数据点`)
+    if (addedIds.length > 0) await bindDataPoints(channelId.value, addedIds)
+    await Promise.all(removedMappings.map(mapping => deleteMapping(mapping.id)))
+
+    await refreshAllMappedIds()
+    ElMessage.success(`映射已保存：新增 ${addedIds.length} 个，解绑 ${removedMappings.length} 个`)
     bindDialogVisible.value = false
     fetchMappings()
   } catch (error: any) {
-    ElMessage.error(`绑定失败：${error.message || '未知错误'}`)
+    ElMessage.error(`保存映射失败：${error.message || '未知错误'}`)
   } finally {
     binding.value = false
   }
@@ -245,7 +253,8 @@ const handleBindSubmit = async (selectedIds: Set<number>) => {
 const refreshAllMappedIds = async () => {
   const allMappingsRes = await getMappings(channelId.value)
   const allMappings = ((allMappingsRes as { data?: MappingItem[] })?.data ?? []) as MappingItem[]
-  allMappedIds.value = new Set(allMappings.map(m => m.dataPointId))
+  currentMappings.value = allMappings
+  allMappedIds.value = new Set(allMappings.map(mapping => mapping.dataPointId).filter((id): id is number => id !== undefined))
 }
 
 const confirmUnbind = async (row: MappingItem) => {

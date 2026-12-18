@@ -14,7 +14,7 @@
 
     <div class="stats-bar">
       <div class="stat-item">
-        <span class="s-num mono">{{ dataPoints.length }}</span>
+        <span class="s-num mono">{{ pagination.total }}</span>
         <span class="s-label">总点位</span>
       </div>
       <div class="stat-item">
@@ -22,7 +22,7 @@
         <span class="s-label">已启用</span>
       </div>
       <div class="stat-item">
-        <span class="s-num mono muted">{{ dataPoints.length - enabledCount }}</span>
+        <span class="s-num mono muted">{{ pagination.total - enabledCount }}</span>
         <span class="s-label">已禁用</span>
       </div>
       <div class="stat-item tail">
@@ -236,7 +236,7 @@ const selectedTemplateId = ref<number | null>(null)
 const csvInput = ref<HTMLInputElement | null>(null)
 const csvBusy = ref(false)
 
-const enabledCount = computed(() => dataPoints.value.filter(item => item.isEnabled).length)
+const enabledCount = ref(0)
 const normalDataPointCount = computed(() => dataPoints.value.length)
 
 const filteredDataPoints = computed(() => {
@@ -292,9 +292,10 @@ const fetchDataPoints = async () => {
       dataType: filterDataType.value ?? undefined
     })
 
-    const responseData = (res as { data?: { items: DataPointItem[]; total: number } }).data
+    const responseData = (res as { data?: { items: DataPointItem[]; total: number; enabledTotal: number } }).data
     dataPoints.value = responseData?.items || []
     pagination.value.total = responseData?.total || 0
+    enabledCount.value = responseData?.enabledTotal ?? 0
   } finally {
     loading.value = false
   }
@@ -510,6 +511,7 @@ const formatRowValue = (row: DataPointItem) => {
 const toggleDataPoint = async (row: DataPointItem) => {
   try {
     await apiToggleDataPoint(deviceId.value, row.id, row.isEnabled)
+    enabledCount.value = Math.max(0, enabledCount.value + (row.isEnabled ? 1 : -1))
     ElMessage.success(row.isEnabled ? '数据点已启用' : '数据点已禁用')
   } catch (error: any) {
     row.isEnabled = !row.isEnabled

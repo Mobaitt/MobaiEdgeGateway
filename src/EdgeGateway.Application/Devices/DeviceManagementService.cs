@@ -414,7 +414,7 @@ public class DeviceManagementService
         _dataPointRepo.GetByDeviceIdAsync(deviceId);
 
     /// <summary>分页查询设备数据点</summary>
-    public Task<(List<DataPoint> Items, int Total)> GetPagedDataPointsAsync(int deviceId, int page, int pageSize, string? search = null, int? dataType = null, bool? isEnabled = null) =>
+    public Task<(List<DataPoint> Items, int Total, int EnabledTotal)> GetPagedDataPointsAsync(int deviceId, int page, int pageSize, string? search = null, int? dataType = null, bool? isEnabled = null) =>
         _dataPointRepo.GetPagedByDeviceIdAsync(deviceId, page, pageSize, search, dataType, isEnabled);
 
     /// <summary>获取单个数据点</summary>

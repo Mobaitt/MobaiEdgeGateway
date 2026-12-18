@@ -267,7 +267,7 @@ public class DevicesController : ControllerBase
     /// </summary>
     [Authorize(Policy = GatewayPermissions.DataPointRead)]
     [HttpGet("{deviceId:int}/datapoints/paged")]
-    [ProducesResponseType(typeof(ApiResponse<PagedResponse<DataPointResponse>>), 200)]
+    [ProducesResponseType(typeof(ApiResponse<DataPointPagedResponse>), 200)]
     public async Task<IActionResult> GetDataPointsPaged(
         int deviceId,
         [FromQuery] int page = 1,
@@ -280,11 +280,18 @@ public class DevicesController : ControllerBase
         if (device == null)
             return NotFound(ApiResponse.Fail($"Device ID={deviceId} was not found"));
 
-        var (items, total) = await _deviceService.GetPagedDataPointsAsync(deviceId, page, pageSize, search, dataType, isEnabled);
+        var (items, total, enabledTotal) = await _deviceService.GetPagedDataPointsAsync(deviceId, page, pageSize, search, dataType, isEnabled);
         var result = items.Select(dp => MapDataPointToResponse(dp, device.Name)).ToList();
-        var pagedResult = PagedResponse<DataPointResponse>.Create(result, total, page, pageSize);
+        var pagedResult = new DataPointPagedResponse
+        {
+            Items = result,
+            Total = total,
+            Page = page,
+            PageSize = pageSize,
+            EnabledTotal = enabledTotal
+        };
 
-        return Ok(ApiResponse<PagedResponse<DataPointResponse>>.Ok(pagedResult, $"Loaded {total} data points"));
+        return Ok(ApiResponse<DataPointPagedResponse>.Ok(pagedResult, $"Loaded {total} data points"));
     }
 
     /// <summary>
