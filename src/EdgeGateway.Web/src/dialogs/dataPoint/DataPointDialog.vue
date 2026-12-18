@@ -23,7 +23,7 @@
           <el-form-item label="点位编码" prop="tag"><el-input v-model="tagSuffix" placeholder="填写名称后自动生成" /></el-form-item>
           <el-form-item label="Modbus 地址" prop="address">
             <el-input v-model="modbusAddress" placeholder="如：40001 或 40001.4" class="mono-input" />
-            <div class="field-hint">00001 线圈 · 10001 离散输入 · 30001 输入寄存器 · 40001 保持寄存器；.4 表示 bit 4。</div>
+            <div class="field-hint">00001 线圈 · 10001 离散输入 · 30001 输入寄存器 · 40001 保持寄存器。Bool 可读整寄存器，添加 .4 则读取第 4 位。</div>
           </el-form-item>
           <el-form-item label="站号" prop="modbusSlaveId">
             <el-input-number v-model="form.modbusSlaveId" :min="1" :max="247" :precision="0" :step="1" step-strictly controls-position="right" style="width:100%" />

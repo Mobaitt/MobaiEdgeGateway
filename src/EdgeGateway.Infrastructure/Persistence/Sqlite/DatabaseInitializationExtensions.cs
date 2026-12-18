@@ -4,6 +4,7 @@ using EdgeGateway.Application.Abstractions.Persistence;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Metadata;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using Microsoft.Data.Sqlite;
 
 namespace EdgeGateway.Infrastructure.Persistence.Sqlite;
@@ -185,6 +186,42 @@ public static class DatabaseInitializationExtensions
             throw new InvalidOperationException(
                 $"数据库升级失败，已从迁移前一致性备份恢复。备份位置：{migrationBackup}",
                 migrationError);
+        }
+
+        await TryEnableConfigurationWalAsync(db, scope.ServiceProvider.GetRequiredService<ILogger<GatewayDbContext>>());
+    }
+
+    private static async Task TryEnableConfigurationWalAsync(GatewayDbContext db, ILogger logger)
+    {
+        if (db.Database.GetDbConnection() is not SqliteConnection connection)
+            return;
+
+        var settings = new SqliteConnectionStringBuilder(connection.ConnectionString);
+        if (settings.Mode is SqliteOpenMode.Memory or SqliteOpenMode.ReadOnly ||
+            string.IsNullOrWhiteSpace(settings.DataSource) ||
+            settings.DataSource.Equals(":memory:", StringComparison.OrdinalIgnoreCase))
+            return;
+
+        try
+        {
+            await db.Database.OpenConnectionAsync();
+            try
+            {
+                await using var command = connection.CreateCommand();
+                command.CommandTimeout = 5;
+                command.CommandText = "PRAGMA journal_mode=WAL;";
+                var mode = await command.ExecuteScalarAsync() as string;
+                if (!string.Equals(mode, "wal", StringComparison.OrdinalIgnoreCase))
+                    logger.LogWarning("配置数据库无法启用 WAL，当前日志模式为 {JournalMode}", mode);
+            }
+            finally
+            {
+                await db.Database.CloseConnectionAsync();
+            }
+        }
+        catch (SqliteException exception)
+        {
+            logger.LogWarning(exception, "配置数据库无法启用 WAL，本次沿用当前日志模式");
         }
     }
 

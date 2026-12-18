@@ -21,11 +21,8 @@ public static class ModbusPointConfiguration
         if (!double.IsFinite(point.Scale) || !double.IsFinite(point.Offset)) return "倍率和偏移须为有限数值";
         if (point.DataType is not (DataValueType.Bool or DataValueType.Int16 or DataValueType.UInt16 or DataValueType.Int32 or DataValueType.UInt32 or DataValueType.Float32 or DataValueType.Float64))
             return "Modbus 数据类型须为 Bool、Int16、UInt16、Int32、UInt32、Float32 或 Float64";
-        if (point.DataType == DataValueType.Bool)
-        {
-            if (parsed.FunctionCode is 3 or 4 && !parsed.BitIndex.HasValue) return "寄存器 Bool 须指定 0～15 的位索引，例如 40001.4";
-            if (point.Scale != 1 || point.Offset != 0) return "Bool 的倍率须为 1，偏移须为 0";
-        }
+        if (point.DataType == DataValueType.Bool && (point.Scale != 1 || point.Offset != 0))
+            return "Bool 的倍率须为 1，偏移须为 0";
         point.Address = parsed.ToString();
         point.RegisterLength = point.DataType switch
         {

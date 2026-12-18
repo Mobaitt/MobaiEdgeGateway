@@ -9,6 +9,10 @@ public sealed class GatewayNotFoundException(string message) : KeyNotFoundExcept
 /// 表达网关设备接入、运行管理与数据服务流程中的业务错误，供上层按错误类别返回或执行恢复。
 /// </summary>
 public sealed class GatewayConflictException(string message, Exception? inner = null) : InvalidOperationException(message, inner);
+
+/// <summary>配置数据库仍被占用，本次保存无法完成。</summary>
+public sealed class GatewayStorageBusyException(string message, Exception inner) : Exception(message, inner);
+
 /// <summary>
 /// 表达网关设备接入、运行管理与数据服务流程中的业务错误，供上层按错误类别返回或执行恢复。
 /// </summary>

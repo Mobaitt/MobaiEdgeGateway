@@ -45,6 +45,7 @@ public class GlobalExceptionMiddleware
         {
             GatewayNotFoundException => (HttpStatusCode.NotFound, ex.Message, "NOT_FOUND"),
             GatewayConflictException => (HttpStatusCode.Conflict, ex.Message, "CONFLICT"),
+            GatewayStorageBusyException => (HttpStatusCode.ServiceUnavailable, ex.Message, "DATABASE_BUSY"),
             ControlValueMismatchException => (HttpStatusCode.Conflict, ex.Message, "CONTROL_VALUE_MISMATCH"),
             UnknownControlOutcomeException => (HttpStatusCode.BadGateway, ex.Message, "CONTROL_OUTCOME_UNKNOWN"),
             TimeoutException => (HttpStatusCode.GatewayTimeout, ex.Message, "DEVICE_TIMEOUT"),

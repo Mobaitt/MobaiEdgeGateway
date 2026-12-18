@@ -54,6 +54,11 @@ public class GatewayDbContext : DbContext
         { throw new GatewayConflictException("编码或名称已存在，请刷新后重试", ex); }
         catch (DbUpdateException ex) when (ex.InnerException is SqliteException { SqliteExtendedErrorCode: 787 })
         { throw new GatewayConflictException("关联记录已删除或仍被引用，请刷新后重试", ex); }
+        catch (Exception ex) when (ex is SqliteException { SqliteErrorCode: 5 or 6 } or
+            DbUpdateException { InnerException: SqliteException { SqliteErrorCode: 5 or 6 } })
+        {
+            throw new GatewayStorageBusyException("配置数据库暂时被占用，请稍后重试保存。", ex);
+        }
     }
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
