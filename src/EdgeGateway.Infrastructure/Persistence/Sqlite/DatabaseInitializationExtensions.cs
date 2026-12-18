@@ -55,6 +55,8 @@ public static class DatabaseInitializationExtensions
                 ON "ControlCommandAudits" ("CreatedAt");
             CREATE INDEX IF NOT EXISTS "IX_ControlCommandAudits_DeviceId_DataPointId_CreatedAt"
                 ON "ControlCommandAudits" ("DeviceId", "DataPointId", "CreatedAt");
+            CREATE INDEX IF NOT EXISTS "IX_ControlCommandAudits_GatewayId_CreatedAt"
+                ON "ControlCommandAudits" ("GatewayId", "CreatedAt");
             UPDATE "ControlCommandAudits"
             SET "Status" = 'Unknown', "FailureCode" = 'PROCESS_RESTARTED_DURING_WRITE',
                 "FailureMessage" = '进程在命令完成前退出，设备是否执行未知；请先读取现场值。',
@@ -178,6 +180,24 @@ public static class DatabaseInitializationExtensions
 
         // 根据实体定义自动补齐缺失列。
         await SyncEntityColumnsAsync(db);
+        // 旧库的 IsControllable 不能证明物理目标已复核；一次性撤销旧授权并留下幂等迁移标记。
+        await db.Database.ExecuteSqlRawAsync(
+            """
+            CREATE TABLE IF NOT EXISTS "GatewayDataMigrations" (
+                "MigrationId" TEXT NOT NULL CONSTRAINT "PK_GatewayDataMigrations" PRIMARY KEY,
+                "AppliedAt" TEXT NOT NULL
+            );
+            """);
+        await using (var migration = await db.Database.BeginTransactionAsync())
+        {
+            var inserted = await db.Database.ExecuteSqlRawAsync(
+                "INSERT INTO \"GatewayDataMigrations\" (\"MigrationId\", \"AppliedAt\") " +
+                "SELECT '20261218_ResetLegacyControlPermissions', CURRENT_TIMESTAMP " +
+                "WHERE NOT EXISTS (SELECT 1 FROM \"GatewayDataMigrations\" WHERE \"MigrationId\" = '20261218_ResetLegacyControlPermissions')");
+            if (inserted == 1)
+                await db.Database.ExecuteSqlRawAsync("UPDATE \"DataPoints\" SET \"IsControllable\" = 0 WHERE \"IsControllable\" <> 0");
+            await migration.CommitAsync();
+        }
         // 本地旧审计库升级时绑定当前网关身份；新查询始终按网关 ID 做精确过滤。
         var gatewayId = scope.ServiceProvider.GetRequiredService<Microsoft.Extensions.Options.IOptions<GatewayOptions>>()
             .Value.Identity.Id;

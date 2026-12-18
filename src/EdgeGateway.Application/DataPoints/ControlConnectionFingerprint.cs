@@ -13,10 +13,10 @@ public static class ControlConnectionFingerprint
     public static string Compute(Device device)
     {
         var connection = device.Connection;
-        var connectionConfigurationHash = Hash(connection?.ConfigurationJson ?? string.Empty);
         return Hash(JsonSerializer.Serialize(new
         {
             connectionId = device.ConnectionId,
+            deviceEnabled = device.IsEnabled,
             connectionVersion = connection?.ConfigurationVersion ?? 0,
             driverId = device.DriverId,
             protocol = device.Protocol.ToString(),
@@ -25,10 +25,11 @@ public static class ControlConnectionFingerprint
             connectionAddress = connection?.Address,
             connectionPort = connection?.Port,
             connectionTimeoutMs = connection?.TimeoutMs,
+            connectionEnabled = connection?.IsEnabled,
             connectionDriverId = connection?.DriverId,
             connectionProtocol = connection?.Protocol.ToString(),
             connectionConfigurationVersion = connection?.ConfigurationVersion,
-            connectionConfigurationHash,
+            // 敏感驱动配置通过服务端维护的配置版本绑定，避免密码或其摘要进入目标指纹。
             connectionModbusMode = connection?.ModbusMode.ToString(),
             connectionModbusBaudRate = connection?.ModbusBaudRate,
             connectionModbusDataBits = connection?.ModbusDataBits,

@@ -1,0 +1,128 @@
+name: Release validation
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+      - 'codex/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# 中文说明：Windows 与 Linux 分别执行全量验证，避免单一平台结果掩盖路径或进程差异。
+jobs:
+  validate:
+    name: Validate (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Set up .NET SDK from global.json
+        uses: actions/setup-dotnet@v4
+        with:
+          global-json-file: global.json
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22.16.0
+
+      - name: Install pinned pnpm
+        run: npm install --global pnpm@11.25.0
+
+      - name: Prepare validation logs
+        shell: bash
+        run: mkdir -p round8-validation-logs/dotnet
+
+      - name: Install frontend dependencies from lockfile
+        shell: bash
+        run: pnpm --dir src/EdgeGateway.Web install --frozen-lockfile 2>&1 | tee round8-validation-logs/frontend-install.log
+
+      - name: Run frontend contract tests
+        shell: bash
+        run: pnpm --dir src/EdgeGateway.Web test 2>&1 | tee round8-validation-logs/frontend-test.log
+
+      - name: Type-check and build frontend
+        shell: bash
+        run: pnpm --dir src/EdgeGateway.Web run build 2>&1 | tee round8-validation-logs/frontend-build.log
+
+      - name: Restore .NET solution
+        shell: bash
+        run: dotnet restore EdgeGateway.sln 2>&1 | tee round8-validation-logs/dotnet-restore.log
+
+      - name: Build .NET solution in Release
+        shell: bash
+        run: dotnet build EdgeGateway.sln -c Release --no-restore 2>&1 | tee round8-validation-logs/dotnet-build.log
+
+      - name: Run full .NET test suite
+        shell: bash
+        run: dotnet test EdgeGateway.sln -c Release --no-build --logger 'trx;LogFileName=round8-tests.trx' --results-directory round8-validation-logs/dotnet 2>&1 | tee round8-validation-logs/dotnet-test.log
+
+      - name: Upload validation evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: round8-validation-${{ matrix.os }}
+          path: round8-validation-logs/
+          if-no-files-found: warn
+
+  docker-smoke:
+    name: Docker build, health and restart
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Prepare Docker evidence directory
+        run: mkdir -p round8-docker-logs
+
+      - name: Build production image without cache
+        shell: bash
+        run: docker build --no-cache --tag "mobai-edge-gateway:${GITHUB_SHA}" . 2>&1 | tee round8-docker-logs/docker-build.log
+
+      - name: Start image with persistent data volume and verify health
+        shell: bash
+        run: |
+          set -euo pipefail
+          image="mobai-edge-gateway:${GITHUB_SHA}"
+          docker volume create mobai-edge-gateway-round8 >/dev/null
+          docker run --detach --name mobai-edge-gateway-round8 \
+            --publish 127.0.0.1:15000:5000 \
+            --volume mobai-edge-gateway-round8:/data \
+            "$image" | tee round8-docker-logs/container-id.txt
+          wait_for_health() {
+            for attempt in $(seq 1 60); do
+              status="$(docker inspect --format '{{.State.Health.Status}}' mobai-edge-gateway-round8)"
+              if [[ "$status" == "healthy" ]]; then return 0; fi
+              if [[ "$status" == "unhealthy" ]]; then
+                docker logs mobai-edge-gateway-round8 2>&1 | tee -a round8-docker-logs/container.log
+                return 1
+              fi
+              sleep 2
+            done
+            docker logs mobai-edge-gateway-round8 2>&1 | tee -a round8-docker-logs/container.log
+            return 1
+          }
+          wait_for_health
+          docker exec mobai-edge-gateway-round8 sh -c 'test -s /data/gateway.db'
+          docker restart --time 40 mobai-edge-gateway-round8
+          wait_for_health
+          docker logs mobai-edge-gateway-round8 2>&1 | tee -a round8-docker-logs/container.log
+          docker stop --time 40 mobai-edge-gateway-round8
+          docker rm mobai-edge-gateway-round8
+
+      - name: Upload Docker evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: round8-docker-smoke
+          path: round8-docker-logs/
+          if-no-files-found: warn

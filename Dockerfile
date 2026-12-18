@@ -2,7 +2,7 @@
 # 前端构建阶段
 # =========================
 # 使用 Node 构建管理端静态资源，随后复制到 ASP.NET Core 的 wwwroot。
-FROM node:22-bookworm-slim AS frontend-build
+FROM node:22.16.0-bookworm-slim AS frontend-build
 
 WORKDIR /src
 RUN npm install --global pnpm@11.25.0

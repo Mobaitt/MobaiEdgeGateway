@@ -2,6 +2,7 @@
 using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
+using EdgeGateway.Tests.Support;
 using Xunit;
 
 namespace EdgeGateway.Tests.Integration;
@@ -15,32 +16,30 @@ public sealed class HttpDataPipelineTests
     {
         var temporaryDirectory = Path.Combine(Path.GetTempPath(), $"mobai-http-pipeline-{Guid.NewGuid():N}");
         Directory.CreateDirectory(temporaryDirectory);
-        var standardOutput = string.Empty;
-        var standardError = string.Empty;
+        Exception? testFailure = null;
         Process? apiProcess = null;
+        BoundedProcessOutputCapture? standardOutput = null;
+        BoundedProcessOutputCapture? standardError = null;
         try
         {
-            var apiExecutable = Path.Combine(AppContext.BaseDirectory, "EdgeGateway.WebApi.exe");
-            Assert.True(File.Exists(apiExecutable), $"Web API 测试程序不存在：{apiExecutable}");
+            var apiAssembly = Path.Combine(AppContext.BaseDirectory, "EdgeGateway.WebApi.dll");
+            Assert.True(File.Exists(apiAssembly), $"Web API 测试程序集不存在：{apiAssembly}");
+            Assert.True(File.Exists(Path.ChangeExtension(apiAssembly, ".deps.json")), $"Web API 依赖清单不存在：{apiAssembly}");
+            Assert.True(File.Exists(Path.ChangeExtension(apiAssembly, ".runtimeconfig.json")), $"Web API 运行时配置不存在：{apiAssembly}");
             var port = ReserveLoopbackPort();
             const string ingressKey = "round7-test-ingress-key-0123456789abcdef";
-            var startInfo = new ProcessStartInfo(apiExecutable)
-            {
-                WorkingDirectory = temporaryDirectory,
-                UseShellExecute = false,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true
-            };
+            var startInfo = TestProcessHost.CreateDotnetAssemblyStartInfo(apiAssembly, temporaryDirectory);
             startInfo.Environment["ASPNETCORE_URLS"] = $"http://127.0.0.1:{port}";
             startInfo.Environment["ASPNETCORE_ENVIRONMENT"] = "Development";
+            startInfo.Environment["ASPNETCORE_CONTENTROOT"] = temporaryDirectory;
             startInfo.Environment["Database__ConnectionString"] =
                 $"Data Source={Path.Combine(temporaryDirectory, "gateway.db")};Pooling=False";
             startInfo.Environment["Authentication__HttpIngressApiKey"] = ingressKey;
 
             apiProcess = Process.Start(startInfo);
             Assert.NotNull(apiProcess);
-            var outputTask = apiProcess!.StandardOutput.ReadToEndAsync();
-            var errorTask = apiProcess.StandardError.ReadToEndAsync();
+            standardOutput = new BoundedProcessOutputCapture(apiProcess!.StandardOutput);
+            standardError = new BoundedProcessOutputCapture(apiProcess.StandardError);
             using var client = new HttpClient(new HttpClientHandler { UseProxy = false })
             {
                 Timeout = TimeSpan.FromSeconds(3)
@@ -48,6 +47,7 @@ public sealed class HttpDataPipelineTests
             var baseAddress = new Uri($"http://127.0.0.1:{port}");
             using var startupDeadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
             var ready = false;
+            var retryDelay = TimeSpan.FromMilliseconds(50);
             while (!startupDeadline.IsCancellationRequested && !apiProcess.HasExited)
             {
                 try
@@ -62,14 +62,20 @@ public sealed class HttpDataPipelineTests
                 catch (HttpRequestException) { }
                 catch (TaskCanceledException) when (!startupDeadline.IsCancellationRequested) { }
 
-                await Task.Delay(100);
+                try
+                {
+                    await Task.Delay(retryDelay, startupDeadline.Token);
+                }
+                catch (OperationCanceledException) when (startupDeadline.IsCancellationRequested)
+                {
+                    break;
+                }
+                retryDelay = TimeSpan.FromMilliseconds(Math.Min(retryDelay.TotalMilliseconds * 1.5, 500));
             }
 
             if (!ready)
             {
-                standardOutput = await outputTask;
-                standardError = await errorTask;
-                Assert.Fail($"Web API 未能在 30 秒内启动。stdout={Limit(standardOutput)} stderr={Limit(standardError)}");
+                Assert.Fail($"Web API 未能在 30 秒内启动；退出码={TryGetExitCode(apiProcess)}。stdout={standardOutput.Tail} stderr={standardError.Tail}");
             }
 
             var dottedEndpoint = new Uri(baseAddress, "/api/http-data/pipeline.v1");
@@ -100,16 +106,50 @@ public sealed class HttpDataPipelineTests
             using var managementResponse = await client.GetAsync(new Uri(baseAddress, "/api/channels"));
             Assert.Equal(HttpStatusCode.Unauthorized, managementResponse.StatusCode);
         }
+        catch (Exception exception)
+        {
+            testFailure = exception;
+            throw;
+        }
         finally
         {
+            var cleanupErrors = new List<string>();
             if (apiProcess is { HasExited: false })
             {
-                apiProcess.Kill(entireProcessTree: true);
-                await apiProcess.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(10));
+                try
+                {
+                    apiProcess.Kill(entireProcessTree: true);
+                    await apiProcess.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(10));
+                }
+                catch (Exception exception)
+                {
+                    cleanupErrors.Add($"停止 Web API 子进程失败：{exception.Message}");
+                }
             }
 
+            if (standardOutput is not null)
+                await ObserveOutputCompletionAsync(standardOutput, "stdout", cleanupErrors);
+            if (standardError is not null)
+                await ObserveOutputCompletionAsync(standardError, "stderr", cleanupErrors);
             apiProcess?.Dispose();
-            DeleteTemporaryDirectory(temporaryDirectory);
+            try
+            {
+                if (Directory.Exists(temporaryDirectory))
+                    Directory.Delete(temporaryDirectory, recursive: true);
+            }
+            catch (Exception exception)
+            {
+                cleanupErrors.Add($"清理独立 Web API 测试目录失败：{temporaryDirectory}；{exception.Message}");
+            }
+
+            if (cleanupErrors.Count > 0)
+            {
+                var cleanupFailure = string.Join(Environment.NewLine, cleanupErrors);
+                if (testFailure is not null)
+                    testFailure.Data["子进程清理失败"] = cleanupFailure;
+                else
+                    throw new InvalidOperationException(cleanupFailure);
+            }
         }
     }
 
@@ -120,23 +160,31 @@ public sealed class HttpDataPipelineTests
         return ((IPEndPoint)listener.LocalEndpoint).Port;
     }
 
-    private static string Limit(string value) => value.Length <= 3000 ? value : value[^3000..];
-
-    /// <summary>等待 SQLite 在宿主退出后释放 WAL 文件，再清理本测试独占的临时目录。</summary>
-    private static void DeleteTemporaryDirectory(string path)
+    private static int? TryGetExitCode(Process process)
     {
-        for (var attempt = 0; attempt < 20 && Directory.Exists(path); attempt++)
+        try
         {
-            try
-            {
-                Directory.Delete(path, recursive: true);
-            }
-            catch (IOException) when (attempt < 19)
-            {
-                Thread.Sleep(100);
-            }
+            return process.HasExited ? process.ExitCode : null;
         }
+        catch (InvalidOperationException)
+        {
+            return null;
+        }
+    }
 
-        Assert.False(Directory.Exists(path), $"临时 Web API 数据目录仍被占用：{path}");
+    /// <summary>有界等待异步日志管道排空；失败时保留已捕获的诊断尾部。</summary>
+    private static async Task ObserveOutputCompletionAsync(
+        BoundedProcessOutputCapture capture,
+        string streamName,
+        ICollection<string> cleanupErrors)
+    {
+        try
+        {
+            await capture.Completion.WaitAsync(TimeSpan.FromSeconds(5));
+        }
+        catch (Exception exception)
+        {
+            cleanupErrors.Add($"等待 Web API {streamName} 排空失败：{exception.Message}；已捕获日志：{capture.Tail}");
+        }
     }
 }

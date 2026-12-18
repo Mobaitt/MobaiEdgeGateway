@@ -14,6 +14,7 @@ export interface PendingControlCommand {
   isBoolean: boolean
   expiresAt: string
   state: ControlCommandState
+  auditLookup?: 'Available' | 'NotFound' | 'Unavailable'
   registeredAt: string
   lastCheckedAt?: string
 }
@@ -62,6 +63,16 @@ export const reuseOrCreateControlCommand = (
 /** 按网关和登录账号隔离标签页存储键，不在浏览器端保存任何认证材料。 */
 export const controlRegistryKey = (gatewayId: string, username: string): string =>
   `${RegistryPrefix}:${encodeURIComponent(gatewayId)}:${encodeURIComponent(username)}`
+
+/** 退出或认证过期时清除当前标签页的待核对索引，服务端控制审计仍保留为最终记录。 */
+export const clearPendingControlRegistriesOnLogout = (
+  storage: Pick<Storage, 'length' | 'key' | 'removeItem'> = window.sessionStorage
+): void => {
+  for (let index = storage.length - 1; index >= 0; index--) {
+    const key = storage.key(index)
+    if (key?.startsWith(`${RegistryPrefix}:`)) storage.removeItem(key)
+  }
+}
 
 /** 读取命令登记并标记期限已过的记录；绝对期限不会因读取而延长。 */
 export const readControlCommandRegistry = (
@@ -138,17 +149,30 @@ export const updatePendingControlCommand = (
   username: string,
   deviceId: number,
   dataPointId: number,
-  update: Partial<Pick<PendingControlCommand, 'state' | 'lastCheckedAt'>>,
+  update: Partial<Pick<PendingControlCommand, 'state' | 'auditLookup' | 'lastCheckedAt'>>,
   storage: RegistryStorage = window.sessionStorage,
-  nowMs = Date.now()
+  nowMs = Date.now(),
+  expectedCommandId?: string
 ): PendingControlCommand[] => {
   const commands = readControlCommandRegistry(gatewayId, username, storage, nowMs)
-  const next = commands.map(command => command.deviceId === deviceId && command.dataPointId === dataPointId
+  const next = commands.map(command => command.deviceId === deviceId && command.dataPointId === dataPointId &&
+    (expectedCommandId === undefined || command.commandId === expectedCommandId)
     ? { ...command, ...update }
     : command)
   storage.setItem(controlRegistryKey(gatewayId, username), JSON.stringify(next))
   return next
 }
+
+/** 异步命令响应仅能更新当前弹窗中同一设备和点位的原命令。 */
+export const isCurrentControlCommand = (
+  activeCommandId: string | undefined,
+  responseCommandId: string,
+  activeDeviceId: number | undefined,
+  responseDeviceId: number,
+  activeDataPointId: number | undefined,
+  responseDataPointId: number
+): boolean => activeCommandId === responseCommandId &&
+  activeDeviceId === responseDeviceId && activeDataPointId === responseDataPointId
 
 /** 仅在操作者明确完成现场核对后清除该点位的待核实登记。 */
 export const clearPendingControlCommand = (
@@ -172,7 +196,8 @@ const isPendingCommand = (value: unknown): value is PendingControlCommand => {
     typeof command.commandId === 'string' && typeof command.exactValue === 'string' &&
     typeof command.expiresAt === 'string' && typeof command.registeredAt === 'string' &&
     ['Raw', 'Engineering'].includes(command.valueMode ?? '') &&
-    ['Writing', 'Confirmed', 'Mismatch', 'Unknown', 'Rejected', 'Expired'].includes(command.state ?? '')
+    ['Writing', 'Confirmed', 'Mismatch', 'Unknown', 'Rejected', 'Expired'].includes(command.state ?? '') &&
+    (command.auditLookup === undefined || ['Available', 'NotFound', 'Unavailable'].includes(command.auditLookup))
 }
 
 const createControlCommandId = (): string =>

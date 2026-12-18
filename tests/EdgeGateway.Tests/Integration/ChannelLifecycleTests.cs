@@ -6,6 +6,7 @@ using EdgeGateway.Application.Exceptions;
 using EdgeGateway.Application.Abstractions.Persistence;
 using EdgeGateway.Application.Collection.Models;
 using EdgeGateway.Application.Sending.Models;
+using EdgeGateway.Application.Sending;
 using EdgeGateway.Domain.Channels;
 using EdgeGateway.Infrastructure.Communication;
 using EdgeGateway.Infrastructure.Communication.Http;
@@ -46,9 +47,11 @@ public class ChannelLifecycleTests
     {
         await using var context = await GatewayTestContext.CreateAsync();
         var (channel, _) = await AddChannelAsync(context, SendProtocol.Mqtt);
+        await context.Db.Entry(channel).Collection(item => item.DataPointMappings).LoadAsync();
         channel.IsEnabled = false;
         var repository = context.Scope.ServiceProvider.GetRequiredService<IChannelRepository>();
-        var operation = await repository.UpdateWithOperationAsync(channel, "Disable", "old", "new");
+        var targetFingerprint = ChannelConfigurationVersion.ComputeState(channel);
+        var operation = await repository.UpdateWithOperationAsync(channel, "Disable", "old", targetFingerprint);
 
         await context.Management.RecoverPendingChannelOperationsAsync();
         await context.Management.RecoverPendingChannelOperationsAsync();
@@ -58,6 +61,72 @@ public class ChannelLifecycleTests
         Assert.Equal("Applied", stored.Status);
         Assert.Equal(1, stored.Attempts);
         Assert.Empty(await repository.GetPendingOperationsAsync());
+    }
+
+    /// <summary>连续配置会提高目标代际，旧待应用操作终结为 Superseded，只有新目标进入恢复。</summary>
+    [Fact]
+    public async Task NewChannelRevisionSupersedesOlderOperationBeforeRecovery()
+    {
+        await using var context = await GatewayTestContext.CreateAsync();
+        var (channel, _) = await AddChannelAsync(context, SendProtocol.Mqtt);
+        await context.Db.Entry(channel).Collection(item => item.DataPointMappings).LoadAsync();
+        var repository = context.Scope.ServiceProvider.GetRequiredService<IChannelRepository>();
+
+        channel.Name = "Generation A";
+        var firstFingerprint = ChannelConfigurationVersion.ComputeState(channel);
+        var first = await repository.UpdateWithOperationAsync(channel, "Update", "old", firstFingerprint);
+        channel.Name = "Generation B";
+        var secondFingerprint = ChannelConfigurationVersion.ComputeState(channel);
+        var second = await repository.UpdateWithOperationAsync(channel, "Update", firstFingerprint, secondFingerprint);
+
+        Assert.Equal(first.TargetRevision + 1, second.TargetRevision);
+        Assert.Equal(second.OperationId,
+            (await repository.GetLatestOperationForChannelAsync(channel.Id))?.OperationId);
+        var firstPersisted = await repository.GetOperationByIdAsync(first.OperationId);
+        Assert.Equal("Superseded", firstPersisted!.Status);
+        Assert.Equal("PendingApply", (await repository.GetOperationByIdAsync(second.OperationId))!.Status);
+        Assert.Equal([second.OperationId], (await repository.GetPendingOperationsAsync()).Select(item => item.OperationId));
+
+        await context.Management.RecoverPendingChannelOperationsAsync();
+
+        Assert.Equal("Superseded", (await repository.GetOperationByIdAsync(first.OperationId))!.Status);
+        Assert.Equal("Applied", (await repository.GetOperationByIdAsync(second.OperationId))!.Status);
+        var latestStatus = Assert.Single(await context.Management.GetLatestChannelOperationStatusesAsync());
+        Assert.Equal(second.OperationId, latestStatus.OperationId);
+        var runtime = context.Sender.GetChannelRuntimeStatus(channel.Id);
+        Assert.Equal(runtime.WorkerState, latestStatus.RuntimeWorkerState);
+        Assert.Equal(runtime.TransportState, latestStatus.RuntimeTransportState);
+        Assert.Equal(runtime.Generation, latestStatus.RuntimeGeneration);
+    }
+
+    /// <summary>恢复任务只捞到期重试，终态更新采用条件状态迁移且不能被旧工作回退。</summary>
+    [Fact]
+    public async Task ChannelRetryIsScheduledByDueTimeAndTerminalStateCannotRegress()
+    {
+        await using var context = await GatewayTestContext.CreateAsync();
+        var (channel, _) = await AddChannelAsync(context, SendProtocol.Mqtt);
+        await context.Db.Entry(channel).Collection(item => item.DataPointMappings).LoadAsync();
+        var repository = context.Scope.ServiceProvider.GetRequiredService<IChannelRepository>();
+        var targetFingerprint = ChannelConfigurationVersion.ComputeState(channel);
+        var operation = await repository.UpdateWithOperationAsync(channel, "Update", "old", targetFingerprint);
+        var dueAt = DateTime.UtcNow.AddMinutes(1);
+
+        Assert.True(await repository.TryTransitionOperationAsync(
+            operation.OperationId, operation.TargetRevision, "PendingApply", "RetryWaiting",
+            "暂时不可用", dueAt, null));
+        Assert.Empty(await repository.GetPendingOperationsAsync());
+
+        var stored = await context.Db.ChannelConfigurationOperations.SingleAsync(item => item.OperationId == operation.OperationId);
+        stored.NextAttemptAtUtc = DateTime.UtcNow.AddSeconds(-1);
+        await context.Db.SaveChangesAsync();
+        Assert.Contains(await repository.GetPendingOperationsAsync(), item => item.OperationId == operation.OperationId);
+
+        Assert.True(await repository.TryTransitionOperationAsync(
+            operation.OperationId, operation.TargetRevision, "RetryWaiting", "Applied", null, null, DateTime.UtcNow));
+        Assert.False(await repository.TryTransitionOperationAsync(
+            operation.OperationId, operation.TargetRevision, "RetryWaiting", "NeedsAttention",
+            "迟到失败", null, DateTime.UtcNow));
+        Assert.Equal("Applied", (await repository.GetOperationByIdAsync(operation.OperationId))!.Status);
     }
 
     [Fact]

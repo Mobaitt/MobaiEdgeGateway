@@ -5,7 +5,17 @@
 
       <el-table-column prop="tag" label="Tag" min-width="180" header-align="left" show-overflow-tooltip>
         <template #default="{ row }">
-          <span class="mono tag-text">{{ row.tag }}</span>
+          <div class="tag-cell">
+            <span class="mono tag-text">{{ row.tag }}</span>
+            <el-tag v-if="getVisiblePendingCommand(row.id)?.state === 'Writing'" size="small" type="warning" effect="dark" class="pending-command-tag">
+              命令处理中
+            </el-tag>
+            <el-tooltip v-else-if="getVisiblePendingCommand(row.id)" content="点击读取当前设备值，与本次命令目标核对" placement="top">
+              <el-button size="small" link type="warning" class="pending-command-action" @click.stop="emit('diagnose', row)">
+                读取核对
+              </el-button>
+            </el-tooltip>
+          </div>
         </template>
       </el-table-column>
 
@@ -102,6 +112,7 @@
 import { toRefs } from 'vue'
 import { formatDateTime } from '@/api/constants'
 import type { DataPointItem, RealtimeDataItem } from '@/types'
+import type { PendingControlCommand } from '@/utils/controlCommand'
 import AppTable from '@/components/AppTable.vue'
 
 type DataPointRow = DataPointItem
@@ -111,6 +122,7 @@ const props = defineProps<{
   loading: boolean
   deviceEnabled: boolean
   realtimeData: Record<string, RealtimeDataItem>
+  pendingControlCommands: Record<number, PendingControlCommand>
   page: number
   pageSize: number
   total: number
@@ -132,6 +144,13 @@ const emit = defineEmits<{
 }>()
 
 const getRealtimeData = (row: DataPointRow) => props.realtimeData[row.tag] || null
+
+// 只在点位行标记仍需处理或人工核对的命令；已完成和已拒绝的历史记录不占用表格空间。
+const getVisiblePendingCommand = (dataPointId: number): PendingControlCommand | null => {
+  const command = props.pendingControlCommands[dataPointId]
+  return command && ['Writing', 'Unknown', 'Mismatch', 'Expired'].includes(command.state) ? command : null
+}
+
 </script>
 
 <style scoped lang="scss">
@@ -144,6 +163,9 @@ const getRealtimeData = (row: DataPointRow) => props.realtimeData[row.tag] || nu
 }
 
 .tag-text { color: var(--cyan); }
+.tag-cell { display: flex; flex-direction: column; align-items: flex-start; gap: 5px; min-width: 0; }
+.pending-command-tag { max-width: 100%; font-size: 11px; }
+.pending-command-action { height: 20px; padding: 0; font-size: 11px; }
 .mono { font-family: var(--font-mono); }
 .addr-text, .time-text, .empty-text, .value-unit { color: var(--text-muted); }
 .realtime-value { font-weight: 600; color: var(--text-primary); background: var(--bg-card); border-color: var(--border-muted); }

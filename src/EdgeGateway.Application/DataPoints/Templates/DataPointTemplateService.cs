@@ -166,6 +166,8 @@ public class DataPointTemplateService
                 var policyVersion = existing.ControlPolicyVersion;
                 ApplyItem(existing, item, tag);
                 existing.ControlPolicyVersion = checked(policyVersion + 1);
+                // 模板覆盖控制目标后撤销显式授权，避免模板内容替代现场复核。
+                existing.IsControllable = false;
                 changes.Add(existing);
                 overwritten++;
                 continue;
@@ -206,7 +208,8 @@ public class DataPointTemplateService
             Scale = point.Scale,
             Offset = point.Offset,
             IsEnabled = point.IsEnabled,
-            IsControllable = point.IsControllable,
+            // 模板只保存点位定义，不保存某台现场设备上的控制授权。
+            IsControllable = false,
             ControlMin = point.ControlMin,
             ControlMax = point.ControlMax,
             ControlTolerance = point.ControlTolerance
@@ -227,7 +230,8 @@ public class DataPointTemplateService
         point.Scale = item.Scale;
         point.Offset = item.Offset;
         point.IsEnabled = item.IsEnabled;
-        point.IsControllable = item.IsControllable;
+        // 导入或套用模板不会授予设备控制权限。
+        point.IsControllable = false;
         point.ControlMin = item.ControlMin;
         point.ControlMax = item.ControlMax;
         point.ControlTolerance = item.ControlTolerance;

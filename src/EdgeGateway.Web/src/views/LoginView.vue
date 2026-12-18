@@ -19,8 +19,8 @@
             @keyup.enter="submit"
           />
         </el-form-item>
-        <el-button type="primary" class="submit-button" :loading="submitting" @click="submit">
-          登录
+        <el-button type="primary" class="submit-button" :loading="submitting" :disabled="retryAfterSeconds > 0" @click="submit">
+          {{ retryAfterSeconds > 0 ? `${retryAfterSeconds} 秒后重试` : '登录' }}
         </el-button>
       </el-form>
     </section>
@@ -29,17 +29,31 @@
 
 <script setup lang="ts">
 // 业务说明：本模块负责管理用户身份验证和登录状态，保持前端交互与网关业务契约一致。
-import { ref } from 'vue'
+import { onUnmounted, ref } from 'vue'
 import { ElMessage } from 'element-plus'
-import { login } from '@/api/auth'
+import { login, type AuthenticatedUser } from '@/api/auth'
 
-const emit = defineEmits<{ authenticated: [] }>()
+const emit = defineEmits<{ authenticated: [user: AuthenticatedUser] }>()
 const username = ref('')
 const password = ref('')
 const submitting = ref(false)
+const retryAfterSeconds = ref(0)
+let retryCountdown: number | null = null
+
+const startRetryCountdown = (seconds: number) => {
+  retryAfterSeconds.value = seconds
+  if (retryCountdown !== null) window.clearInterval(retryCountdown)
+  retryCountdown = window.setInterval(() => {
+    retryAfterSeconds.value = Math.max(0, retryAfterSeconds.value - 1)
+    if (retryAfterSeconds.value === 0 && retryCountdown !== null) {
+      window.clearInterval(retryCountdown)
+      retryCountdown = null
+    }
+  }, 1000)
+}
 
 const submit = async () => {
-  if (submitting.value) return
+  if (submitting.value || retryAfterSeconds.value > 0) return
   if (!username.value || !password.value) {
     ElMessage.warning('请输入用户名和密码')
     return
@@ -47,18 +61,26 @@ const submit = async () => {
 
   submitting.value = true
   try {
-    await login(username.value, password.value)
+    const user = await login(username.value, password.value)
     password.value = ''
-    emit('authenticated')
+    emit('authenticated', user)
   } catch (error: unknown) {
-    const responseMessage = (error as { response?: { data?: { message?: string } } })
-      ?.response?.data?.message
+    const response = (error as { response?: { status?: number; headers?: Record<string, string>; data?: { message?: string } } })?.response
+    const retryAfter = Number(response?.headers?.['retry-after']) || 60
+    const responseMessage = Number(response?.status) === 429
+      ? `登录请求过于频繁，请等待 ${retryAfter} 秒后再试`
+      : response?.data?.message
+    if (Number(response?.status) === 429) startRetryCountdown(retryAfter)
     const errorMessage = error instanceof Error ? error.message : undefined
     ElMessage.error(responseMessage || errorMessage || '登录失败，请检查账号配置后重试')
   } finally {
     submitting.value = false
   }
 }
+
+onUnmounted(() => {
+  if (retryCountdown !== null) window.clearInterval(retryCountdown)
+})
 </script>
 
 <style scoped>

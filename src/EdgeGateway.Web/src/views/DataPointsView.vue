@@ -89,6 +89,7 @@
           :loading="loading"
           :device-enabled="deviceEnabled"
           :realtime-data="realtimeData"
+          :pending-control-commands="pendingControlCommands"
           :page="pagination.page"
           :page-size="pagination.pageSize"
           :total="pagination.total"
@@ -117,14 +118,19 @@
       @close="handleDialogClose"
     />
 
-    <DataPointDiagnosticDialog v-model="diagnosticVisible" :device-id="deviceId" :point="diagnosticPoint" />
+    <DataPointDiagnosticDialog
+      v-model="diagnosticVisible"
+      :device-id="deviceId"
+      :point="diagnosticPoint"
+      :pending-control-command="diagnosticPendingControlCommand"
+      @acknowledge-pending-command="acknowledgePendingControlCommand"
+    />
 
     <DataPointControlDialog
       v-model="controlDialogVisible"
       :data-point="controllingDataPoint"
       :current-value="controllingCurrentValue"
       :submitting="controlSubmitting"
-      :pending-command="pendingControlCommandInfo"
       @submit="handleControlSubmit"
       @close="handleControlClose"
     />
@@ -161,6 +167,7 @@ import {
   controlCommandIdentity,
   controlTargetText,
   findPendingControlCommand,
+  isCurrentControlCommand,
   pruneControlCommandRegistry,
   readControlCommandRegistry,
   reuseOrCreateControlCommand,
@@ -224,12 +231,18 @@ const editingDataPoint = ref<DataPointItem | null>(null)
 
 const diagnosticVisible = ref(false)
 const diagnosticPoint = ref<DataPointItem | null>(null)
-const openDiagnostic = (point: DataPointItem) => { diagnosticPoint.value = point; diagnosticVisible.value = true }
+const diagnosticPendingControlCommand = ref<PendingControlCommand | null>(null)
+const openDiagnostic = (point: DataPointItem) => {
+  diagnosticPoint.value = point
+  const command = pendingControlCommands.value[point.id]
+  diagnosticPendingControlCommand.value = command && ['Unknown', 'Mismatch', 'Expired'].includes(command.state) ? command : null
+  diagnosticVisible.value = true
+}
 const controlDialogVisible = ref(false)
 const controllingDataPoint = ref<DataPointItem | null>(null)
 const controlSubmitting = ref(false)
 const pendingControlCommand = ref<PendingControlCommand | null>(null)
-const pendingControlCommandInfo = ref<PendingControlCommand | null>(null)
+const pendingControlCommands = ref<Record<number, PendingControlCommand>>({})
 const controlRegistryScope = ref<{ gatewayId: string; username: string } | null>(null)
 const templates = ref<DataPointTemplateItem[]>([])
 const selectedTemplateId = ref<number | null>(null)
@@ -238,6 +251,21 @@ const csvBusy = ref(false)
 
 const enabledCount = ref(0)
 const normalDataPointCount = computed(() => dataPoints.value.length)
+
+// 从当前用户隔离的会话登记中构建点位状态索引，让命令提示贴近对应点位显示。
+const refreshPendingControlCommands = () => {
+  const scope = controlRegistryScope.value
+  if (!scope) {
+    pendingControlCommands.value = {}
+    return
+  }
+
+  const commandsByPoint: Record<number, PendingControlCommand> = {}
+  for (const command of readControlCommandRegistry(scope.gatewayId, scope.username)) {
+    if (command.deviceId === deviceId.value) commandsByPoint[command.dataPointId] = command
+  }
+  pendingControlCommands.value = commandsByPoint
+}
 
 const filteredDataPoints = computed(() => {
   return dataPoints.value.filter(item => {
@@ -530,14 +558,16 @@ const openEdit = (row: DataPointItem) => {
 }
 
 const openControl = (row: DataPointItem) => {
+  controlSubmitting.value = false
   controllingDataPoint.value = row as DataPointItem
-  pendingControlCommandInfo.value = findPendingControlCommand(
+  const pendingCommand = findPendingControlCommand(
     readControlCommandRegistry(controlRegistryScope.value?.gatewayId ?? '', controlRegistryScope.value?.username ?? ''),
     deviceId.value,
     row.id
   )
+  refreshPendingControlCommands()
   controlDialogVisible.value = true
-  if (pendingControlCommandInfo.value) void refreshPendingControlStatus(row)
+  if (pendingCommand) void refreshPendingControlStatus(row)
 }
 
 const handleSubmit = async (data: DataPointForm) => {
@@ -563,6 +593,8 @@ const handleSubmit = async (data: DataPointForm) => {
 
 const handleControlSubmit = async (request: { value: unknown; valueMode: 'Raw' | 'Engineering' }) => {
   if (!controllingDataPoint.value) return
+  const targetPoint = controllingDataPoint.value
+  const targetDeviceId = deviceId.value
   const { value, valueMode } = request
 
   const scope = controlRegistryScope.value
@@ -571,9 +603,9 @@ const handleControlSubmit = async (request: { value: unknown; valueMode: 'Raw' |
     return
   }
 
-  const identity = controlCommandIdentity(controllingDataPoint.value.tag, valueMode, value)
+  const identity = controlCommandIdentity(targetPoint.tag, valueMode, value)
   const storedCommands = readControlCommandRegistry(scope.gatewayId, scope.username)
-  const previous = findPendingControlCommand(storedCommands, deviceId.value, controllingDataPoint.value.id)
+  const previous = findPendingControlCommand(storedCommands, targetDeviceId, targetPoint.id)
   if (previous && previous.state === 'Writing') {
     ElMessage.warning(`命令 ${previous.commandId} 仍在处理中。请先查询状态并读取设备当前值，不要并行下发。`)
     return
@@ -588,13 +620,13 @@ const handleControlSubmit = async (request: { value: unknown; valueMode: 'Raw' |
     } catch {
       return
     }
-    clearPendingControlCommand(scope.gatewayId, scope.username, deviceId.value, controllingDataPoint.value.id)
-    pendingControlCommandInfo.value = null
+    clearPendingControlCommand(scope.gatewayId, scope.username, targetDeviceId, targetPoint.id)
+    refreshPendingControlCommands()
   }
 
   try {
     await ElMessageBox.confirm(
-      `确认向点位「${controllingDataPoint.value.name}」发送 ${valueMode} 指令值「${String(value)}」吗？`,
+      `确认向点位「${targetPoint.name}」发送 ${valueMode} 指令值「${String(value)}」吗？`,
       '确认发送指令',
       {
         type: 'warning',
@@ -609,9 +641,9 @@ const handleControlSubmit = async (request: { value: unknown; valueMode: 'Raw' |
   controlSubmitting.value = true
   const command = {
     ...reuseOrCreateControlCommand(identity, null),
-    deviceId: deviceId.value,
-    dataPointId: controllingDataPoint.value.id,
-    tag: controllingDataPoint.value.tag,
+    deviceId: targetDeviceId,
+    dataPointId: targetPoint.id,
+    tag: targetPoint.tag,
     valueMode,
     exactValue: controlTargetText(value),
     isBoolean: typeof value === 'boolean',
@@ -626,49 +658,62 @@ const handleControlSubmit = async (request: { value: unknown; valueMode: 'Raw' |
     return
   }
   pendingControlCommand.value = command
-  pendingControlCommandInfo.value = command
+  refreshPendingControlCommands()
   try {
-    const res = await controlDataPoint(controllingDataPoint.value.tag, value, commandId, valueMode, expiresAt)
+    const res = await controlDataPoint(command.tag, value, commandId, valueMode, expiresAt)
     const latest = (res as { data?: RealtimeDataItem }).data
 
-    if (latest?.tag) {
+    if (targetDeviceId === deviceId.value && latest?.tag) {
       realtimeData.value = {
         ...realtimeData.value,
         [latest.tag]: latest
       }
       lastUpdateTime.value = new Date()
-    } else {
+    } else if (targetDeviceId === deviceId.value) {
       await fetchRealtimeData()
     }
 
-    updatePendingControlCommand(scope.gatewayId, scope.username, deviceId.value, command.dataPointId, {
+    updatePendingControlCommand(scope.gatewayId, scope.username, targetDeviceId, command.dataPointId, {
       state: 'Confirmed', lastCheckedAt: new Date().toISOString()
-    })
-    controlDialogVisible.value = false
-    ElMessage.success('指令发送成功，设备读回已确认')
+    }, window.sessionStorage, Date.now(), commandId)
+    refreshPendingControlCommands()
+    if (isCurrentControlCommand(pendingControlCommand.value?.commandId, commandId,
+      deviceId.value, targetDeviceId, controllingDataPoint.value?.id, command.dataPointId)) {
+      controlDialogVisible.value = false
+      ElMessage.success('指令发送成功，设备读回已确认')
+    }
   } catch (error: any) {
     const errorCode = error.response?.data?.errorCode
     const responseStatus = Number(error.response?.status ?? 0)
     if (errorCode === 'CONTROL_VALUE_MISMATCH') {
-      updatePendingControlCommand(scope.gatewayId, scope.username, deviceId.value, command.dataPointId, {
+      updatePendingControlCommand(scope.gatewayId, scope.username, targetDeviceId, command.dataPointId, {
         state: 'Mismatch', lastCheckedAt: new Date().toISOString()
-      })
+      }, window.sessionStorage, Date.now(), commandId)
+      refreshPendingControlCommands()
       const evidence = error.response?.data?.errorDetails
       const actual = evidence?.actualRawValue !== undefined ? `；设备回读 ${String(evidence.actualRawValue)}` : ''
-      ElMessage.warning(`设备回读与目标不一致${actual}，请读取当前值并人工核对。`)
+      if (isCurrentControlCommand(pendingControlCommand.value?.commandId, commandId,
+        deviceId.value, targetDeviceId, controllingDataPoint.value?.id, command.dataPointId))
+        ElMessage.warning(`设备回读与目标不一致${actual}，请读取当前值并人工核对。`)
     } else if (errorCode === 'CONTROL_OUTCOME_UNKNOWN' || !error.response || responseStatus >= 500) {
-      updatePendingControlCommand(scope.gatewayId, scope.username, deviceId.value, command.dataPointId, {
+      updatePendingControlCommand(scope.gatewayId, scope.username, targetDeviceId, command.dataPointId, {
         state: 'Unknown', lastCheckedAt: new Date().toISOString()
-      })
-      ElMessage.error('设备是否执行暂时无法确认。请读取设备当前值；本页面不会自动重发该命令。')
+      }, window.sessionStorage, Date.now(), commandId)
+      refreshPendingControlCommands()
+      if (isCurrentControlCommand(pendingControlCommand.value?.commandId, commandId,
+        deviceId.value, targetDeviceId, controllingDataPoint.value?.id, command.dataPointId))
+        ElMessage.error('设备是否执行暂时无法确认。请读取设备当前值；本页面不会自动重发该命令。')
     } else {
-      updatePendingControlCommand(scope.gatewayId, scope.username, deviceId.value, command.dataPointId, {
+      updatePendingControlCommand(scope.gatewayId, scope.username, targetDeviceId, command.dataPointId, {
         state: 'Rejected', lastCheckedAt: new Date().toISOString()
-      })
-      ElMessage.error(error.message || '指令发送失败')
+      }, window.sessionStorage, Date.now(), commandId)
+      refreshPendingControlCommands()
+      if (isCurrentControlCommand(pendingControlCommand.value?.commandId, commandId,
+        deviceId.value, targetDeviceId, controllingDataPoint.value?.id, command.dataPointId))
+        ElMessage.error(error.message || '指令发送失败')
     }
   } finally {
-    controlSubmitting.value = false
+    if (pendingControlCommand.value?.commandId === commandId) controlSubmitting.value = false
   }
 }
 
@@ -715,36 +760,56 @@ const handleDialogClose = () => {
 const handleControlClose = () => {
   controllingDataPoint.value = null
   pendingControlCommand.value = null
-  pendingControlCommandInfo.value = null
+}
+
+// 用户完成一次 Good 质量读取并明确确认后，只清除本地阻止登记，服务端审计继续保留。
+const acknowledgePendingControlCommand = (command: PendingControlCommand) => {
+  const scope = controlRegistryScope.value
+  if (!scope) return
+  const current = findPendingControlCommand(
+    readControlCommandRegistry(scope.gatewayId, scope.username), command.deviceId, command.dataPointId
+  )
+  if (current?.commandId !== command.commandId) return
+
+  clearPendingControlCommand(scope.gatewayId, scope.username, command.deviceId, command.dataPointId)
+  refreshPendingControlCommands()
+  diagnosticPendingControlCommand.value = null
+  diagnosticVisible.value = false
+  ElMessage.success('已解除本地点位的待核对标记；服务端命令审计仍保留。')
 }
 
 const refreshPendingControlStatus = async (row: DataPointItem) => {
   const scope = controlRegistryScope.value
   if (!scope) return
+  const targetDeviceId = deviceId.value
   let command = findPendingControlCommand(
-    readControlCommandRegistry(scope.gatewayId, scope.username), deviceId.value, row.id
+    readControlCommandRegistry(scope.gatewayId, scope.username), targetDeviceId, row.id
   )
   if (!command) return
 
   for (let attempt = 0; attempt < 8; attempt++) {
     let state: PendingControlCommand['state'] = 'Unknown'
+    let auditLookup: PendingControlCommand['auditLookup'] = 'Unavailable'
     try {
       const response = await getControlCommandStatus(command.commandId) as {
         data?: { status?: string }
       }
       const status = response.data?.status
-      if (status === 'Writing' || status === 'Confirmed' || status === 'Mismatch' || status === 'Rejected' || status === 'Unknown')
+      if (status === 'Writing' || status === 'Confirmed' || status === 'Mismatch' || status === 'Rejected' || status === 'Unknown') {
         state = status
-    } catch {
-      // 无记录或暂时无法查询均保持 Unknown，不推断设备未执行，也不自动重发。
+        auditLookup = 'Available'
+      }
+    } catch (error: any) {
+      auditLookup = Number(error.response?.status) === 404 ? 'NotFound' : 'Unavailable'
+      // 查不到审计或查询暂时失败均保持 Unknown，不推断设备未执行，也不自动重发。
     }
-    updatePendingControlCommand(scope.gatewayId, scope.username, deviceId.value, row.id, {
-      state, lastCheckedAt: new Date().toISOString()
-    })
+    updatePendingControlCommand(scope.gatewayId, scope.username, targetDeviceId, row.id, {
+      state, auditLookup, lastCheckedAt: new Date().toISOString()
+    }, window.sessionStorage, Date.now(), command.commandId)
+    refreshPendingControlCommands()
     command = findPendingControlCommand(
-      readControlCommandRegistry(scope.gatewayId, scope.username), deviceId.value, row.id
+      readControlCommandRegistry(scope.gatewayId, scope.username), targetDeviceId, row.id
     )
-    pendingControlCommandInfo.value = command
     if (state !== 'Writing' || attempt === 7) return
     await new Promise(resolve => window.setTimeout(resolve, 1000))
   }
@@ -760,6 +825,7 @@ onMounted(() => {
       if (controlRegistryScope.value) {
         const removed = pruneControlCommandRegistry(controlRegistryScope.value.gatewayId, controlRegistryScope.value.username)
         if (removed > 0) ElMessage.warning(`已清理 ${removed} 条超过保留期的已完成本地登记；如需核对，请查询服务端命令审计。`)
+        refreshPendingControlCommands()
       }
     } catch {
       // 无法建立隔离键时禁用物理写入，避免命令无法被后续核对。

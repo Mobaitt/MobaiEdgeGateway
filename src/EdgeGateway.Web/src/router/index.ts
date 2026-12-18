@@ -54,6 +54,12 @@ const routes: RouteRecordRaw[] = [
         name: 'GatewayFleet',
         component: () => import('@/views/GatewayFleetView.vue'),
         meta: { title: '网关管理', icon: 'Connection', systemAdminOnly: true }
+      },
+      {
+        path: 'control-logs',
+        name: 'ControlLogs',
+        component: () => import('@/views/ControlAuditView.vue'),
+        meta: { title: '控制日志', icon: 'Document', controlAuditVisible: true }
       }
     ]
   }

@@ -1,6 +1,6 @@
 <template>
   <div v-if="loading" class="auth-loading" role="status">正在验证登录状态…</div>
-  <LoginView v-else-if="!authenticated" @authenticated="authenticated = true" />
+  <LoginView v-else-if="!authenticated" @authenticated="handleAuthenticated" />
   <router-view v-else />
 </template>
 
@@ -9,16 +9,29 @@
 import { onMounted, onUnmounted, ref } from 'vue'
 import LoginView from '@/views/LoginView.vue'
 import { getCurrentUser } from '@/api/auth'
+import type { AuthenticatedUser } from '@/api/auth'
+import { useAuthSession } from '@/composables/useAuthSession'
+import { clearPendingControlRegistriesOnLogout } from '@/utils/controlCommand'
 
 const loading = ref(true)
 const authenticated = ref(false)
+const { setCurrentUser, clearCurrentUser } = useAuthSession()
 
-const handleAuthExpired = () => { authenticated.value = false }
+const handleAuthExpired = () => {
+  clearPendingControlRegistriesOnLogout()
+  clearCurrentUser()
+  authenticated.value = false
+}
+
+const handleAuthenticated = (user: AuthenticatedUser) => {
+  setCurrentUser(user)
+  authenticated.value = true
+}
 
 onMounted(async () => {
   window.addEventListener('gateway-auth-expired', handleAuthExpired)
   try {
-    await getCurrentUser()
+    setCurrentUser(await getCurrentUser())
     authenticated.value = true
   } catch {
     authenticated.value = false

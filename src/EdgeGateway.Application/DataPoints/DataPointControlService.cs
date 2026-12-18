@@ -8,6 +8,7 @@ using EdgeGateway.Domain.DataPoints;
 using EdgeGateway.Domain.Devices;
 using EdgeGateway.Domain.Modbus;
 using System.Net.Sockets;
+using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -270,32 +271,40 @@ public class DataPointControlService
                     $"控制命令 {commandId} 已进入设备写入阶段，响应未能确认且设备是否执行未知；请先读取设备当前值，再决定是否重新下发。", ex);
             }
 
-            CollectedData? readBack = null;
+            var writeCompletedTimestamp = Stopwatch.GetTimestamp();
+            CollectedData readBack;
             try
             {
-                var readResult = await strategy.ReadBatchCompatibleAsync([dataPoint], cancellationToken);
-                readBack = readResult.Values.FirstOrDefault();
+                // 确认必须来自本次主动轮询；订阅缓存或旧版无身份回调不能证明设备当前值。
+                if (strategy is not IPollingReader activeReader)
+                    throw new InvalidOperationException("当前驱动没有提供可用于控制确认的主动读取能力。");
+
+                var readStartedTimestamp = Stopwatch.GetTimestamp();
+                var readResult = await activeReader.ReadBatchAsync([dataPoint], cancellationToken);
+                var readCompletedTimestamp = Stopwatch.GetTimestamp();
+                var evidenceError = ValidateReadBackEvidence(
+                    readResult, device.Id, dataPoint, writeCompletedTimestamp, readStartedTimestamp, readCompletedTimestamp);
+                if (evidenceError is not null)
+                    throw new InvalidDataException(evidenceError);
+
+                readBack = readResult.Values[0];
+                // 再次读取服务端配置快照，确保回读期间连接和目标代际没有切换。
+                await EnsureControlConfigurationCurrentAsync(targetSnapshot, cancellationToken);
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
-                await _collectionService.OverrideDataPointValueAsync(dataPoint, null, device.Code, DataQuality.Bad, controlOperation);
                 throw new UnknownControlOutcomeException("Write completed, but read-back failed; the device value is unconfirmed. Read the current device value before retrying.", ex);
             }
 
-            actualValue = readBack?.Value;
-            var quality = actualValue == null ? DataQuality.Bad : readBack!.Quality;
-            var cacheSample = readBack ?? new CollectedData { Quality = DataQuality.Bad, Timestamp = DateTime.UtcNow };
-            await _collectionService.OverrideDataPointValueAsync(dataPoint, cacheSample, device.Code, controlOperation);
-            if (quality != DataQuality.Good)
-                throw new UnknownControlOutcomeException("Write completed, but read-back quality is not Good; the device value is unconfirmed. Read the current device value before retrying.");
-
-            var rawReadBack = readBack!.RawValue;
-            if (rawReadBack is null)
-                throw new UnknownControlOutcomeException("Write completed, but the driver did not provide a trustworthy raw read-back; the device value is unconfirmed.");
+            actualValue = readBack.Value;
+            var quality = readBack.Quality;
+            var rawReadBack = readBack.RawValue!;
             var actualEngineeringValue = ControlPolicyValidator.IsNumeric(dataPoint.DataType)
                 ? ControlPolicyValidator.ToEngineeringValue(dataPoint, ControlValueNormalizer.Normalize(dataPoint, rawReadBack)).ToString(System.Globalization.CultureInfo.InvariantCulture)
                 : null;
-            var readBackAt = new DateTimeOffset(DateTime.SpecifyKind(readBack.Timestamp, DateTimeKind.Utc));
+            var readBackAt = new DateTimeOffset(readBack.Timestamp);
+            // 只有完整身份、Good 质量和可解析原始值的回读才允许覆盖实时快照。
+            await _collectionService.OverrideDataPointValueAsync(dataPoint, readBack, device.Code, controlOperation);
             if (!ControlValueMatches(dataPoint, normalizedValue, rawReadBack))
             {
                 var mismatchResult = new ControlExecutionResult(
@@ -627,6 +636,51 @@ public class DataPointControlService
     private static int GetConnectionVersion(Device device) =>
         device.Connection?.ConfigurationVersion ??
         (device.Protocol == CollectionProtocol.Modbus ? Math.Max(device.Id, 1) : 0);
+
+    /// <summary>确认一次写入后的主动回读结果具有唯一身份、可信质量和可解析的原始值。</summary>
+    private static string? ValidateReadBackEvidence(
+        CollectionResult result,
+        int expectedDeviceId,
+        DataPoint expectedPoint,
+        long writeCompletedTimestamp,
+        long readStartedTimestamp,
+        long readCompletedTimestamp)
+    {
+        if (readStartedTimestamp < writeCompletedTimestamp || readCompletedTimestamp < readStartedTimestamp)
+            return "主动回读没有发生在本次写入完成之后。";
+        if (!result.ConnectionHealthy)
+            return "回读期间设备连接未报告健康状态。";
+        if (result.RequestedCount != 1 || result.SuccessCount != 1 || result.FailureCount != 0 || result.Values.Count != 1)
+            return "回读结果不是目标点位的唯一成功样本。";
+
+        var sample = result.Values[0];
+        if (sample.DeviceId != expectedDeviceId || sample.DataPointId != expectedPoint.Id ||
+            !string.Equals(sample.Tag, expectedPoint.Tag, StringComparison.Ordinal))
+            return "回读样本的设备或点位身份与控制目标不一致。";
+        if (sample.Quality != DataQuality.Good || sample.Value is null || sample.RawValue is null)
+            return "回读样本缺失、质量不佳或没有原始协议值。";
+        if (sample.Timestamp.Kind != DateTimeKind.Utc || sample.Timestamp == default)
+            return "回读样本没有有效的 UTC 采样时间。";
+
+        try
+        {
+            _ = ControlValueNormalizer.Normalize(expectedPoint, sample.RawValue);
+        }
+        catch (InvalidOperationException exception)
+        {
+            return $"回读原始值与点位数据类型不匹配：{exception.Message}";
+        }
+        catch (OverflowException)
+        {
+            return "回读原始值超出点位数据类型范围。";
+        }
+
+        if (sample.Value is double doubleValue && !double.IsFinite(doubleValue) ||
+            sample.Value is float floatValue && !float.IsFinite(floatValue))
+            return "回读显示值为非有限数值。";
+
+        return null;
+    }
 
     /// <summary>将设备原始回读值归一化后与目标比较；当前浮点策略采用零容差精确确认。</summary>
     private static bool ControlValueMatches(DataPoint point, object expected, object actual)

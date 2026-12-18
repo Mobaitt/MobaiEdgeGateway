@@ -18,6 +18,19 @@
       <span>选择需要通过此通道发出的数据点。采集到的数据将按下方映射关系发送，可为每个数据点设置<strong>别名</strong>以适配目标系统的字段名。</span>
     </div>
 
+    <div v-if="operationStatuses[channelId]" class="operation-banner" role="status">
+      <div>
+        <strong>{{ operationStatusLabel(operationStatuses[channelId]) }}</strong>
+        <span class="operation-runtime">运行态：{{ operationStatuses[channelId].runtimeWorkerState || '未知' }} / {{ operationStatuses[channelId].runtimeTransportState || '未知' }}</span>
+        <p v-if="operationStatuses[channelId].lastFailure">{{ operationStatuses[channelId].lastFailure }}</p>
+      </div>
+      <el-button
+        v-if="operationStatuses[channelId].status === 'NeedsAttention'"
+        size="small" type="warning" plain
+        @click="retryOperation(operationStatuses[channelId].operationId)"
+      >核对后重试</el-button>
+    </div>
+
     <!-- 主内容区域 -->
     <div class="main-content">
       <!-- 搜索工具栏 -->
@@ -124,10 +137,12 @@ import {ArrowLeft, Delete, InfoFilled, Plus, Search} from '@element-plus/icons-v
 import EmptyState from '@/components/EmptyState.vue'
 import AppTable from '@/components/AppTable.vue'
 import BindDataPointDialog from '@/dialogs/mapping/BindDataPointDialog.vue'
-import {bindDataPoints, deleteMapping, getMappings, getMappingsPaged} from '@/api/channel'
+import {bindDataPoints, deleteMapping, getLatestChannelOperation, getMappings, getMappingsPaged} from '@/api/channel'
 import {getDataPoints, getDevices} from '@/api/device'
 import {formatDateTime} from '@/api/constants'
 import type {DataPointItem, DeviceNode, MappingItem} from '@/types'
+import {readChannelOperationMutation, type ChannelOperationStatus} from '@/utils/channelOperation'
+import {useChannelOperationMonitor} from '@/composables/useChannelOperationMonitor'
 
 type DeviceTreeItem = DeviceNode
 
@@ -235,11 +250,25 @@ const handleBindSubmit = async (selectedIds: Set<number>) => {
       mapping.dataPointId !== undefined && !selectedIds.has(mapping.dataPointId)
     )
 
-    if (addedIds.length > 0) await bindDataPoints(channelId.value, addedIds)
-    await Promise.all(removedMappings.map(mapping => deleteMapping(mapping.id)))
+    let runtimePending = false
+    if (addedIds.length > 0) {
+      const response = await bindDataPoints(channelId.value, addedIds)
+      const mutation = readChannelOperationMutation(response)
+      if (mutation && !mutation.applied) runtimePending = true
+      observeMutation(response, channelId.value)
+    }
+    for (const mapping of removedMappings) {
+      const response = await deleteMapping(mapping.id)
+      const mutation = readChannelOperationMutation(response)
+      if (mutation && !mutation.applied) runtimePending = true
+      observeMutation(response, channelId.value)
+    }
 
     await refreshAllMappedIds()
-    ElMessage.success(`映射已保存：新增 ${addedIds.length} 个，解绑 ${removedMappings.length} 个`)
+    if (runtimePending)
+      ElMessage.warning(`映射已保存：新增 ${addedIds.length} 个，解绑 ${removedMappings.length} 个；运行时仍在应用`)
+    else
+      ElMessage.success(`映射已保存：新增 ${addedIds.length} 个，解绑 ${removedMappings.length} 个`)
     bindDialogVisible.value = false
     fetchMappings()
   } catch (error: any) {
@@ -257,6 +286,19 @@ const refreshAllMappedIds = async () => {
   allMappedIds.value = new Set(allMappings.map(mapping => mapping.dataPointId).filter((id): id is number => id !== undefined))
 }
 
+const {statuses: operationStatuses, observeMutation, restorePersistedOperations, retry: retryOperation} = useChannelOperationMonitor(() => {
+  void refreshAllMappedIds()
+  void fetchMappings()
+})
+
+const operationStatusLabel = (status: ChannelOperationStatus) => ({
+  PendingApply: '映射已保存，等待发送运行时应用',
+  RetryWaiting: '映射已保存，等待自动恢复',
+  Applied: '映射已在发送运行时生效',
+  Superseded: '该映射变更已被更新配置覆盖',
+  NeedsAttention: '映射已保存，但发送运行时需要人工处理'
+} as Record<string, string>)[status.status] ?? '正在核对映射运行状态'
+
 const confirmUnbind = async (row: MappingItem) => {
   try {
     await ElMessageBox.confirm(`确定要解绑数据点 "${row.dataPointTag}" 吗？`, '解绑确认', {
@@ -264,9 +306,12 @@ const confirmUnbind = async (row: MappingItem) => {
       confirmButtonText: '解绑',
       cancelButtonText: '取消'
     })
-    await deleteMapping(row.id)
+    const response = await deleteMapping(row.id)
+    const mutation = readChannelOperationMutation(response)
+    observeMutation(response, channelId.value)
     await refreshAllMappedIds()
-    ElMessage.success('解绑成功')
+    ElMessage[mutation && !mutation.applied ? 'warning' : 'success'](
+      mutation && !mutation.applied ? '解绑配置已保存，发送运行时仍在应用' : '解绑成功')
     fetchMappings()
   } catch {
     // 用户取消
@@ -281,11 +326,18 @@ const batchUnbind = async () => {
       cancelButtonText: '取消'
     })
 
-    const promises = [...selectedMappings.value].map(id => deleteMapping(id))
-    await Promise.all(promises)
+    const count = selectedMappings.value.size
+    let runtimePending = false
+    for (const id of selectedMappings.value) {
+      const response = await deleteMapping(id)
+      const mutation = readChannelOperationMutation(response)
+      if (mutation && !mutation.applied) runtimePending = true
+      observeMutation(response, channelId.value)
+    }
 
     await refreshAllMappedIds()
-    ElMessage.success(`成功解绑 ${selectedMappings.value.size} 个数据点`)
+    ElMessage[runtimePending ? 'warning' : 'success'](
+      runtimePending ? `解绑配置已保存 ${count} 项，发送运行时仍在应用` : `成功解绑 ${count} 个数据点`)
     selectedMappings.value.clear()
     fetchMappings()
   } catch {
@@ -299,7 +351,15 @@ const handleSelectionChange = (selection: any[]) => {
 
 const handleBindDialogClose = () => {}
 
-onMounted(fetchMappings)
+onMounted(async () => {
+  await fetchMappings()
+  try {
+    const response = await getLatestChannelOperation(channelId.value) as { data?: ChannelOperationStatus }
+    if (response?.data) restorePersistedOperations([response.data])
+  } catch {
+    // 首次进入或状态暂不可用时不影响点位映射读取；后续提交仍由操作轮询器跟踪。
+  }
+})
 </script>
 
 <style scoped lang="scss">
@@ -321,6 +381,22 @@ onMounted(fetchMappings)
   margin-bottom: 16px;
   flex-shrink: 0;
 }
+.operation-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  flex: 0 0 auto;
+  margin: -4px 0 14px;
+  padding: 10px 14px;
+  border: 1px solid color-mix(in srgb, #f6b73c 30%, transparent);
+  border-radius: 10px;
+  background: color-mix(in srgb, #f6b73c 7%, transparent);
+  color: #f6b73c;
+  font-size: 13px;
+}
+.operation-banner p { margin: 5px 0 0; color: var(--text-muted); overflow-wrap: anywhere; }
+.operation-runtime { color: var(--text-muted); font-size: 12px; }
 
 .header-left {
   display: flex;

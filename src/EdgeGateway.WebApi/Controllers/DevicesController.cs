@@ -664,6 +664,54 @@ public class DevicesController : ControllerBase
         return Ok(ApiResponse<DataPointRealtimeResponse>.Ok(response, "Data point control succeeded"));
     }
 
+    /// <summary>按权限分页查询控制操作日志；普通写入用户只能查看自己的记录。</summary>
+    [HttpGet("datapoints/control-commands")]
+    [ProducesResponseType(typeof(ApiResponse<PagedResponse<ControlCommandAuditLogResponse>>), 200)]
+    public async Task<IActionResult> GetControlCommandAuditLogs(
+        [FromQuery] int page = 1,
+        [FromQuery] int pageSize = 50,
+        [FromQuery] int? deviceId = null,
+        [FromQuery] int? dataPointId = null,
+        [FromQuery] string? status = null,
+        CancellationToken cancellationToken = default)
+    {
+        if (page < 1 || pageSize is < 1 or > 100)
+            return BadRequest(ApiResponse.Fail("分页参数无效；页码需大于 0，每页最多 100 条。"));
+        if (deviceId is <= 0 || dataPointId is <= 0)
+            return BadRequest(ApiResponse.Fail("设备编号和点位编号必须大于 0。"));
+        if (!string.IsNullOrWhiteSpace(status) && status is not ("Writing" or "Confirmed" or "Mismatch" or "Unknown" or "Rejected"))
+            return BadRequest(ApiResponse.Fail("控制日志状态筛选值无效。"));
+
+        var actor = User.FindFirstValue(ClaimTypes.NameIdentifier) ?? User.FindFirstValue("sub") ?? User.Identity?.Name;
+        var canReadOwn = User.HasClaim(GatewayPermissions.PermissionClaim, GatewayPermissions.DataPointWrite);
+        var canReadAudit = User.HasClaim(GatewayPermissions.PermissionClaim, GatewayPermissions.ControlAuditRead) ||
+                           User.HasClaim(GatewayPermissions.PermissionClaim, GatewayPermissions.SystemAdmin);
+        if (!canReadOwn && !canReadAudit || (!canReadAudit && string.IsNullOrWhiteSpace(actor)))
+            return Forbid();
+
+        var (items, total) = await _controlCommandAuditStore.GetPagedForGatewayAsync(
+            _gatewayId, canReadAudit ? null : actor, deviceId, dataPointId, status, page, pageSize, cancellationToken);
+        var result = items.Select(item => new ControlCommandAuditLogResponse(
+            item.Audit.CommandId,
+            item.Audit.GatewayId ?? _gatewayId,
+            item.Audit.DeviceId,
+            item.DeviceName,
+            item.Audit.DataPointId,
+            item.DataPointName,
+            item.Audit.Tag,
+            item.Audit.Actor,
+            item.Audit.Status,
+            new DateTimeOffset(DateTime.SpecifyKind(item.Audit.CreatedAt, DateTimeKind.Utc)),
+            new DateTimeOffset(DateTime.SpecifyKind(item.Audit.UpdatedAt, DateTimeKind.Utc)),
+            ParseAuditJson(item.Audit.TargetValueJson),
+            ParseAuditJson(item.Audit.ResultValueJson),
+            item.Audit.FailureCode,
+            item.Audit.FailureMessage)).ToList();
+        Response.Headers.CacheControl = "no-store";
+        var paged = PagedResponse<ControlCommandAuditLogResponse>.Create(result, total, page, pageSize);
+        return Ok(ApiResponse<PagedResponse<ControlCommandAuditLogResponse>>.Ok(paged));
+    }
+
     /// <summary>读取当前网关的控制命令审计；不连接驱动、不触碰运行状态。</summary>
     [HttpGet("datapoints/control-commands/{commandId}")]
     [ProducesResponseType(typeof(ApiResponse<ControlCommandStatusResponse>), 200)]

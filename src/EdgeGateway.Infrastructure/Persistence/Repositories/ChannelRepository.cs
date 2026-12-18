@@ -110,6 +110,7 @@ public class ChannelRepository : IChannelRepository
         ExecuteAtomicAsync(async () =>
         {
             var operation = NewOperation(channel.Id, operationType, oldFingerprint, newFingerprint);
+            await ChannelOperationRevisionWriter.PrepareAsync(_db, operation, cancellationToken);
             _db.Channels.Update(channel);
             await _db.ChannelConfigurationOperations.AddAsync(operation, cancellationToken);
             await _db.SaveChangesAsync(cancellationToken);
@@ -133,6 +134,7 @@ public class ChannelRepository : IChannelRepository
         ExecuteAtomicAsync(async () =>
         {
             var operation = NewOperation(id, "Delete", oldFingerprint, null);
+            await ChannelOperationRevisionWriter.PrepareAsync(_db, operation, cancellationToken);
             var channel = await _db.Channels.FindAsync([id], cancellationToken);
             if (channel is not null)
                 _db.Channels.Remove(channel);
@@ -144,24 +146,98 @@ public class ChannelRepository : IChannelRepository
     public async Task<IReadOnlyList<ChannelConfigurationOperation>> GetPendingOperationsAsync(
         CancellationToken cancellationToken = default) => await _db.ChannelConfigurationOperations
         .AsNoTracking()
-        .Where(operation => operation.Status == "PendingApply")
-        .OrderBy(operation => operation.CreatedAt)
+        .Where(operation => operation.Status == ChannelConfigurationOperation.PendingApplyStatus ||
+            (operation.Status == ChannelConfigurationOperation.RetryWaitingStatus &&
+             (operation.NextAttemptAtUtc == null || operation.NextAttemptAtUtc <= DateTime.UtcNow)))
+        .OrderBy(operation => operation.TargetRevision)
+        .ThenBy(operation => operation.CreatedAt)
+        .Take(100)
         .ToListAsync(cancellationToken);
 
-    public async Task UpdateOperationStatusAsync(string operationId, string status, string? failure,
+    public Task<ChannelConfigurationOperation?> GetOperationByIdAsync(
+        string operationId, CancellationToken cancellationToken = default) =>
+        _db.ChannelConfigurationOperations.AsNoTracking()
+            .SingleOrDefaultAsync(item => item.OperationId == operationId, cancellationToken);
+
+    /// <summary>按每个通道单调代际读取最新操作，使重载页面不依赖浏览器内存中的旧响应。</summary>
+    public async Task<IReadOnlyList<ChannelConfigurationOperation>> GetLatestOperationsAsync(
+        CancellationToken cancellationToken = default) => await _db.ChannelConfigurationOperations
+        .AsNoTracking()
+        .Where(operation => !_db.ChannelConfigurationOperations.Any(later =>
+            later.ChannelId == operation.ChannelId &&
+            (later.TargetRevision > operation.TargetRevision ||
+             (later.TargetRevision == operation.TargetRevision && later.CreatedAt > operation.CreatedAt) ||
+             (later.TargetRevision == operation.TargetRevision && later.CreatedAt == operation.CreatedAt &&
+              later.OperationId.CompareTo(operation.OperationId) > 0))))
+        .OrderBy(operation => operation.ChannelId)
+        .ToListAsync(cancellationToken);
+
+    /// <summary>按通道读取当前最高代际操作，包含删除后保留的队列清理墓碑。</summary>
+    public Task<ChannelConfigurationOperation?> GetLatestOperationForChannelAsync(
+        int channelId, CancellationToken cancellationToken = default) => _db.ChannelConfigurationOperations
+        .AsNoTracking()
+        .Where(operation => operation.ChannelId == channelId)
+        .OrderByDescending(operation => operation.TargetRevision)
+        .ThenByDescending(operation => operation.CreatedAt)
+        .ThenByDescending(operation => operation.OperationId)
+        .FirstOrDefaultAsync(cancellationToken);
+
+    public async Task<long> GetLatestOperationRevisionAsync(int channelId, CancellationToken cancellationToken = default) =>
+        await _db.ChannelConfigurationOperations
+            .Where(item => item.ChannelId == channelId)
+            .Select(item => (long?)item.TargetRevision)
+            .MaxAsync(cancellationToken) ?? 0;
+
+    public async Task<bool> TryTransitionOperationAsync(
+        string operationId,
+        long targetRevision,
+        string expectedStatus,
+        string status,
+        string? failure,
+        DateTime? nextAttemptAtUtc,
+        DateTime? completedAtUtc,
         CancellationToken cancellationToken = default)
     {
-        if (status is not ("PendingApply" or "Applied"))
+        if (status is not (ChannelConfigurationOperation.RetryWaitingStatus or
+            ChannelConfigurationOperation.AppliedStatus or ChannelConfigurationOperation.SupersededStatus or
+            ChannelConfigurationOperation.NeedsAttentionStatus))
             throw new ArgumentOutOfRangeException(nameof(status));
-        var operation = await _db.ChannelConfigurationOperations.SingleOrDefaultAsync(
-            item => item.OperationId == operationId, cancellationToken);
-        if (operation is null)
-            throw new InvalidOperationException("通道变更恢复记录不存在。");
-        operation.Status = status;
-        operation.Attempts++;
-        operation.LastFailure = string.IsNullOrWhiteSpace(failure) ? null : failure[..Math.Min(failure.Length, 500)];
-        operation.UpdatedAt = DateTime.UtcNow;
-        await _db.SaveChangesAsync(cancellationToken);
+        if (expectedStatus is not (ChannelConfigurationOperation.PendingApplyStatus or ChannelConfigurationOperation.RetryWaitingStatus))
+            throw new ArgumentOutOfRangeException(nameof(expectedStatus));
+
+        var safeFailure = string.IsNullOrWhiteSpace(failure) ? null : failure[..Math.Min(failure.Length, 500)];
+        var now = DateTime.UtcNow;
+        var affected = await _db.ChannelConfigurationOperations
+            .Where(item => item.OperationId == operationId && item.TargetRevision == targetRevision && item.Status == expectedStatus)
+            .ExecuteUpdateAsync(setters => setters
+                .SetProperty(item => item.Status, status)
+                .SetProperty(item => item.Attempts, item => item.Attempts + 1)
+                .SetProperty(item => item.FailureStreak,
+                    item => status == ChannelConfigurationOperation.AppliedStatus ||
+                            status == ChannelConfigurationOperation.SupersededStatus ? 0 : item.FailureStreak + 1)
+                .SetProperty(item => item.LastFailure, safeFailure)
+                .SetProperty(item => item.NextAttemptAtUtc, nextAttemptAtUtc)
+                .SetProperty(item => item.CompletedAtUtc, completedAtUtc)
+                .SetProperty(item => item.UpdatedAt, now), cancellationToken);
+        return affected == 1;
+    }
+
+    public async Task<bool> TryScheduleManualRetryAsync(
+        string operationId,
+        long targetRevision,
+        CancellationToken cancellationToken = default)
+    {
+        var now = DateTime.UtcNow;
+        var affected = await _db.ChannelConfigurationOperations
+            .Where(item => item.OperationId == operationId && item.TargetRevision == targetRevision &&
+                           item.Status == ChannelConfigurationOperation.NeedsAttentionStatus)
+            .ExecuteUpdateAsync(setters => setters
+                .SetProperty(item => item.Status, ChannelConfigurationOperation.PendingApplyStatus)
+                .SetProperty(item => item.FailureStreak, 0)
+                .SetProperty(item => item.NextAttemptAtUtc, (DateTime?)null)
+                .SetProperty(item => item.CompletedAtUtc, (DateTime?)null)
+                .SetProperty(item => item.UpdatedAt, now), cancellationToken);
+        return affected == 1;
     }
 
     private static ChannelConfigurationOperation NewOperation(int channelId, string operationType,

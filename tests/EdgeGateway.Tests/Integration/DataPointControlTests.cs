@@ -63,7 +63,7 @@ public class DataPointControlTests
     [InlineData(false, false)]
     [InlineData(true, false)]
     [InlineData(false, true)]
-    public async Task FailedReadBack_ReplacesPreviousGoodSnapshotAndReportsUnconfirmedWrite(bool throws, bool uncertain)
+    public async Task FailedReadBack_LeavesPreviousGoodSnapshotUntouchedAndReportsUnconfirmedWrite(bool throws, bool uncertain)
     {
         var strategy = new FailedReadBackStrategy { ThrowOnRead = throws, Uncertain = uncertain };
         await using var context = await GatewayTestContext.CreateAsync(services => services.AddSingleton(strategy));
@@ -75,10 +75,40 @@ public class DataPointControlTests
         var error = await Assert.ThrowsAsync<UnknownControlOutcomeException>(() => control.ControlAsync(point.DeviceId, point.Id, 123));
         Assert.Contains("Write completed", error.Message);
         var snapshot = Assert.Single(context.Collection.GetDeviceSnapshotData(point.DeviceId));
-        Assert.Equal(uncertain ? DataQuality.Uncertain : DataQuality.Bad, snapshot.Quality);
-        if (!uncertain) Assert.Null(snapshot.Value);
+        Assert.Equal((short)55, snapshot.Value);
+        Assert.Equal(DataQuality.Good, snapshot.Quality);
         Assert.True(strategy.Written);
         Assert.True(strategy.Disconnected);
+    }
+
+    [Theory]
+    [InlineData(true, false, false, false)]
+    [InlineData(false, true, false, false)]
+    [InlineData(false, false, true, false)]
+    [InlineData(false, false, false, true)]
+    public async Task UntrustedReadBackIdentityOrBatchCannotReplaceGoodSnapshot(
+        bool wrongDeviceId, bool wrongPointId, bool wrongTag, bool duplicate)
+    {
+        var strategy = new FailedReadBackStrategy
+        {
+            ConfirmWrite = true,
+            WrongDeviceId = wrongDeviceId,
+            WrongPointId = wrongPointId,
+            WrongTag = wrongTag,
+            DuplicateReadBack = duplicate
+        };
+        await using var context = await GatewayTestContext.CreateAsync(services => services.AddSingleton(strategy));
+        var point = await context.AddPointAsync();
+        context.Services.GetRequiredService<CollectionStrategyRegistry>().Register<FailedReadBackStrategy>(CollectionProtocol.Simulator);
+        await context.Collection.OverrideDataPointValueAsync(point, (short)55, point.Device!.Code);
+        var control = context.Scope.ServiceProvider.GetRequiredService<DataPointControlService>();
+
+        await Assert.ThrowsAsync<UnknownControlOutcomeException>(() => control.ControlAsync(point.DeviceId, point.Id, 123));
+
+        var snapshot = Assert.Single(context.Collection.GetDeviceSnapshotData(point.DeviceId));
+        Assert.Equal((short)55, snapshot.Value);
+        Assert.Equal(DataQuality.Good, snapshot.Quality);
+        Assert.Equal(1, strategy.WriteAttempts);
     }
 
     [Fact]
@@ -224,7 +254,6 @@ public class DataPointControlTests
     }
 
     [Fact]
-    [Fact]
     public void UInt64JsonNumberRemainsExactThroughRawNormalization()
     {
         var point = new DataPoint
@@ -351,7 +380,7 @@ public class DataPointControlTests
 /// 按配置协议完成点位配置、实时值、诊断与控制交互，并将外部通信结果转换为网关统一业务结果。
 /// </summary>
 
-    public sealed class FailedReadBackStrategy : ICollectionStrategy
+    public sealed class FailedReadBackStrategy : ICollectionStrategy, IPollingReader
     {
         private object? _writtenValue;
 
@@ -360,6 +389,10 @@ public class DataPointControlTests
         public bool ThrowOnWrite { get; init; }
         public bool Uncertain { get; init; }
         public bool GoodReadBackWithoutRaw { get; init; }
+        public bool WrongDeviceId { get; init; }
+        public bool WrongPointId { get; init; }
+        public bool WrongTag { get; init; }
+        public bool DuplicateReadBack { get; init; }
         public object? ReadBackValue { get; init; }
         public object? DisplayReadBackValue { get; init; }
         public object? RawReadBackValue { get; init; }
@@ -393,25 +426,46 @@ public class DataPointControlTests
         }
         public async Task ReadAsync(IEnumerable<DataPoint> points, Func<CollectedData, Task> callback, CancellationToken cancellationToken = default)
         {
+            var result = await ReadBatchAsync(points.ToArray(), cancellationToken);
+            foreach (var value in result.Values)
+                await callback(value);
+        }
+
+        public Task<CollectionResult> ReadBatchAsync(IReadOnlyList<DataPoint> points, CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
             if (ThrowOnRead) throw new IOException("Read failed");
+            var point = Assert.Single(points);
+            CollectedData CreateSample(object? value, DataQuality quality, object? rawValue) => new()
+            {
+                Tag = WrongTag ? "other.point" : point.Tag,
+                DataPointName = point.Name,
+                DataPointId = WrongPointId ? point.Id + 1000 : point.Id,
+                DeviceId = WrongDeviceId ? point.DeviceId + 1000 : point.DeviceId,
+                DeviceName = point.Device?.Code ?? "test-device",
+                Value = value,
+                RawValue = GoodReadBackWithoutRaw ? null : RawReadBackValue ?? rawValue,
+                Quality = quality,
+                Timestamp = ReadBackTimestamp
+            };
+
+            IReadOnlyList<CollectedData> values;
             if (ConfirmWrite && Written)
             {
                 var actual = ReadBackValue ?? _writtenValue;
-                await callback(new CollectedData
-                {
-                    Value = DisplayReadBackValue ?? actual,
-                    RawValue = GoodReadBackWithoutRaw ? null : RawReadBackValue ?? actual,
-                    Quality = DataQuality.Good,
-                    Timestamp = ReadBackTimestamp
-                });
-                return;
+                var sample = CreateSample(DisplayReadBackValue ?? actual, DataQuality.Good, actual);
+                values = DuplicateReadBack ? [sample, CreateSample(DisplayReadBackValue ?? actual, DataQuality.Good, actual)] : [sample];
             }
-            if (GoodReadBackWithoutRaw && Written)
+            else if (GoodReadBackWithoutRaw && Written)
             {
-                await callback(new CollectedData { Value = _writtenValue, Quality = DataQuality.Good });
-                return;
+                values = [CreateSample(_writtenValue, DataQuality.Good, _writtenValue)];
             }
-            await callback(new CollectedData { Value = Uncertain ? 12 : null, Quality = Uncertain ? DataQuality.Uncertain : DataQuality.Bad });
+            else
+            {
+                values = [CreateSample(Uncertain ? 12 : null, Uncertain ? DataQuality.Uncertain : DataQuality.Bad, null)];
+            }
+
+            return Task.FromResult(CollectionResult.Create(values, points.Count, true, TimeSpan.Zero));
         }
     }
 }

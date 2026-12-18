@@ -160,6 +160,23 @@ public sealed class DataSendService
     public bool IsChannelRuntimeRunning(int channelId) =>
         _runtimes.TryGetValue(channelId, out var runtime) && runtime.IsWorkerHealthy;
 
+    /// <summary>判断目标配置代际是否已由健康 Worker 接管，避免状态落库失败后重复重启并推进队列代际。</summary>
+    public bool IsChannelRuntimeApplied(int channelId, string configurationVersion)
+    {
+        if (!_runtimes.TryGetValue(channelId, out var runtime) || !runtime.IsWorkerHealthy ||
+            !_activeChannelGenerations.TryGetValue(channelId, out var activeGeneration) ||
+            !string.Equals(activeGeneration.Version, configurationVersion, StringComparison.Ordinal) ||
+            runtime.Generation != activeGeneration.Generation)
+            return false;
+
+        var route = Volatile.Read(ref _channelCache).FindRoute(channelId);
+        return route is not null && route.Generation == activeGeneration.Generation &&
+               string.Equals(route.Version, configurationVersion, StringComparison.Ordinal);
+    }
+
+    /// <summary>判断通道运行时是否已释放，删除恢复仅在满足该条件后清理队列。</summary>
+    public bool IsChannelRuntimeReleased(int channelId) => !_runtimes.ContainsKey(channelId);
+
     /// <summary>读取通道缓存入口、实际发送循环和传输连接状态，供管理端区分可入队与已连接。</summary>
     public ChannelRuntimeStatus GetChannelRuntimeStatus(int channelId)
     {

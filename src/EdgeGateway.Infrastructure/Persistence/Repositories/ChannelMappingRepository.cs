@@ -96,6 +96,7 @@ public class ChannelMappingRepository : IChannelMappingRepository
         ChannelConfigurationOperation operation, CancellationToken cancellationToken = default) =>
         ExecuteAtomicAsync(async () =>
         {
+            await ChannelOperationRevisionWriter.PrepareAsync(_db, operation, cancellationToken);
             var list = mappings.ToList();
             list.ForEach(mapping => mapping.CreatedAt = DateTime.UtcNow);
             await _db.ChannelDataPointMappings.AddRangeAsync(list, cancellationToken);
@@ -119,6 +120,7 @@ public class ChannelMappingRepository : IChannelMappingRepository
         CancellationToken cancellationToken = default) =>
         ExecuteAtomicAsync(async () =>
         {
+            await ChannelOperationRevisionWriter.PrepareAsync(_db, operation, cancellationToken);
             var mapping = await _db.ChannelDataPointMappings.FindAsync([id], cancellationToken);
             if (mapping is not null)
                 _db.ChannelDataPointMappings.Remove(mapping);

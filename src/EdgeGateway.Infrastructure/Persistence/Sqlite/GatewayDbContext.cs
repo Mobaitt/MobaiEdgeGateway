@@ -188,6 +188,7 @@ public class GatewayDbContext : DbContext
             entity.Property(audit => audit.FailureMessage).HasMaxLength(500);
             entity.HasIndex(audit => audit.CreatedAt);
             entity.HasIndex(audit => new { audit.DeviceId, audit.DataPointId, audit.CreatedAt });
+            entity.HasIndex(audit => new { audit.GatewayId, audit.CreatedAt });
         });
 
         // ============ 通道表配置 ============
@@ -221,7 +222,8 @@ public class GatewayDbContext : DbContext
             entity.Property(operation => operation.OperationType).HasMaxLength(16).IsRequired();
             entity.Property(operation => operation.OldFingerprint).HasMaxLength(64);
             entity.Property(operation => operation.NewFingerprint).HasMaxLength(64);
-            entity.Property(operation => operation.Status).HasMaxLength(16).IsRequired();
+            entity.Property(operation => operation.TargetRevision).HasDefaultValue(0L);
+            entity.Property(operation => operation.Status).HasMaxLength(24).IsRequired();
             entity.Property(operation => operation.LastFailure).HasMaxLength(500);
             entity.HasIndex(operation => new { operation.Status, operation.CreatedAt });
             entity.HasIndex(operation => operation.ChannelId);

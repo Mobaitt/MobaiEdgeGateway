@@ -92,7 +92,16 @@ public class DataPointRepository : IDataPointRepository
     /// <inheritdoc/>
     public async Task UpdateAsync(DataPoint dataPoint)
     {
-        _db.DataPoints.Update(dataPoint);
+        var trackedPoint = _db.DataPoints.Local.FirstOrDefault(point => point.Id == dataPoint.Id);
+        if (trackedPoint is null)
+        {
+            _db.DataPoints.Update(dataPoint);
+        }
+        else
+        {
+            // 服务层可能已通过唯一性检查跟踪同一行；合并标量值而不附加第二个同 ID 实体。
+            _db.Entry(trackedPoint).CurrentValues.SetValues(dataPoint);
+        }
         await _db.SaveChangesAsync();
     }
 

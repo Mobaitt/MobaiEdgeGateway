@@ -263,6 +263,49 @@ public class ChannelsController : ControllerBase
         return Ok(ApiResponse<ChannelResponse>.Ok(MapToResponse(target), "通道已更新"));
     }
 
+    /// <summary>查询通道配置变更是否已进入当前运行时或可靠队列代际。</summary>
+    [HttpGet("operations/{operationId}")]
+    [ProducesResponseType(typeof(ApiResponse<ChannelOperationStatus>), 200)]
+    [ProducesResponseType(typeof(ApiResponse), 404)]
+    public async Task<IActionResult> GetOperationStatus(string operationId, CancellationToken cancellationToken)
+    {
+        var status = await _deviceService.GetChannelOperationStatusAsync(operationId, cancellationToken);
+        return status is null
+            ? NotFound(ApiResponse.Fail("通道变更记录不存在。"))
+            : Ok(ApiResponse<ChannelOperationStatus>.Ok(status));
+    }
+
+    /// <summary>按每个通道最新代际恢复持久操作和实时 Worker 状态，供发送通道页刷新后核对。</summary>
+    [HttpGet("operations/latest")]
+    [ProducesResponseType(typeof(ApiResponse<IReadOnlyList<ChannelOperationStatus>>), 200)]
+    public async Task<IActionResult> GetLatestOperationStatuses(CancellationToken cancellationToken)
+    {
+        var statuses = await _deviceService.GetLatestChannelOperationStatusesAsync(cancellationToken);
+        return Ok(ApiResponse<IReadOnlyList<ChannelOperationStatus>>.Ok(statuses));
+    }
+
+    /// <summary>读取单个通道最新代际操作，供映射页刷新后恢复待应用进度。</summary>
+    [HttpGet("{channelId:int}/operation-status")]
+    [ProducesResponseType(typeof(ApiResponse<ChannelOperationStatus?>), 200)]
+    public async Task<IActionResult> GetLatestChannelOperationStatus(int channelId, CancellationToken cancellationToken)
+    {
+        var status = await _deviceService.GetLatestChannelOperationStatusAsync(channelId, cancellationToken);
+        return Ok(ApiResponse<ChannelOperationStatus?>.Ok(status));
+    }
+
+    /// <summary>重新校验目标代际后重试需要人工处理的通道变更。</summary>
+    [HttpPost("operations/{operationId}/retry")]
+    [ProducesResponseType(typeof(ApiResponse<ChannelMutationResult>), 200)]
+    [ProducesResponseType(typeof(ApiResponse), 404)]
+    [ProducesResponseType(typeof(ApiResponse), 409)]
+    public async Task<IActionResult> RetryOperation(string operationId, CancellationToken cancellationToken)
+    {
+        var result = await _deviceService.RetryChannelOperationAsync(operationId, cancellationToken);
+        return result.Applied
+            ? Ok(ApiResponse<ChannelMutationResult>.Ok(result, "通道变更已应用。"))
+            : Accepted(ApiResponse<ChannelMutationResult>.Ok(result, "通道变更仍在等待恢复。"));
+    }
+
     /// <summary>删除发送通道</summary>
     [HttpDelete("{channelId:int}")]
     [ProducesResponseType(typeof(ApiResponse), 200)]

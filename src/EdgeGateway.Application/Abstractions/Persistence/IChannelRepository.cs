@@ -50,7 +50,24 @@ public interface IChannelRepository
     /// <summary>读取尚未完成运行时或队列应用的通道变更。</summary>
     Task<IReadOnlyList<ChannelConfigurationOperation>> GetPendingOperationsAsync(CancellationToken cancellationToken = default);
 
-    /// <summary>标记变更已应用或记录可恢复错误。</summary>
-    Task UpdateOperationStatusAsync(string operationId, string status, string? failure,
+    /// <summary>按唯一操作号读取操作状态，供恢复任务和授权状态查询使用。</summary>
+    Task<ChannelConfigurationOperation?> GetOperationByIdAsync(string operationId, CancellationToken cancellationToken = default);
+
+    /// <summary>读取每个通道最新的持久操作，供页面刷新后恢复待处理状态。</summary>
+    Task<IReadOnlyList<ChannelConfigurationOperation>> GetLatestOperationsAsync(CancellationToken cancellationToken = default);
+
+    /// <summary>读取指定通道最新的持久操作，供映射页恢复待处理状态。</summary>
+    Task<ChannelConfigurationOperation?> GetLatestOperationForChannelAsync(int channelId, CancellationToken cancellationToken = default);
+
+    /// <summary>读取该通道已分配的最新持久代际，删除后仍由操作墓碑保留。</summary>
+    Task<long> GetLatestOperationRevisionAsync(int channelId, CancellationToken cancellationToken = default);
+
+    /// <summary>仅在状态和代际都未变化时执行状态迁移，终态不能被旧工作回退。</summary>
+    Task<bool> TryTransitionOperationAsync(string operationId, long targetRevision, string expectedStatus,
+        string status, string? failure, DateTime? nextAttemptAtUtc, DateTime? completedAtUtc,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>经过应用层重新验证配置代际后，允许人工重试需要关注的操作。</summary>
+    Task<bool> TryScheduleManualRetryAsync(string operationId, long targetRevision,
         CancellationToken cancellationToken = default);
 }

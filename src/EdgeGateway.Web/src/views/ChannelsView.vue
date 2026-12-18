@@ -54,6 +54,16 @@
             {{ ch.configurationErrorCode }}：{{ ch.configurationError }}
           </div>
           <div v-else-if="ch.lastError && ch.isEnabled" class="channel-runtime-error" :title="ch.lastError">{{ ch.lastError }}</div>
+          <div v-if="operationStatuses[ch.id]" class="channel-operation-status" :class="`state-${operationStatuses[ch.id].status.toLowerCase()}`">
+            <span>{{ operationStatusLabel(operationStatuses[ch.id]) }}</span>
+            <span class="operation-runtime">运行态：{{ operationStatuses[ch.id].runtimeWorkerState || '未知' }} / {{ operationStatuses[ch.id].runtimeTransportState || '未知' }}</span>
+            <span v-if="operationStatuses[ch.id].lastFailure" class="operation-error">{{ operationStatuses[ch.id].lastFailure }}</span>
+            <el-button
+              v-if="operationStatuses[ch.id].status === 'NeedsAttention'"
+              size="small" text type="warning"
+              @click="retryOperation(operationStatuses[ch.id].operationId)"
+            >核对后重试</el-button>
+          </div>
         </div>
 
         <!-- 卡片底部 -->
@@ -116,10 +126,12 @@ import PageHeader from '@/components/PageHeader.vue'
 import AddCard from '@/components/AddCard.vue'
 import ChannelDialog from '@/dialogs/channel/ChannelDialog.vue'
 import {useConfirmDelete} from '@/composables/useConfirmDelete'
-import {createChannel, deleteChannel, getChannels, toggleChannel, updateChannel} from '@/api/channel'
+import {createChannel, deleteChannel, getChannels, getLatestChannelOperations, toggleChannel, updateChannel} from '@/api/channel'
 import {getSendProtocols} from '@/api/enums'
 import type {ChannelItem} from '@/types'
 import {copyText, getChannelLink} from '@/utils/channelLink'
+import {readChannelOperationMutation, type ChannelOperationStatus} from '@/utils/channelOperation'
+import {useChannelOperationMonitor} from '@/composables/useChannelOperationMonitor'
 
 const router = useRouter()
 const { confirm: confirmDeleteFn } = useConfirmDelete()
@@ -171,16 +183,33 @@ const dialogVisible = ref(false)
 const submitting = ref(false)
 const editingChannel = ref<ChannelItem | null>(null)
 
+const operationStatusLabel = (status: ChannelOperationStatus) => ({
+  PendingApply: '配置已保存，等待运行时应用',
+  RetryWaiting: '配置已保存，等待自动恢复',
+  Applied: '配置已在运行时生效',
+  Superseded: '该变更已被更新配置覆盖',
+  NeedsAttention: '运行时应用失败，需要核对后重试'
+} as Record<string, string>)[status.status] ?? '正在核对通道变更状态'
+
 
 const fetchChannels = async () => {
   loading.value = true
   try {
     const res = await getChannels()
     channels.value = ((res as { data?: ChannelItem[] })?.data ?? []) as ChannelItem[]
+    try {
+      const operationResponse = await getLatestChannelOperations() as { data?: ChannelOperationStatus[] }
+      restorePersistedOperations(operationResponse?.data ?? [])
+    } catch {
+      // 状态接口暂时不可用时保留当前页面中的进度，不把已保存配置误报成运行时成功。
+    }
   } finally {
     loading.value = false
   }
 }
+
+const {statuses: operationStatuses, observeMutation, restorePersistedOperations, retry: retryOperation} =
+  useChannelOperationMonitor(() => { void fetchChannels() })
 
 const openCreate = () => {
   editingChannel.value = null
@@ -197,8 +226,12 @@ const handleSubmit = async (data: any) => {
   try {
     if (editingChannel.value) {
       // 编辑模式
-      await updateChannel(editingChannel.value.id, data)
-      ElMessage.success('通道已更新')
+      const channelId = editingChannel.value.id
+      const response = await updateChannel(channelId, data)
+      const mutation = readChannelOperationMutation(response)
+      observeMutation(response, channelId)
+      ElMessage[mutation && !mutation.applied ? 'warning' : 'success'](
+        mutation && !mutation.applied ? '配置已保存，运行时仍在应用' : '通道已更新')
     } else {
       // 创建模式
       await createChannel(data)
@@ -220,10 +253,14 @@ const handleDelete = async (channel: ChannelItem) => {
       title: '删除通道',
       message: `确定要删除发送通道 "${channel.name}" 吗？删除后无法恢复。`,
       onConfirm: async () => {
-        await deleteChannel(channel.id)
-        fetchChannels()
+        const response = await deleteChannel(channel.id)
+        const mutation = readChannelOperationMutation(response)
+        observeMutation(response, channel.id)
+        if (mutation && !mutation.applied)
+          ElMessage.warning('删除配置已提交，旧代际消息仍在清理')
+        void fetchChannels()
       },
-      successMessage: '通道已删除'
+      successMessage: '通道删除请求已提交'
     })
   } catch (e: unknown) {
     if (e && typeof (e as Error).message === 'string') {
@@ -262,7 +299,14 @@ const handleToggle = async (channel: ChannelItem) => {
       }
     )
 
-    await toggleChannel(channel.id)
+    const response = await toggleChannel(channel.id)
+    const mutation = readChannelOperationMutation(response)
+    observeMutation(response, channel.id)
+    if (mutation && !mutation.applied) {
+      ElMessage.warning(`${action}配置已保存，运行时仍在应用`)
+      void fetchChannels()
+      return
+    }
     channel.isEnabled = !channel.isEnabled
     ElMessage.success(`通道已${action}`)
   } catch (e: any) {
@@ -321,6 +365,22 @@ onMounted(() => {
   padding: 3px 4px 12px;
 }
 .channels-scroll:focus-visible { outline: 1px solid var(--cyan); outline-offset: -1px; border-radius: 8px; }
+.channel-operation-status {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  margin-top: 10px;
+  padding: 8px 10px;
+  border: 1px solid color-mix(in srgb, var(--warning) 30%, transparent);
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--warning) 7%, transparent);
+  color: var(--warning);
+  font-size: 12px;
+}
+.channel-operation-status.state-applied { color: var(--success); }
+.channel-operation-status .operation-runtime { color: var(--text-muted); font-size: 11px; }
+.channel-operation-status .operation-error { flex-basis: 100%; color: var(--text-muted); overflow-wrap: anywhere; }
 /* 卡片网格 */
 
 

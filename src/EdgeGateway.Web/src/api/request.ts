@@ -1,5 +1,5 @@
 ﻿// 业务说明：本模块负责管理端设备接入、点位维护和数据通道配置，保持前端交互与网关业务契约一致。
-import axios from 'axios'
+import axios, { type InternalAxiosRequestConfig } from 'axios'
 import { ElMessage } from 'element-plus'
 
 const request = axios.create({
@@ -27,6 +27,14 @@ const getCsrfToken = async () => {
   }
   return csrfRequest
 }
+
+/** 登录后刷新与新认证身份匹配的请求令牌，避免匿名令牌被已登录会话拒绝。 */
+export const refreshCsrfToken = async () => {
+  csrfToken = null
+  return getCsrfToken()
+}
+
+type CsrfRetryConfig = InternalAxiosRequestConfig & { _csrfRetry?: boolean }
 
 request.interceptors.request.use(
   async (config) => {
@@ -56,10 +64,20 @@ request.interceptors.response.use(
     const status = error?.response?.status
     const url = String(error?.config?.url ?? '')
     const isAuthEndpoint = url.startsWith('/auth/')
+    const isCommandStatusEndpoint = url.includes('/devices/datapoints/control-commands/')
+    const responseData = error?.response?.data as { errorCode?: string } | undefined
+    const config = error?.config as CsrfRetryConfig | undefined
+
+    // 防伪 Cookie 或页面令牌失效时取新令牌重试一次，避免用户必须手动刷新整页。
+    if (status === 400 && responseData?.errorCode === 'ANTIFORGERY_VALIDATION_FAILED' && config && !config._csrfRetry) {
+      config._csrfRetry = true
+      return refreshCsrfToken().then(() => request(config))
+    }
+
     if (status === 401 && !isAuthEndpoint) {
       window.dispatchEvent(new Event('gateway-auth-expired'))
     }
-    if (isAuthEndpoint) return Promise.reject(error)
+    if (isAuthEndpoint || (isCommandStatusEndpoint && status === 404)) return Promise.reject(error)
     const msg =
       error?.response?.data?.message ||
       error?.message ||

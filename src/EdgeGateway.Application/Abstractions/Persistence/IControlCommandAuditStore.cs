@@ -3,6 +3,12 @@ using EdgeGateway.Domain.DataPoints;
 
 namespace EdgeGateway.Application.Abstractions.Persistence;
 
+/// <summary>控制日志列表记录及当前设备、点位的中文名称快照。</summary>
+public sealed record ControlCommandAuditListItem(
+    ControlCommandAudit Audit,
+    string? DeviceName,
+    string? DataPointName);
+
 /// <summary>持久化控制请求并为重复命令提供原子去重边界。</summary>
 public interface IControlCommandAuditStore
 {
@@ -11,6 +17,17 @@ public interface IControlCommandAuditStore
 
     /// <summary>只读取指定网关的命令状态，避免共享审计库时跨网关枚举记录。</summary>
     Task<ControlCommandAudit?> GetForStatusAsync(string gatewayId, string commandId, CancellationToken cancellationToken);
+
+    /// <summary>按网关、操作者及点位条件分页查询控制操作审计。</summary>
+    Task<(IReadOnlyList<ControlCommandAuditListItem> Items, int Total)> GetPagedForGatewayAsync(
+        string gatewayId,
+        string? actor,
+        int? deviceId,
+        int? dataPointId,
+        string? status,
+        int page,
+        int pageSize,
+        CancellationToken cancellationToken);
 
     /// <summary>插入新命令；命令编号已存在时返回现有记录而不覆盖。</summary>
     Task<(bool Created, ControlCommandAudit Audit)> BeginAsync(ControlCommandAudit command, CancellationToken cancellationToken);

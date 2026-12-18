@@ -2,8 +2,19 @@
   <el-dialog :model-value="modelValue" title="点位读取诊断" width="720px" class="app-dialog" align-center @update:model-value="emit('update:modelValue', $event)">
     <p class="point-tag">{{ point?.tag }} · {{ point?.address }}</p>
     <div v-loading="loading" class="diagnostic-body">
+      <el-alert
+        v-if="pendingControlCommand"
+        :title="pendingReviewTitle"
+        :description="pendingReviewDescription"
+        type="warning"
+        :closable="false"
+        show-icon
+      />
       <el-alert v-if="error" :title="error" type="error" :closable="false" show-icon />
       <el-descriptions v-if="result" :column="2" border>
+        <el-descriptions-item v-if="pendingControlCommand" label="命令编号" :span="2">{{ pendingControlCommand.commandId }}</el-descriptions-item>
+        <el-descriptions-item v-if="pendingControlCommand" :label="pendingTargetLabel">{{ pendingControlCommand.exactValue }}</el-descriptions-item>
+        <el-descriptions-item v-if="pendingControlCommand" label="当前读取值">{{ displayValue(pendingReadValue) }}</el-descriptions-item>
         <el-descriptions-item label="类型 / 字节序">{{ result.dataType }} {{ result.byteOrder ? '/ ' + result.byteOrder : '' }}</el-descriptions-item>
         <el-descriptions-item label="质量">{{ result.quality }}</el-descriptions-item>
         <el-descriptions-item label="从站 / 功能码">{{ result.slaveId ?? '-' }} / {{ result.functionCode ?? '-' }}</el-descriptions-item>
@@ -21,6 +32,14 @@
     </div>
     <template #footer>
       <el-button @click="emit('update:modelValue', false)">关闭</el-button>
+      <el-button
+        v-if="pendingControlCommand"
+        type="warning"
+        :disabled="loading || !result || result.quality !== 'Good'"
+        @click="acknowledgePendingCommand"
+      >
+        已核对，解除待核对
+      </el-button>
       <el-button type="primary" :loading="loading" @click="read">重新读取</el-button>
     </template>
   </el-dialog>
@@ -28,18 +47,49 @@
 
 <script setup lang="ts">
 // 业务说明：本模块负责点位配置、Modbus 地址解析、诊断和控制，保持前端交互与网关业务契约一致。
-import { ref, watch, onBeforeUnmount } from 'vue'
+import { computed, ref, watch, onBeforeUnmount } from 'vue'
 import { readDataPointDiagnostic, type DataPointDiagnostic } from '@/api/device'
 import { formatDateTime } from '@/api/constants'
 import type { DataPointItem } from '@/types'
+import type { PendingControlCommand } from '@/utils/controlCommand'
 
-const props = defineProps<{ modelValue: boolean; deviceId: number; point: DataPointItem | null }>()
-const emit = defineEmits<{ (event: 'update:modelValue', value: boolean): void }>()
+const props = defineProps<{
+  modelValue: boolean
+  deviceId: number
+  point: DataPointItem | null
+  pendingControlCommand?: PendingControlCommand | null
+}>()
+const emit = defineEmits<{
+  (event: 'update:modelValue', value: boolean): void
+  (event: 'acknowledge-pending-command', command: PendingControlCommand): void
+}>()
 const result = ref<DataPointDiagnostic | null>(null)
 const loading = ref(false)
 const error = ref('')
 let controller: AbortController | null = null
 const displayValue = (value: unknown) => value == null ? '-' : String(value)
+const pendingTargetLabel = computed(() => props.pendingControlCommand?.valueMode === 'Engineering' ? '工程目标值' : 'Raw 原始目标值')
+const pendingReadValue = computed(() => props.pendingControlCommand?.valueMode === 'Engineering' ? result.value?.value : result.value?.rawValue)
+const pendingReviewTitle = computed(() => {
+  if (props.pendingControlCommand?.auditLookup === 'NotFound') return '服务端未找到这条命令的审计记录'
+  if (props.pendingControlCommand?.state === 'Mismatch') return '上次设备回读值与命令目标不一致'
+  return '控制命令结果尚未确认'
+})
+const pendingReviewDescription = computed(() => {
+  if (props.pendingControlCommand?.auditLookup === 'NotFound')
+    return '后端没有这条命令的审计记录，无法从审计判断命令是否到达设备；查不到审计不代表设备未执行。请对照下方目标值和当前读取值人工核对。'
+  if (props.pendingControlCommand?.state === 'Mismatch')
+    return '上次回读与目标不一致。请重新读取当前值并结合现场状态核对，确认前不要再次下发。'
+  if (props.pendingControlCommand?.state === 'Expired')
+    return '本地命令登记已过期，但过期不代表设备未执行。请对照下方目标值和当前读取值人工核对。'
+  return '请对照下方目标值和当前读取值人工核对。设备当前值不能证明命令执行时间或因果关系；确认前不要再次下发。'
+})
+
+const acknowledgePendingCommand = () => {
+  if (props.pendingControlCommand && result.value?.quality === 'Good')
+    emit('acknowledge-pending-command', props.pendingControlCommand)
+}
+
 async function read() {
   if (!props.point) return
   controller?.abort()

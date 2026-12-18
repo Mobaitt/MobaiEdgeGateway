@@ -816,14 +816,23 @@ public class DataCollectionService : IDataCollectionRuntime
                                     readTimeoutCts.CancelAfter(readTimeoutMs!.Value);
 
                                 var readCancellationToken = readTimeoutCts?.Token ?? cts.Token;
-                                var result = subscriptionReader is not null
+                                var receivedResult = subscriptionReader is not null
                                     ? await subscriptionReader.ReadUpdatesAsync(
                                         readPoints,
                                         TimeSpan.FromMilliseconds(Math.Max(500, device.PollingIntervalMs)),
                                         readCancellationToken)
                                     : await strategy.ReadBatchCompatibleAsync(readPoints, readCancellationToken);
-                                if (subscriptionReader is not null && result.Values.Count == 0 && result.ConnectionHealthy)
+                                if (subscriptionReader is not null && receivedResult.Values.Count == 0 && receivedResult.ConnectionHealthy)
                                     continue;
+
+                                var result = CollectionResultIdentityValidator.Validate(
+                                    receivedResult, readPoints, device.Code,
+                                    requireCompleteBatch: subscriptionReader is null,
+                                    out var rejectedSampleCount);
+                                if (rejectedSampleCount > 0)
+                                    _logger.LogWarning(
+                                        "设备 [{DeviceName}] 本轮拒绝了 {RejectedCount} 个身份不匹配或重复的采样结果",
+                                        device.Name, rejectedSampleCount);
 
                                 var outcome = !result.ConnectionHealthy
                                     ? "unhealthy"

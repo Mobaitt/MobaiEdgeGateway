@@ -254,10 +254,8 @@ app.UseRouting();
 // CORS 在路由后、身份认证前执行，确保跨域登录及 401/403 响应也带白名单头。
 app.UseCors(CorsRegistration.PolicyName);
 
-// 限制登录尝试，并在所有 API 入口前解析 Cookie 身份与权限策略。
-app.UseRateLimiter();
+// 先解析 Cookie 身份，后续授权和请求限流均使用同一请求上下文。
 app.UseAuthentication();
-app.UseAuthorization();
 
 // Cookie 身份验证同时要求防伪令牌；agent 上报使用独立 Bearer Token。
 app.Use(async (context, next) =>
@@ -298,6 +296,10 @@ app.Use(async (context, next) =>
 
     await next();
 });
+
+// 先拒绝防伪令牌无效的写请求，避免页面令牌过期时消耗登录尝试次数；有效请求仍受全局和登录限流保护。
+app.UseRateLimiter();
+app.UseAuthorization();
 
 // 演示模式拦截需授权的修改请求。
 app.UseMiddleware<DemoModeMiddleware>();

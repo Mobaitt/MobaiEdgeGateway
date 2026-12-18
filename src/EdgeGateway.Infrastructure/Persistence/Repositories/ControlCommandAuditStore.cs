@@ -17,6 +17,40 @@ public sealed class ControlCommandAuditStore(GatewayDbContext db) : IControlComm
         db.ControlCommandAudits.AsNoTracking()
             .SingleOrDefaultAsync(item => item.GatewayId == gatewayId && item.CommandId == commandId, cancellationToken);
 
+    public async Task<(IReadOnlyList<ControlCommandAuditListItem> Items, int Total)> GetPagedForGatewayAsync(
+        string gatewayId,
+        string? actor,
+        int? deviceId,
+        int? dataPointId,
+        string? status,
+        int page,
+        int pageSize,
+        CancellationToken cancellationToken)
+    {
+        var query = db.ControlCommandAudits.AsNoTracking()
+            .Where(item => item.GatewayId == gatewayId);
+        if (!string.IsNullOrWhiteSpace(actor)) query = query.Where(item => item.Actor == actor);
+        if (deviceId.HasValue) query = query.Where(item => item.DeviceId == deviceId.Value);
+        if (dataPointId.HasValue) query = query.Where(item => item.DataPointId == dataPointId.Value);
+        if (!string.IsNullOrWhiteSpace(status)) query = query.Where(item => item.Status == status);
+
+        var total = await query.CountAsync(cancellationToken);
+        var items = await (
+            from audit in query
+            join device in db.Devices.AsNoTracking() on audit.DeviceId equals device.Id into devices
+            from device in devices.DefaultIfEmpty()
+            join point in db.DataPoints.AsNoTracking()
+                on new { audit.DataPointId, audit.DeviceId }
+                equals new { DataPointId = point.Id, point.DeviceId } into points
+            from point in points.DefaultIfEmpty()
+            orderby audit.CreatedAt descending, audit.CommandId descending
+            select new ControlCommandAuditListItem(audit, device == null ? null : device.Name, point == null ? null : point.Name))
+            .Skip((page - 1) * pageSize)
+            .Take(pageSize)
+            .ToListAsync(cancellationToken);
+        return (items, total);
+    }
+
     public async Task<(bool Created, ControlCommandAudit Audit)> BeginAsync(
         ControlCommandAudit command,
         CancellationToken cancellationToken)
@@ -24,9 +58,9 @@ public sealed class ControlCommandAuditStore(GatewayDbContext db) : IControlComm
         var created = await db.Database.ExecuteSqlInterpolatedAsync(
             $"""
             INSERT OR IGNORE INTO "ControlCommandAudits"
-                ("CommandId", "DeviceId", "DataPointId", "Tag", "Actor", "RequestFingerprint", "Status", "CreatedAt", "UpdatedAt")
+                ("CommandId", "GatewayId", "DeviceId", "DataPointId", "Tag", "Actor", "RequestFingerprint", "Status", "CreatedAt", "UpdatedAt")
             VALUES
-                ({command.CommandId}, {command.DeviceId}, {command.DataPointId}, {command.Tag}, {command.Actor},
+                ({command.CommandId}, {command.GatewayId}, {command.DeviceId}, {command.DataPointId}, {command.Tag}, {command.Actor},
                  {command.RequestFingerprint}, {command.Status}, {command.CreatedAt}, {command.UpdatedAt})
             """,
             cancellationToken);

@@ -20,7 +20,7 @@ namespace EdgeGateway.Tests.Integration;
 public sealed class DatabaseMigrationReliabilityTests
 {
     [Fact]
-    public async Task LegacyControlConfirmationColumns_AreIgnoredDuringInitialization()
+    public async Task LegacyControlPermissions_AreDisabledOnceAndLegacyColumnsRemainIgnored()
     {
         var directory = CreateTemporaryDirectory();
         var databasePath = Path.Combine(directory, "gateway.db");
@@ -75,7 +75,7 @@ public sealed class DatabaseMigrationReliabilityTests
             await using var verifyScope = services.CreateAsyncScope();
             var migrated = await verifyScope.ServiceProvider.GetRequiredService<GatewayDbContext>()
                 .DataPoints.AsNoTracking().SingleAsync(point => point.Id == pointId);
-            Assert.True(migrated.IsControllable);
+            Assert.False(migrated.IsControllable);
             Assert.Equal(0, migrated.ControlPolicyVersion);
             Assert.Null(migrated.ControlMin);
             Assert.Null(migrated.ControlMax);
@@ -131,6 +131,27 @@ public sealed class DatabaseMigrationReliabilityTests
             await services.InitializeDatabaseAsync();
             var first = await CountConfiguredDevicesAsync(services);
 
+            int authorizedPointId;
+            await using (var scope = services.CreateAsyncScope())
+            {
+                var db = scope.ServiceProvider.GetRequiredService<GatewayDbContext>();
+                var device = await db.Devices.OrderBy(item => item.Id).FirstAsync();
+                var point = new DataPoint
+                {
+                    DeviceId = device.Id,
+                    Name = "首次启动后显式授权",
+                    Tag = "startup.explicit.authorization",
+                    Address = "40001",
+                    DataType = DataValueType.Int16,
+                    RegisterLength = 1,
+                    IsEnabled = true,
+                    IsControllable = true
+                };
+                db.DataPoints.Add(point);
+                await db.SaveChangesAsync();
+                authorizedPointId = point.Id;
+            }
+
             await using (var scope = services.CreateAsyncScope())
             {
                 var db = scope.ServiceProvider.GetRequiredService<GatewayDbContext>();
@@ -153,9 +174,12 @@ public sealed class DatabaseMigrationReliabilityTests
             {
                 var db = scope.ServiceProvider.GetRequiredService<GatewayDbContext>();
                 var recovered = await db.ControlCommandAudits.AsNoTracking().SingleAsync();
+                var authorized = await db.DataPoints.AsNoTracking().SingleAsync(point => point.Id == authorizedPointId);
                 Assert.Equal("Unknown", recovered.Status);
                 Assert.Equal("PROCESS_RESTARTED_DURING_WRITE", recovered.FailureCode);
                 Assert.Contains("设备是否执行未知", recovered.FailureMessage);
+                // 一次性兼容迁移完成后，后续重启不会撤销管理员新授予的开关状态。
+                Assert.True(authorized.IsControllable);
             }
 
             Assert.Equal(first, second);

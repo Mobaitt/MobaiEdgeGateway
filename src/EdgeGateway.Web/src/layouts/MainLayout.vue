@@ -94,9 +94,9 @@ import { useRoute, useRouter } from 'vue-router'
 import { getGatewayStatus } from '@/api/gateway'
 import type { GatewayStatus } from '@/types'
 import { getDemoModeStatus } from '@/api/system'
-import { getCurrentUser } from '@/api/auth'
 import { logout } from '@/api/auth'
 import { useTheme } from '@/composables/useTheme'
+import { useAuthSession } from '@/composables/useAuthSession'
 
 const route = useRoute()
 const router = useRouter()
@@ -106,7 +106,12 @@ const demoModeEnabled = ref(false)
 const currentTime = ref('')
 const deviceCount = ref(0)
 const channelCount = ref(0)
-const isSystemAdmin = ref(false)
+const { currentUser } = useAuthSession()
+const isSystemAdmin = computed(() => currentUser.value?.permissions.includes('system:admin') ?? false)
+const canViewControlLogs = computed(() => {
+  const permissions = currentUser.value?.permissions ?? []
+  return permissions.includes('system:admin') || permissions.includes('control:audit:read') || permissions.includes('datapoint:write')
+})
 const { isDark, toggleTheme } = useTheme()
 
 const navItems = computed(() => {
@@ -120,6 +125,7 @@ const navItems = computed(() => {
   return children
     .filter((r) => !(r.meta?.hidden === true))
     .filter((r) => r.meta?.systemAdminOnly !== true || isSystemAdmin.value)
+    .filter((r) => r.meta?.controlAuditVisible !== true || canViewControlLogs.value)
     .map((r) => {
       const path = fullPath(r)
       return {
@@ -178,21 +184,11 @@ const fetchDemoModeStatus = async () => {
   }
 }
 
-const fetchCurrentUserPermissions = async () => {
-  try {
-    const user = await getCurrentUser()
-    isSystemAdmin.value = user.permissions.includes('system:admin')
-  } catch {
-    isSystemAdmin.value = false
-  }
-}
-
 onMounted(() => {
   updateTime()
   timer = setInterval(updateTime, 1000)
   fetchStatus()
   fetchDemoModeStatus()
-  fetchCurrentUserPermissions()
   statusTimer = setInterval(fetchStatus, 10000)
 })
 

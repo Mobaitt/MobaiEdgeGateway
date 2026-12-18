@@ -74,6 +74,34 @@ export const controlDataPoint = (
 export const getControlCommandStatus = (commandId: string) =>
   request.get(`/devices/datapoints/control-commands/${encodeURIComponent(commandId)}`)
 
+/** 描述控制操作日志列表中的网关审计记录。 */
+export interface ControlCommandAuditLogItem {
+  commandId: string
+  gatewayId: string
+  deviceId: number
+  deviceName: string | null
+  dataPointId: number
+  dataPointName: string | null
+  tag: string
+  actor: string
+  status: 'Writing' | 'Confirmed' | 'Mismatch' | 'Unknown' | 'Rejected' | string
+  createdAt: string
+  updatedAt: string
+  targetValue: unknown
+  result: unknown
+  failureCode: string | null
+  failureMessage: string | null
+}
+
+/** 分页读取当前用户有权查看的控制操作审计记录。 */
+export const getControlCommandAuditLogs = (params: {
+  page?: number
+  pageSize?: number
+  deviceId?: number
+  dataPointId?: number
+  status?: string
+}) => request.get('/devices/datapoints/control-commands', { params })
+
 
 /** 描述点位单次 Modbus 读取诊断结果，包含原始寄存器、解析值、质量和耗时。 */
 export interface DataPointDiagnostic {

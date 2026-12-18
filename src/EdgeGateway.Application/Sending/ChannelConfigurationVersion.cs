@@ -15,9 +15,9 @@ public static class ChannelConfigurationVersion
     /// <summary>
     /// 根据通道配置生成稳定版本标识，用于检测运行时配置变更。
     /// </summary>
-    public static string Compute(Channel channel)
+    public static string Compute(Channel channel, IEnumerable<ChannelDataPointMapping>? mappingOverride = null)
     {
-        var mappings = channel.DataPointMappings
+        var mappings = (mappingOverride ?? channel.DataPointMappings)
             .Where(mapping => mapping.IsEnabled && mapping.DataPointId.HasValue)
             .OrderBy(mapping => mapping.Id)
             .Select(mapping => new
@@ -64,9 +64,9 @@ public static class ChannelConfigurationVersion
     }
 
     /// <summary>计算包含启用状态的变更指纹，用于检测通道管理表单是否基于旧配置提交。</summary>
-    public static string ComputeState(Channel channel)
+    public static string ComputeState(Channel channel, IEnumerable<ChannelDataPointMapping>? mappingOverride = null)
     {
-        var value = $"{Compute(channel)}|enabled={channel.IsEnabled}";
+        var value = $"{Compute(channel, mappingOverride)}|enabled={channel.IsEnabled}";
         return Convert.ToHexString(SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(value)));
     }
 }

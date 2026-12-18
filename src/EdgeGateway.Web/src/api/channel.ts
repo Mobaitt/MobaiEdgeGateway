@@ -37,3 +37,18 @@ export const deleteMapping = (mappingId) =>
 /** 启用/停用发送通道 */
 export const toggleChannel = (channelId) =>
   request.patch(`/channels/${channelId}/toggle`)
+
+/** 查询通道配置操作的持久化和运行时状态。 */
+export const getChannelOperationStatus = (operationId: string, signal?: AbortSignal) =>
+  request.get(`/channels/operations/${encodeURIComponent(operationId)}`, { signal })
+
+/** 页面刷新后读取每个通道最新持久操作及当前运行状态。 */
+export const getLatestChannelOperations = () => request.get('/channels/operations/latest')
+
+/** 页面刷新后读取指定通道最新持久操作及当前运行状态。 */
+export const getLatestChannelOperation = (channelId: number) =>
+  request.get(`/channels/${channelId}/operation-status`)
+
+/** 经服务端目标代际校验后重试需要人工处理的通道配置操作。 */
+export const retryChannelOperation = (operationId: string) =>
+  request.post(`/channels/operations/${encodeURIComponent(operationId)}/retry`)

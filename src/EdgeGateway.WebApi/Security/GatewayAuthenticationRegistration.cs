@@ -82,6 +82,11 @@ public static class GatewayAuthenticationRegistration
         services.AddRateLimiter(options =>
         {
             options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
+            options.OnRejected = (context, _) =>
+            {
+                context.HttpContext.Response.Headers["Retry-After"] = "60";
+                return ValueTask.CompletedTask;
+            };
             // 保护 HTTP 主动读取/上报入口及认证前置链路，按来源 IP 限速避免单一客户端占满处理能力。
             options.GlobalLimiter = PartitionedRateLimiter.Create<HttpContext, string>(context =>
                 RateLimitPartition.GetFixedWindowLimiter(
