@@ -229,7 +229,7 @@ app.UseMiddleware<GlobalExceptionMiddleware>();
 // ========== 启用静态文件服务（wwwroot）- 必须在 Swagger 和 Routing 之前 ==========
 // 前端尚未构建时也要保证目录存在，否则 PhysicalFileProvider 会在启动阶段抛异常。
 var webRootPath = Path.Combine(builder.Environment.ContentRootPath, "wwwroot");
-Directory.CreateDirectory(webRootPath);
+Directory.CreateDirectory(Path.Combine(webRootPath, "井场"));
 var webRootProvider = new Microsoft.Extensions.FileProviders.PhysicalFileProvider(webRootPath);
 app.UseDefaultFiles(new DefaultFilesOptions { FileProvider = webRootProvider });
 app.UseStaticFiles(new StaticFileOptions { FileProvider = webRootProvider });
@@ -320,6 +320,9 @@ app.Use(async (context, next) =>
 });
 
 app.MapControllers();
+
+// 井场文件由静态文件中间件提供，找不到文件时返回 404。
+app.Map("/井场/{**filePath}", () => Results.NotFound()).AllowAnonymous().ExcludeFromDescription();
 
 // 仅返回探针名称和状态，不把数据库异常、路径或连接信息暴露给探针调用方。
 app.MapHealthChecks("/health/live", new HealthCheckOptions
