@@ -20,6 +20,15 @@
         <span class="value mono">{{ formattedCurrentValue }}</span>
       </div>
 
+      <el-alert
+        v-if="pendingCommand"
+        :title="pendingCommandTitle"
+        :description="`命令编号 ${pendingCommand.commandId}；截止时间 ${pendingCommand.expiresAt}。关闭弹窗不会清除登记。`"
+        type="warning"
+        :closable="false"
+        show-icon
+      />
+
       <div v-if="supportsEngineering" class="value-mode">
         <span class="label">指令值语义</span>
         <el-radio-group v-model="valueMode" size="small" @change="resetInputForModeChange">
@@ -28,14 +37,7 @@
         </el-radio-group>
       </div>
 
-      <el-alert
-        v-if="dataPoint.isControllable && !dataPoint.controlPolicyConfirmed"
-        title="控制策略尚未确认，此点位目前禁止下发命令。"
-        type="warning"
-        :closable="false"
-        show-icon
-      />
-      <div v-else-if="dataPoint.isControllable && supportsEngineering" class="control-policy-summary">
+      <div v-if="dataPoint.isControllable && supportsEngineering" class="control-policy-summary">
         工程范围：{{ dataPoint.controlMin ?? '未配置' }} ～ {{ dataPoint.controlMax ?? '未配置' }} {{ dataPoint.unit || '' }}
         · 回读容差：{{ dataPoint.controlTolerance ?? '0' }} {{ dataPoint.unit || '' }}
       </div>
@@ -62,7 +64,7 @@
 
     <template #footer>
       <el-button @click="$emit('update:modelValue', false)">取消</el-button>
-      <el-button type="primary" :loading="submitting" :disabled="!dataPoint?.isControllable || !dataPoint.controlPolicyConfirmed" @click="handleSubmit">发送指令</el-button>
+      <el-button type="primary" :loading="submitting" :disabled="!dataPoint?.isControllable" @click="handleSubmit">发送指令</el-button>
     </template>
   </el-dialog>
 </template>
@@ -72,12 +74,14 @@
 import { computed, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import type { DataPointItem } from '@/types'
+import type { PendingControlCommand } from '@/utils/controlCommand'
 
 interface Props {
   modelValue: boolean
   dataPoint: DataPointItem | null
   currentValue?: unknown
   submitting?: boolean
+  pendingCommand?: PendingControlCommand | null
 }
 
 interface Emits {
@@ -90,7 +94,8 @@ const props = withDefaults(defineProps<Props>(), {
   modelValue: false,
   dataPoint: null,
   currentValue: undefined,
-  submitting: false
+  submitting: false,
+  pendingCommand: null
 })
 
 const emit = defineEmits<Emits>()
@@ -121,6 +126,17 @@ const formattedCurrentValue = computed(() => {
 const inputPlaceholder = computed(() => {
   if (!props.dataPoint) return '请输入指令值'
   return `请输入 ${props.dataPoint.dataType} 类型值`
+})
+
+const pendingCommandTitle = computed(() => {
+  const state = props.pendingCommand?.state
+  return state === 'Confirmed'
+    ? '上一条命令已回读确认。'
+    : state === 'Rejected'
+      ? '上一条命令在设备写入前已拒绝。'
+      : state === 'Writing'
+        ? '上一条命令仍在处理中，请勿另行下发。'
+        : '存在尚未核实的命令，请先读取设备当前值并人工核对。'
 })
 
 watch(

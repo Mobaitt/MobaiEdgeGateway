@@ -36,6 +36,21 @@ public interface IChannelRepository
     /// <summary>更新通道信息</summary>
     Task UpdateAsync(Channel channel);
 
+    /// <summary>在同一 SQLite 事务中保存通道配置和待应用记录。</summary>
+    Task<ChannelConfigurationOperation> UpdateWithOperationAsync(Channel channel, string operationType,
+        string? oldFingerprint, string? newFingerprint, CancellationToken cancellationToken = default);
+
     /// <summary>删除通道（级联删除其数据点映射关系）</summary>
     Task DeleteAsync(int id);
+
+    /// <summary>在同一 SQLite 事务中删除通道并保留其可靠队列清理墓碑。</summary>
+    Task<ChannelConfigurationOperation> DeleteWithOperationAsync(int id, string? oldFingerprint,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>读取尚未完成运行时或队列应用的通道变更。</summary>
+    Task<IReadOnlyList<ChannelConfigurationOperation>> GetPendingOperationsAsync(CancellationToken cancellationToken = default);
+
+    /// <summary>标记变更已应用或记录可恢复错误。</summary>
+    Task UpdateOperationStatusAsync(string operationId, string status, string? failure,
+        CancellationToken cancellationToken = default);
 }

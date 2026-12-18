@@ -13,6 +13,10 @@ public sealed class ControlCommandAuditStore(GatewayDbContext db) : IControlComm
         db.ControlCommandAudits.AsNoTracking()
             .SingleOrDefaultAsync(item => item.CommandId == commandId, cancellationToken);
 
+    public Task<ControlCommandAudit?> GetForStatusAsync(string gatewayId, string commandId, CancellationToken cancellationToken) =>
+        db.ControlCommandAudits.AsNoTracking()
+            .SingleOrDefaultAsync(item => item.GatewayId == gatewayId && item.CommandId == commandId, cancellationToken);
+
     public async Task<(bool Created, ControlCommandAudit Audit)> BeginAsync(
         ControlCommandAudit command,
         CancellationToken cancellationToken)
@@ -44,6 +48,8 @@ public sealed class ControlCommandAuditStore(GatewayDbContext db) : IControlComm
         string? failureMessage,
         CancellationToken cancellationToken)
     {
+        if (status is not ("Writing" or "Confirmed" or "Mismatch" or "Unknown" or "Rejected"))
+            throw new ArgumentOutOfRangeException(nameof(status), status, "控制审计状态无效。");
         var updated = await db.Database.ExecuteSqlInterpolatedAsync(
             $"""
             UPDATE "ControlCommandAudits"
@@ -55,7 +61,7 @@ public sealed class ControlCommandAuditStore(GatewayDbContext db) : IControlComm
                 "FailureCode" = {failureCode},
                 "FailureMessage" = {failureMessage},
                 "UpdatedAt" = {DateTime.UtcNow}
-            WHERE "CommandId" = {commandId}
+            WHERE "CommandId" = {commandId} AND "Status" = 'Writing'
             """,
             cancellationToken);
 

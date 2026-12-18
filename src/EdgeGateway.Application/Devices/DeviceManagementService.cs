@@ -1,6 +1,8 @@
 // 业务说明：本应用模块编排设备配置、运行状态与生命周期的业务流程，集中执行规则校验并通过抽象接口调用运行能力。
 using EdgeGateway.Application.Abstractions.Collection;
 using EdgeGateway.Application.Abstractions.Persistence;
+using EdgeGateway.Application.Common.Concurrency;
+using EdgeGateway.Application.DataPoints;
 using EdgeGateway.Application.Exceptions;
 using EdgeGateway.Application.Sending;
 using EdgeGateway.Domain.Channels;
@@ -19,6 +21,7 @@ namespace EdgeGateway.Application.Devices;
 /// </summary>
 public class DeviceManagementService
 {
+    private static readonly AsyncKeyedLock<int> ChannelMutationLocks = new();
     private readonly IDeviceRepository _deviceRepo;
     private readonly IDataPointRepository _dataPointRepo;
     private readonly IChannelRepository _channelRepo;
@@ -82,6 +85,8 @@ public class DeviceManagementService
         var ownsMutation = mutationOperation is null;
         using var ownedMutation = ownsMutation ? await _collectionService.BeginDeviceMutationAsync(device.Id, cancellationToken) : null;
         var activeMutation = mutationOperation ?? ownedMutation!;
+        var previousDevice = await _deviceRepo.GetFreshByIdAsync(device.Id, cancellationToken);
+        var previousConnectionFingerprint = previousDevice is null ? null : ControlConnectionFingerprint.Compute(previousDevice);
         // 验证设备编码唯一性（排除当前设备）
         var existingDevices = await _deviceRepo.GetAllAsync();
         if (existingDevices.Any(d => d.Code == device.Code && d.Id != device.Id))
@@ -91,7 +96,21 @@ public class DeviceManagementService
 
         ResolveConnection(device, existingDevices, device.Id, driverConfigurationJson);
 
+        var connectionChanged = previousConnectionFingerprint is not null &&
+                                !string.Equals(previousConnectionFingerprint,
+                                    ControlConnectionFingerprint.Compute(device), StringComparison.Ordinal);
+
         await _deviceRepo.UpdateAsync(device);
+        if (connectionChanged)
+        {
+            // 共享连接的物理端点或驱动变化会让控制目标版本同步递增，便于审计和控制中的并发检测。
+            var affectedPoints = await _dataPointRepo.GetByDeviceIdAsync(device.Id);
+            foreach (var point in affectedPoints)
+            {
+                point.ControlPolicyVersion = checked(point.ControlPolicyVersion + 1);
+                await _dataPointRepo.UpdateAsync(point);
+            }
+        }
         if (device.IsEnabled)
             await _collectionService.ReloadDeviceAsync(device.Id, cancellationToken, activeMutation);
         else
@@ -479,10 +498,32 @@ public class DeviceManagementService
             throw new InvalidOperationException($"设备下已存在 Tag 为 '{dataPoint.Tag}' 的数据点");
         }
 
+        var persistedPoint = await _dataPointRepo.GetFreshByIdAsync(dataPoint.Id, cancellationToken);
+        if (persistedPoint is not null && ControlSettingsChanged(persistedPoint, dataPoint))
+        {
+            // 管理 API 和模板以外的业务入口也递增版本，供控制写入识别并发配置变更。
+            var nextVersion = checked(persistedPoint.ControlPolicyVersion + 1);
+            if (dataPoint.ControlPolicyVersion < nextVersion)
+                dataPoint.ControlPolicyVersion = nextVersion;
+        }
+
         await _dataPointRepo.UpdateAsync(dataPoint);
         await _collectionService.RefreshDeviceDataPointsAsync(dataPoint.DeviceId, cancellationToken, activeMutation);
         _logger.LogInformation("更新数据点：{Tag} (ID={Id})", dataPoint.Tag, dataPoint.Id);
     }
+
+    /// <summary>判断控制目标或工程边界是否变化，供控制执行中的配置快照识别更新。</summary>
+    private static bool ControlSettingsChanged(DataPoint previous, DataPoint updated) =>
+        !string.Equals(previous.Tag, updated.Tag, StringComparison.Ordinal) ||
+        !string.Equals(previous.Address, updated.Address, StringComparison.Ordinal) ||
+        previous.DataType != updated.DataType || previous.RegisterLength != updated.RegisterLength ||
+        previous.ModbusSlaveId != updated.ModbusSlaveId || previous.ModbusByteOrder != updated.ModbusByteOrder ||
+        previous.Scale != updated.Scale || previous.Offset != updated.Offset ||
+        !string.Equals(previous.Unit, updated.Unit, StringComparison.Ordinal) ||
+        previous.IsEnabled != updated.IsEnabled || previous.IsControllable != updated.IsControllable ||
+        !string.Equals(previous.ControlMin, updated.ControlMin, StringComparison.Ordinal) ||
+        !string.Equals(previous.ControlMax, updated.ControlMax, StringComparison.Ordinal) ||
+        !string.Equals(previous.ControlTolerance, updated.ControlTolerance, StringComparison.Ordinal);
 
     /// <summary>删除数据点</summary>
     public async Task DeleteDataPointAsync(
@@ -511,8 +552,9 @@ public class DeviceManagementService
     /// </summary>
     /// <param name="channelId">目标发送通道 ID</param>
     /// <param name="dataPointIds">要绑定的数据点 ID 列表</param>
-    public async Task BindDataPointsToChannelAsync(int channelId, IEnumerable<int> dataPointIds)
+    public async Task<ChannelMutationResult?> BindDataPointsToChannelAsync(int channelId, IEnumerable<int> dataPointIds)
     {
+        using var mutationLock = await ChannelMutationLocks.LockAsync(channelId);
         var channel = await _channelRepo.GetByIdAsync(channelId)
             ?? throw new InvalidOperationException($"通道 ID={channelId} 不存在");
 
@@ -521,7 +563,7 @@ public class DeviceManagementService
             .ToHashSet();
 
         // 仅添加尚未绑定的数据点（避免重复）
-        var newMappings = dataPointIds
+        var newMappings = dataPointIds.Distinct()
             .Where(id => !existingMappings.Contains(id))
             .Select(id => new ChannelDataPointMapping
             {
@@ -531,18 +573,29 @@ public class DeviceManagementService
             })
             .ToList();
 
-        if (newMappings.Any())
+        if (newMappings.Count == 0)
+            return null;
+
+        var oldFingerprint = ChannelConfigurationVersion.Compute(channel);
+        var newFingerprint = ComputeMappingMutationFingerprint(oldFingerprint, "Bind", newMappings.Select(mapping => mapping.DataPointId!.Value));
+        if (channel.IsEnabled)
+            await _sendService.DisableChannelAsync(channelId);
+
+        var operation = NewChannelOperation(channelId, "Update", oldFingerprint, newFingerprint);
+        try
+        {
+            await _mappingRepo.AddRangeWithOperationAsync(newMappings, operation);
+        }
+        catch
         {
             if (channel.IsEnabled)
-                await _sendService.DisableChannelAsync(channelId);
-
-            await _mappingRepo.AddRangeAsync(newMappings);
-            if (channel.IsEnabled)
-                await _sendService.EnableChannelAsync(channelId);
-
-            _logger.LogInformation("通道 [{ChannelName}] 成功绑定 {Count} 个数据点",
-                channel.Name, newMappings.Count);
+                await RestoreCommittedChannelRuntimeAsync(channelId);
+            throw;
         }
+
+        var result = await ApplyChannelOperationAsync(operation, CancellationToken.None, channelMutationLockHeld: true);
+        _logger.LogInformation("通道 [{ChannelName}] 已保存 {Count} 条点位映射", channel.Name, newMappings.Count);
+        return result;
     }
 
     /// <summary>获取所有发送通道</summary>
@@ -566,75 +619,251 @@ public class DeviceManagementService
         _mappingRepo.GetPagedByChannelIdAsync(channelId, page, pageSize, search, isEnabled);
 
     /// <summary>删除映射关系</summary>
-    public async Task DeleteMappingAsync(int mappingId)
+    public async Task<ChannelMutationResult?> DeleteMappingAsync(int mappingId)
     {
         var mapping = await _mappingRepo.GetByIdAsync(mappingId);
         if (mapping is null)
-            return;
+            return null;
 
         var channelId = mapping.ChannelId;
-        var reenableChannel = mapping.Channel?.IsEnabled == true;
-        if (reenableChannel)
+        using var mutationLock = await ChannelMutationLocks.LockAsync(channelId);
+        mapping = await _mappingRepo.GetByIdAsync(mappingId);
+        if (mapping is null)
+            return null;
+        var channelEnabled = mapping.Channel?.IsEnabled == true;
+        var oldFingerprint = mapping.Channel is null ? null : ChannelConfigurationVersion.Compute(mapping.Channel);
+        var newFingerprint = ComputeMappingMutationFingerprint(oldFingerprint ?? string.Empty, "Delete", [mappingId]);
+        if (channelEnabled)
             await _sendService.DisableChannelAsync(channelId);
 
-        await _mappingRepo.DeleteAsync(mappingId);
-        if (reenableChannel)
-            await _sendService.EnableChannelAsync(channelId);
-        _logger.LogInformation("删除映射关系 ID={Id}", mappingId);
+        var operation = NewChannelOperation(channelId, "Update", oldFingerprint, newFingerprint);
+        try
+        {
+            await _mappingRepo.DeleteWithOperationAsync(mappingId, operation);
+        }
+        catch
+        {
+            if (channelEnabled)
+                await RestoreCommittedChannelRuntimeAsync(channelId);
+            throw;
+        }
+
+        var result = await ApplyChannelOperationAsync(operation, CancellationToken.None, channelMutationLockHeld: true);
+        _logger.LogInformation("已保存通道映射删除：MappingId={MappingId}, OperationId={OperationId}", mappingId, operation.OperationId);
+        return result;
     }
 
     /// <summary>启用发送通道</summary>
-    public async Task EnableChannelAsync(int channelId)
+    public async Task<ChannelMutationResult> EnableChannelAsync(int channelId)
     {
+        using var mutationLock = await ChannelMutationLocks.LockAsync(channelId);
         var channel = await _channelRepo.GetByIdAsync(channelId);
         if (channel == null)
             throw new InvalidOperationException($"通道 ID={channelId} 不存在");
 
+        var oldFingerprint = ComputeChannelStateFingerprint(channel);
         channel.IsEnabled = true;
-        await _channelRepo.UpdateAsync(channel);
+        var operation = await _channelRepo.UpdateWithOperationAsync(channel, "Enable", oldFingerprint,
+            ComputeChannelStateFingerprint(channel));
+        var result = await ApplyChannelOperationAsync(operation, CancellationToken.None, channelMutationLockHeld: true);
         
         // 动态启用发送服务
-        await _sendService.EnableChannelAsync(channelId);
+        // 运行时应用状态通过结果返回给管理接口。
         
         _logger.LogInformation("启用发送通道：{ChannelName} (ID={Id})", channel.Name, channelId);
+        return result;
     }
 
     /// <summary>停用发送通道</summary>
-    public async Task DisableChannelAsync(int channelId)
+    public async Task<ChannelMutationResult> DisableChannelAsync(int channelId)
     {
+        using var mutationLock = await ChannelMutationLocks.LockAsync(channelId);
         var channel = await _channelRepo.GetByIdAsync(channelId);
         if (channel == null)
             throw new InvalidOperationException($"通道 ID={channelId} 不存在");
 
+        var wasEnabled = channel.IsEnabled;
+        var oldFingerprint = ComputeChannelStateFingerprint(channel);
+        if (wasEnabled)
+            await _sendService.DisableChannelAsync(channelId);
         channel.IsEnabled = false;
-        // 动态停用发送服务
-        await _sendService.DisableChannelAsync(channelId);
-        await _channelRepo.UpdateAsync(channel);
+        ChannelConfigurationOperation operation;
+        try
+        {
+            operation = await _channelRepo.UpdateWithOperationAsync(channel, "Disable", oldFingerprint,
+                ComputeChannelStateFingerprint(channel));
+        }
+        catch
+        {
+            if (wasEnabled)
+                await RestoreCommittedChannelRuntimeAsync(channelId);
+            throw;
+        }
+        var result = await ApplyChannelOperationAsync(operation, CancellationToken.None, channelMutationLockHeld: true);
 
         _logger.LogInformation("停用发送通道：{ChannelName} (ID={Id})", channel.Name, channelId);
+        return result;
     }
 
     /// <summary>更新发送通道</summary>
-    public async Task UpdateChannelAsync(Channel channel)
+    public async Task<ChannelMutationResult> UpdateChannelAsync(Channel channel, string? expectedFingerprint = null)
     {
-        // 无论协议或启用状态如何变化，都释放旧策略，再按最新配置创建。
-        await _sendService.DisableChannelAsync(channel.Id);
-        await _channelRepo.UpdateAsync(channel);
-        if (channel.IsEnabled)
-            await _sendService.EnableChannelAsync(channel.Id);
+        using var mutationLock = await ChannelMutationLocks.LockAsync(channel.Id);
+        var persisted = await _channelRepo.GetByIdNoTrackingAsync(channel.Id)
+            ?? throw new InvalidOperationException($"通道 ID={channel.Id} 不存在");
+        var oldFingerprint = ComputeChannelStateFingerprint(persisted);
+        if (expectedFingerprint is not null &&
+            !string.Equals(expectedFingerprint, oldFingerprint, StringComparison.Ordinal))
+            throw new GatewayConflictException("通道配置已被其他请求修改，请刷新后再提交。", null);
+        var newFingerprint = ComputeChannelStateFingerprint(channel);
+        if (persisted.IsEnabled)
+            await _sendService.DisableChannelAsync(channel.Id);
+
+        ChannelConfigurationOperation operation;
+        try
+        {
+            operation = await _channelRepo.UpdateWithOperationAsync(channel, "Update", oldFingerprint, newFingerprint);
+        }
+        catch
+        {
+            if (persisted.IsEnabled)
+                await RestoreCommittedChannelRuntimeAsync(channel.Id);
+            throw;
+        }
+        var result = await ApplyChannelOperationAsync(operation, CancellationToken.None, channelMutationLockHeld: true);
         _logger.LogInformation("更新发送通道：{ChannelName} (ID={Id})", channel.Name, channel.Id);
+        return result;
     }
 
     /// <summary>删除发送通道（级联删除映射关系）</summary>
-    public async Task DeleteChannelAsync(int channelId)
+    public async Task<ChannelMutationResult> DeleteChannelAsync(int channelId)
     {
-        // 删除配置前先停止发送端，并将不可再投递的积压标记为过期。
+        using var mutationLock = await ChannelMutationLocks.LockAsync(channelId);
+        var channel = await _channelRepo.GetByIdNoTrackingAsync(channelId)
+            ?? throw new InvalidOperationException($"通道 ID={channelId} 不存在");
         await _sendService.DisableChannelAsync(channelId);
-        await _sendService.ExpireReliableQueueForChannelAsync(channelId);
-        await _channelRepo.DeleteAsync(channelId);
-        await _sendService.RefreshChannelsCacheForceAsync();
+        ChannelConfigurationOperation operation;
+        try
+        {
+            operation = await _channelRepo.DeleteWithOperationAsync(channelId, ComputeChannelStateFingerprint(channel));
+        }
+        catch
+        {
+            if (channel.IsEnabled)
+                await RestoreCommittedChannelRuntimeAsync(channelId);
+            throw;
+        }
+        var result = await ApplyChannelOperationAsync(operation, CancellationToken.None, channelMutationLockHeld: true);
 
-        _logger.LogInformation("删除发送通道 ID={Id}", channelId);
+        _logger.LogInformation("已删除发送通道配置：ChannelId={Id}, OperationId={OperationId}", channelId, operation.OperationId);
+        return result;
+    }
+
+    /// <summary>启动发送工作器前完成上次进程留下的通道变更和可靠队列清理。</summary>
+    public async Task RecoverPendingChannelOperationsAsync(CancellationToken cancellationToken = default)
+    {
+        var operations = await _channelRepo.GetPendingOperationsAsync(cancellationToken);
+        foreach (var operation in operations)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            await ApplyChannelOperationAsync(operation, cancellationToken);
+        }
+    }
+
+    private async Task<ChannelMutationResult> ApplyChannelOperationAsync(
+        ChannelConfigurationOperation operation, CancellationToken cancellationToken, bool channelMutationLockHeld = false)
+    {
+        if (channelMutationLockHeld)
+            return await ApplyChannelOperationCoreAsync(operation, cancellationToken);
+        using var mutationLock = await ChannelMutationLocks.LockAsync(operation.ChannelId, cancellationToken);
+        return await ApplyChannelOperationCoreAsync(operation, cancellationToken);
+    }
+
+    private async Task<ChannelMutationResult> ApplyChannelOperationCoreAsync(
+        ChannelConfigurationOperation operation, CancellationToken cancellationToken)
+    {
+        try
+        {
+            if (operation.OperationType == "Delete")
+            {
+                // 删除配置已在前一事务提交，只有确认这一点后才终结独立队列中的旧消息。
+                await _sendService.ExpireReliableQueueForChannelAsync(operation.ChannelId, cancellationToken);
+            }
+            else
+            {
+                var persisted = await _channelRepo.GetByIdNoTrackingAsync(operation.ChannelId)
+                    ?? throw new InvalidOperationException("待应用通道配置已不存在，无法恢复运行时。");
+                await _sendService.DisableChannelAsync(operation.ChannelId);
+                if (persisted.IsEnabled)
+                    await _sendService.EnableChannelAsync(operation.ChannelId, cancellationToken);
+            }
+
+            await _channelRepo.UpdateOperationStatusAsync(operation.OperationId, "Applied", null, cancellationToken);
+            return new ChannelMutationResult(operation.OperationId, true, "Applied", null);
+        }
+        catch (Exception exception)
+        {
+            var safeMessage = SanitizeChannelFailure(exception.Message);
+            try
+            {
+                await _channelRepo.UpdateOperationStatusAsync(operation.OperationId, "PendingApply", safeMessage,
+                    CancellationToken.None);
+            }
+            catch (Exception auditException)
+            {
+                _logger.LogError(auditException,
+                    "通道失败状态无法写回；启动恢复仍会扫描未完成记录：OperationId={OperationId}", operation.OperationId);
+            }
+            _logger.LogError(exception,
+                "通道配置已持久化但运行时或队列应用待恢复：OperationId={OperationId}, ChannelId={ChannelId}",
+                operation.OperationId, operation.ChannelId);
+            return new ChannelMutationResult(operation.OperationId, false, "PendingApply", safeMessage);
+        }
+    }
+
+    private async Task RestoreCommittedChannelRuntimeAsync(int channelId)
+    {
+        try
+        {
+            var persisted = await _channelRepo.GetByIdNoTrackingAsync(channelId);
+            if (persisted?.IsEnabled == true)
+                await _sendService.EnableChannelAsync(channelId);
+        }
+        catch (Exception exception)
+        {
+            _logger.LogError(exception,
+                "通道配置事务失败后无法立即恢复旧运行时，重启时将按持久配置恢复：ChannelId={ChannelId}", channelId);
+        }
+    }
+
+    private static ChannelConfigurationOperation NewChannelOperation(
+        int channelId, string operationType, string? oldFingerprint, string? newFingerprint) => new()
+    {
+        OperationId = Guid.NewGuid().ToString("N"),
+        ChannelId = channelId,
+        OperationType = operationType,
+        OldFingerprint = oldFingerprint,
+        NewFingerprint = newFingerprint,
+        Status = "PendingApply",
+        CreatedAt = DateTime.UtcNow,
+        UpdatedAt = DateTime.UtcNow
+    };
+
+    private static string ComputeChannelStateFingerprint(Channel channel)
+        => ChannelConfigurationVersion.ComputeState(channel);
+
+    private static string ComputeMappingMutationFingerprint(string fingerprint, string operation, IEnumerable<int> dataPointIds)
+    {
+        var value = $"{fingerprint}|{operation}|{string.Join(',', dataPointIds.Order())}";
+        return Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(value)));
+    }
+
+    private static string SanitizeChannelFailure(string message)
+    {
+        var safeMessage = System.Text.RegularExpressions.Regex.Replace(message,
+            "(?i)(password|token|authorization|secret)(\\s*[:=]\\s*)(?:bearer\\s+)?[^&\\s,;]+",
+            "$1$2[redacted]");
+        return safeMessage.Length <= 500 ? safeMessage : safeMessage[..500];
     }
 
     /// <summary>启动设备采集</summary>

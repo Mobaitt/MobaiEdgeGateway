@@ -9,6 +9,7 @@ using EdgeGateway.Domain.DataPoints;
 using EdgeGateway.Runtime.Collection;
 using EdgeGateway.Host.Hosting;
 using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
 using Xunit;
 
@@ -26,6 +27,7 @@ public sealed class GatewayWorkerShutdownTests
         var worker = new GatewayWorker(
             collection,
             context.Sender,
+            context.Services.GetRequiredService<IServiceScopeFactory>(),
             Options.Create(new GatewayOptions { Shutdown = new ShutdownOptions { TotalTimeoutSeconds = 1 } }),
             NullLogger<GatewayWorker>.Instance);
         var startedAt = System.Diagnostics.Stopwatch.GetTimestamp();
@@ -53,6 +55,7 @@ public sealed class GatewayWorkerShutdownTests
         var worker = new GatewayWorker(
             collection,
             context.Sender,
+            context.Services.GetRequiredService<IServiceScopeFactory>(),
             Options.Create(new GatewayOptions { Shutdown = new ShutdownOptions { TotalTimeoutSeconds = 5 } }),
             NullLogger<GatewayWorker>.Instance);
         using var firstWaiterCancellation = new CancellationTokenSource();
@@ -94,6 +97,8 @@ public sealed class GatewayWorkerShutdownTests
         public List<CollectedData> GetDeviceRealtimeData(int deviceId) => inner.GetDeviceRealtimeData(deviceId);
         public Task OverrideDataPointValueAsync(DataPoint dataPoint, object? value, string deviceCode, DataQuality? quality = null, IDisposable? controlOperation = null) =>
             inner.OverrideDataPointValueAsync(dataPoint, value, deviceCode, quality, controlOperation);
+        public Task OverrideDataPointValueAsync(DataPoint dataPoint, CollectedData sample, string deviceCode, IDisposable? controlOperation = null) =>
+            inner.OverrideDataPointValueAsync(dataPoint, sample, deviceCode, controlOperation);
         public IDisposable BeginControlOperation(int deviceId) => inner.BeginControlOperation(deviceId);
         public ValueTask<IDisposable> AcquireControlOperationAsync(int deviceId, CancellationToken cancellationToken = default) =>
             inner.AcquireControlOperationAsync(deviceId, cancellationToken);

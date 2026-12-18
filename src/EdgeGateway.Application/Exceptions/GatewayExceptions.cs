@@ -13,6 +13,12 @@ public sealed class GatewayConflictException(string message, Exception? inner = 
 /// <summary>配置数据库仍被占用，本次保存无法完成。</summary>
 public sealed class GatewayStorageBusyException(string message, Exception inner) : Exception(message, inner);
 
+/// <summary>配置数据库发生磁盘空间、损坏或文件系统错误，与暂时性锁冲突分开处理。</summary>
+public sealed class GatewayStorageFailureException(string message, string code, Exception inner) : Exception(message, inner)
+{
+    public string Code { get; } = code;
+}
+
 /// <summary>
 /// 表达网关设备接入、运行管理与数据服务流程中的业务错误，供上层按错误类别返回或执行恢复。
 /// </summary>
@@ -29,11 +35,13 @@ public sealed class ControlValueMismatchException(
     object? actualRawValue = null,
     object? actualEngineeringValue = null,
     string? unit = null,
-    DateTime? readBackAt = null) : DeviceCommunicationException(message)
+    DateTime? readBackAt = null,
+    EdgeGateway.Application.DataPoints.ControlExecutionResult? executionResult = null) : DeviceCommunicationException(message)
 {
     public object? TargetRawValue { get; } = targetRawValue;
     public object? ActualRawValue { get; } = actualRawValue;
     public object? ActualEngineeringValue { get; } = actualEngineeringValue;
     public string? Unit { get; } = unit;
     public DateTime? ReadBackAt { get; } = readBackAt;
+    public EdgeGateway.Application.DataPoints.ControlExecutionResult? ExecutionResult { get; } = executionResult;
 }

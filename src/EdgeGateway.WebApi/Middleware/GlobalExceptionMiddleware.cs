@@ -3,6 +3,7 @@ using EdgeGateway.Application.Exceptions;
 using EdgeGateway.WebApi.Contracts.Common;
 using System.Net;
 using System.Text.Json;
+using EdgeGateway.Infrastructure.Persistence.Sqlite;
 
 namespace EdgeGateway.WebApi.Middleware;
 
@@ -40,12 +41,14 @@ public class GlobalExceptionMiddleware
 
     private async Task HandleExceptionAsync(HttpContext context, Exception ex)
     {
+        ex = SqliteFailureClassifier.Translate(ex);
         // 根据异常类型决定HTTP状态码
         var (statusCode, message, code) = ex switch
         {
             GatewayNotFoundException => (HttpStatusCode.NotFound, ex.Message, "NOT_FOUND"),
             GatewayConflictException => (HttpStatusCode.Conflict, ex.Message, "CONFLICT"),
             GatewayStorageBusyException => (HttpStatusCode.ServiceUnavailable, ex.Message, "DATABASE_BUSY"),
+            GatewayStorageFailureException storage => ((HttpStatusCode)507, ex.Message, storage.Code),
             ControlValueMismatchException => (HttpStatusCode.Conflict, ex.Message, "CONTROL_VALUE_MISMATCH"),
             UnknownControlOutcomeException => (HttpStatusCode.BadGateway, ex.Message, "CONTROL_OUTCOME_UNKNOWN"),
             TimeoutException => (HttpStatusCode.GatewayTimeout, ex.Message, "DEVICE_TIMEOUT"),

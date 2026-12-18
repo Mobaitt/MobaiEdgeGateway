@@ -33,6 +33,9 @@ public class GatewayDbContext : DbContext
     /// <summary>发送通道表</summary>
     public DbSet<Channel> Channels => Set<Channel>();
 
+    /// <summary>通道运行时和可靠队列配置变更的启动恢复记录。</summary>
+    public DbSet<ChannelConfigurationOperation> ChannelConfigurationOperations => Set<ChannelConfigurationOperation>();
+
     /// <summary>通道与数据点映射关系表</summary>
     public DbSet<ChannelDataPointMapping> ChannelDataPointMappings => Set<ChannelDataPointMapping>();
 
@@ -50,15 +53,8 @@ public class GatewayDbContext : DbContext
     public override async Task<int> SaveChangesAsync(bool acceptAllChangesOnSuccess, CancellationToken cancellationToken = default)
     {
         try { return await base.SaveChangesAsync(acceptAllChangesOnSuccess, cancellationToken); }
-        catch (DbUpdateException ex) when (ex.InnerException is SqliteException { SqliteExtendedErrorCode: 2067 or 1555 })
-        { throw new GatewayConflictException("编码或名称已存在，请刷新后重试", ex); }
-        catch (DbUpdateException ex) when (ex.InnerException is SqliteException { SqliteExtendedErrorCode: 787 })
-        { throw new GatewayConflictException("关联记录已删除或仍被引用，请刷新后重试", ex); }
-        catch (Exception ex) when (ex is SqliteException { SqliteErrorCode: 5 or 6 } or
-            DbUpdateException { InnerException: SqliteException { SqliteErrorCode: 5 or 6 } })
-        {
-            throw new GatewayStorageBusyException("配置数据库暂时被占用，请稍后重试保存。", ex);
-        }
+        catch (Exception ex) when (SqliteFailureClassifier.ContainsSqliteFailure(ex))
+        { throw SqliteFailureClassifier.Translate(ex); }
     }
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
@@ -162,7 +158,6 @@ public class GatewayDbContext : DbContext
 
             entity.Property(e => e.Scale).HasDefaultValue(1d).HasSentinel(1d);
             entity.Property(e => e.Offset).HasDefaultValue(0d);
-            entity.Property(e => e.ControlPolicyConfirmed).HasDefaultValue(false);
             entity.Property(e => e.ControlPolicyVersion).HasDefaultValue(0);
             entity.Property(e => e.ControlMin).HasColumnType("TEXT");
             entity.Property(e => e.ControlMax).HasColumnType("TEXT");
@@ -183,6 +178,7 @@ public class GatewayDbContext : DbContext
             entity.ToTable("ControlCommandAudits");
             entity.HasKey(audit => audit.CommandId);
             entity.Property(audit => audit.CommandId).HasMaxLength(64).IsRequired();
+            entity.Property(audit => audit.GatewayId).HasMaxLength(128);
             entity.Property(audit => audit.Tag).HasMaxLength(200).IsRequired();
             entity.Property(audit => audit.Actor).HasMaxLength(256).IsRequired();
             entity.Property(audit => audit.RequestFingerprint).HasMaxLength(64).IsRequired();
@@ -215,6 +211,20 @@ public class GatewayDbContext : DbContext
                   .HasForeignKey(m => m.ChannelId)
                   .OnDelete(DeleteBehavior.Cascade);
 
+        });
+
+        modelBuilder.Entity<ChannelConfigurationOperation>(entity =>
+        {
+            entity.ToTable("ChannelConfigurationOperations");
+            entity.HasKey(operation => operation.OperationId);
+            entity.Property(operation => operation.OperationId).HasMaxLength(32).IsRequired();
+            entity.Property(operation => operation.OperationType).HasMaxLength(16).IsRequired();
+            entity.Property(operation => operation.OldFingerprint).HasMaxLength(64);
+            entity.Property(operation => operation.NewFingerprint).HasMaxLength(64);
+            entity.Property(operation => operation.Status).HasMaxLength(16).IsRequired();
+            entity.Property(operation => operation.LastFailure).HasMaxLength(500);
+            entity.HasIndex(operation => new { operation.Status, operation.CreatedAt });
+            entity.HasIndex(operation => operation.ChannelId);
         });
 
         // ============ 映射关系表配置 ============

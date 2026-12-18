@@ -70,6 +70,10 @@ export const controlDataPoint = (
   expiresAt: string
 ) => request.post('/devices/datapoints/control', { tag, value, commandId, valueMode, expiresAt })
 
+/** 查询原控制命令的只读审计状态，不会重新连接设备或发送命令。 */
+export const getControlCommandStatus = (commandId: string) =>
+  request.get(`/devices/datapoints/control-commands/${encodeURIComponent(commandId)}`)
+
 
 /** 描述点位单次 Modbus 读取诊断结果，包含原始寄存器、解析值、质量和耗时。 */
 export interface DataPointDiagnostic {

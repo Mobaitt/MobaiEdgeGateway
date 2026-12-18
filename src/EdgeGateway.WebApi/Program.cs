@@ -6,6 +6,7 @@ using EdgeGateway.Host.Hosting;
 using EdgeGateway.Application.Collection;
 using EdgeGateway.Application.Configuration;
 using EdgeGateway.Application.Sending;
+using EdgeGateway.Application.Devices;
 using EdgeGateway.Infrastructure.Communication.Http;
 using EdgeGateway.Infrastructure.Communication.Drivers.Plugins;
 using EdgeGateway.WebApi.Contracts.Common;
@@ -154,22 +155,19 @@ builder.Services.AddHostedService<GatewayManagementHeartbeatService>();
 builder.Services.Configure<DemoModeOptions>(builder.Configuration.GetSection("DemoMode"));
 
 // 从配置获取数据库连接字符串
-var dbPath = "gateway.db";
-var connectionString = builder.Configuration["Database:ConnectionString"];
-if (!string.IsNullOrEmpty(connectionString))
-{
-    // 解析连接字符串中的 Data Source
-    var dsIndex = connectionString.IndexOf("Data Source=", StringComparison.OrdinalIgnoreCase);
-    if (dsIndex >= 0)
-    {
-        var dsPart = connectionString.Substring(dsIndex + "Data Source=".Length).Split(';')[0].Trim();
-        if (!string.IsNullOrEmpty(dsPart))
-            dbPath = dsPart;
-    }
-}
+var databaseSection = builder.Configuration.GetSection("Database");
+var legacyDatabaseSection = builder.Configuration.GetSection("GatewayOptions:Database");
+var databaseOptions = (databaseSection.Exists() ? databaseSection : legacyDatabaseSection)
+                      .Get<EdgeGateway.Application.Configuration.DatabaseOptions>()
+                      ?? new EdgeGateway.Application.Configuration.DatabaseOptions();
+var databaseConnection = new Microsoft.Data.Sqlite.SqliteConnectionStringBuilder(
+    string.IsNullOrWhiteSpace(databaseOptions.ConnectionString) ? "Data Source=gateway.db" : databaseOptions.ConnectionString);
+databaseConnection.DefaultTimeout = Math.Clamp(databaseOptions.BusyTimeoutSeconds, 1, 120);
+var dbPath = string.IsNullOrWhiteSpace(databaseConnection.DataSource) ? "gateway.db" : databaseConnection.DataSource;
 
 // ========== 注册网关核心服务（设备仓储、策略、采集/发送服务）==========
-builder.Services.AddEdgeGateway(dbPath: dbPath, configuration: builder.Configuration);
+builder.Services.AddEdgeGateway(dbPath: dbPath, configuration: builder.Configuration,
+    databaseConnectionString: databaseConnection.ToString());
 
 // ========== Web API 相关服务 ==========
 builder.Services.AddControllers()
@@ -222,6 +220,11 @@ var app = builder.Build();
 
 // ========== 初始化数据库 ==========
 await app.Services.InitializeDatabaseAsync();
+
+// 发送工作器启动前先应用上次进程留下的通道变更，避免新旧配置短暂交叉投递。
+await using (var recoveryScope = app.Services.CreateAsyncScope())
+    await recoveryScope.ServiceProvider.GetRequiredService<DeviceManagementService>()
+        .RecoverPendingChannelOperationsAsync();
 
 // ========== 全局异常中间件（最先注册）==========
 app.UseMiddleware<GlobalExceptionMiddleware>();
@@ -303,21 +306,19 @@ app.UseMiddleware<DemoModeMiddleware>();
 app.UseWebSockets();
 app.UseWebSocketServer();
 
-// HTTP 服务端模式数据端点中间件（必须在 MapControllers 之前）
-// 拦截所有以 /api/http-data 开头的请求
-app.Use(async (context, next) =>
+// HTTP 数据通道走独立匿名端点身份策略，读取数据所需的通道 Key 仍由 listener 校验。
+app.Map("/api/http-data/{**path}", async (
+    HttpContext context,
+    HttpListenerService listener,
+    HttpIngressApiKeyValidator validator) =>
 {
-    if (context.Request.Path.StartsWithSegments("/api/http-data"))
-    {
-        var httpListenerService = context.RequestServices.GetRequiredService<HttpListenerService>();
-        await httpListenerService.HandleRequestAsync(context, () =>
-            context.RequestServices.GetRequiredService<HttpIngressApiKeyValidator>()
-                .IsValid(context.Request.Headers["X-API-Key"].FirstOrDefault()));
-        return;
-    }
-
-    await next();
-});
+    context.Response.Headers.CacheControl = "no-store";
+    await listener.HandleRequestAsync(
+        context,
+        () => validator.IsValid(context.Request.Headers["X-API-Key"].FirstOrDefault()));
+})
+    .AllowAnonymous()
+    .ExcludeFromDescription();
 
 app.MapControllers();
 

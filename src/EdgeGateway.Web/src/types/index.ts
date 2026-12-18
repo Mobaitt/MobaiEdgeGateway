@@ -75,8 +75,6 @@ export interface DataPointItem {
   registerLength?: number
   scale?: number
   offset?: number
-  controlPolicyConfirmed?: boolean
-  controlPolicyVersion?: number
   controlMin?: string | null
   controlMax?: string | null
   controlTolerance?: string | null
@@ -151,6 +149,8 @@ export interface ChannelItem {
 
 /** 网关状态（总览） */
 export interface GatewayStatus {
+  gatewayId?: string
+  gatewayName?: string
   isRunning?: boolean
   totalDevices?: number
   enabledDevices?: number

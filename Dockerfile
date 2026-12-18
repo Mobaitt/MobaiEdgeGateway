@@ -5,11 +5,12 @@
 FROM node:22-bookworm-slim AS frontend-build
 
 WORKDIR /src
-COPY src/EdgeGateway.Web/package*.json ./src/EdgeGateway.Web/
-RUN npm ci --prefix ./src/EdgeGateway.Web
+RUN npm install --global pnpm@11.25.0
+COPY src/EdgeGateway.Web/package.json src/EdgeGateway.Web/pnpm-lock.yaml ./src/EdgeGateway.Web/
+RUN pnpm --dir ./src/EdgeGateway.Web install --frozen-lockfile
 
 COPY src/EdgeGateway.Web/ ./src/EdgeGateway.Web/
-RUN npm run build --prefix ./src/EdgeGateway.Web
+RUN pnpm --dir ./src/EdgeGateway.Web build
 
 # =========================
 # .NET 发布阶段

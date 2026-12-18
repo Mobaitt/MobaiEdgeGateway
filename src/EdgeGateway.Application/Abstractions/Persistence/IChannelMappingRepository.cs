@@ -33,6 +33,14 @@ public interface IChannelMappingRepository
     /// </summary>
     Task AddRangeAsync(IEnumerable<ChannelDataPointMapping> mappings);
 
+    /// <summary>在同一事务中保存映射变化和对应的通道路由恢复记录。</summary>
+    Task AddRangeWithOperationAsync(IEnumerable<ChannelDataPointMapping> mappings,
+        ChannelConfigurationOperation operation, CancellationToken cancellationToken = default);
+
     /// <summary>删除映射关系</summary>
     Task DeleteAsync(int id);
+
+    /// <summary>在同一事务中删除映射并记录需重新发布的通道路由。</summary>
+    Task DeleteWithOperationAsync(int id, ChannelConfigurationOperation operation,
+        CancellationToken cancellationToken = default);
 }

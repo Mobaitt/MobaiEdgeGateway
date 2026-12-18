@@ -178,6 +178,7 @@ public sealed class ReliableIngressTests
         using var subscriber = factory.CreateMqttClient();
         var acceptedIds = new HashSet<string>(StringComparer.Ordinal);
         var receivedIds = new ConcurrentDictionary<string, byte>(StringComparer.Ordinal);
+        var deliveredCount = 0;
         var allMessagesReceived = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         DataSendService? restartedSender = null;
         var serverStarted = false;
@@ -238,6 +239,7 @@ public sealed class ReliableIngressTests
 
             subscriber.ApplicationMessageReceivedAsync += args =>
             {
+                Interlocked.Increment(ref deliveredCount);
                 var json = Encoding.UTF8.GetString(args.ApplicationMessage.PayloadSegment);
                 using var payload = JsonDocument.Parse(json);
                 var messageId = payload.RootElement.GetProperty("messageId").GetString();
@@ -267,13 +269,27 @@ public sealed class ReliableIngressTests
             await allMessagesReceived.Task.WaitAsync(timeout.Token);
 
             Assert.Equal(acceptedIds, receivedIds.Keys.ToHashSet(StringComparer.Ordinal));
-            var finalStatuses = await ReadQueueStatusCountsAsync(databasePath, timeout.Token);
-            Assert.Equal(messageCount, finalStatuses.GetValueOrDefault("Acknowledged"));
-            Assert.Equal(0, finalStatuses.GetValueOrDefault("Pending"));
-            Assert.Equal(0, finalStatuses.GetValueOrDefault("Sending"));
-            Assert.Equal(0, finalStatuses.GetValueOrDefault("Retry"));
-            Assert.Equal(0, finalStatuses.GetValueOrDefault("DeadLetter"));
-            Assert.Equal(0, finalStatuses.GetValueOrDefault("Expired"));
+            var acknowledgementDeadline = Stopwatch.StartNew();
+            Dictionary<string, HashSet<string>> finalRows = new(StringComparer.Ordinal);
+            while (acknowledgementDeadline.Elapsed < TimeSpan.FromSeconds(30))
+            {
+                finalRows = await ReadQueueMessageIdsByStatusAsync(databasePath, timeout.Token);
+                var acknowledgedIds = finalRows.GetValueOrDefault("Acknowledged") ?? [];
+                var inFlightCount = new[] { "Pending", "Sending", "Retry", "DeadLetter", "Expired" }
+                    .Sum(status => finalRows.GetValueOrDefault(status)?.Count ?? 0);
+                if (acknowledgedIds.SetEquals(acceptedIds) && inFlightCount == 0)
+                    break;
+                await Task.Delay(TimeSpan.FromMilliseconds(100), timeout.Token);
+            }
+
+            var actualAcknowledgedIds = finalRows.GetValueOrDefault("Acknowledged") ?? [];
+            var missingAcknowledgements = acceptedIds.Except(actualAcknowledgedIds).Take(10).ToArray();
+            Assert.True(acceptedIds.SetEquals(actualAcknowledgedIds),
+                $"SQLite 未在 30 秒内持久化全部 Broker ACK。ack={actualAcknowledgedIds.Count}, accepted={acceptedIds.Count}, " +
+                $"subscriberUnique={receivedIds.Count}, deliveryCount={Volatile.Read(ref deliveredCount)}, " +
+                $"missing=[{string.Join(",", missingAcknowledgements)}], statuses={string.Join(",", finalRows.Select(pair => $"{pair.Key}:{pair.Value.Count}"))}");
+            Assert.All(new[] { "Pending", "Sending", "Retry", "DeadLetter", "Expired" }, status =>
+                Assert.Empty(finalRows.GetValueOrDefault(status) ?? []));
         }
         finally
         {
@@ -863,6 +879,27 @@ public sealed class ReliableIngressTests
         while (await reader.ReadAsync(cancellationToken))
             counts[reader.GetString(0)] = reader.GetInt64(1);
         return counts;
+    }
+
+    /// <summary>读取可靠队列各状态对应的真实消息 ID，用于把 Broker 投递与 SQLite ACK 提交分别核对。</summary>
+    private static async Task<Dictionary<string, HashSet<string>>> ReadQueueMessageIdsByStatusAsync(
+        string databasePath,
+        CancellationToken cancellationToken = default)
+    {
+        await using var connection = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = databasePath, Mode = SqliteOpenMode.ReadOnly }.ToString());
+        await connection.OpenAsync(cancellationToken);
+        await using var command = connection.CreateCommand();
+        command.CommandText = "SELECT \"Status\", \"MessageId\" FROM \"ReliableMessages\"";
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        var rows = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            var status = reader.GetString(0);
+            if (!rows.TryGetValue(status, out var messageIds))
+                rows[status] = messageIds = new HashSet<string>(StringComparer.Ordinal);
+            messageIds.Add(reader.GetString(1));
+        }
+        return rows;
     }
 
     /// <summary>为启动解耦测试阻塞策略初始化，直到测试显式放行网络准备。</summary>

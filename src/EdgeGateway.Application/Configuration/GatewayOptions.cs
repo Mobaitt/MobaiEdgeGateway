@@ -229,6 +229,9 @@ public class DatabaseOptions
     /// </summary>
     public string ConnectionString { get; set; } = "Data Source=gateway.db";
 
+    /// <summary>配置库每条 SQLite 命令等待外部写锁的秒数，EF 命令超时与驱动忙等待保持一致。</summary>
+    public int BusyTimeoutSeconds { get; set; } = 5;
+
     /// <summary>
     /// 是否启用敏感数据日志
     /// 默认值：false

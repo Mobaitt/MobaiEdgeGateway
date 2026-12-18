@@ -64,7 +64,7 @@
         </template>
       </el-table-column>
 
-      <el-table-column label="操作" min-width="240" align="right" header-align="right" class-name="data-point-actions-column">
+      <el-table-column label="操作" min-width="250" align="right" header-align="right" class-name="data-point-actions-column">
         <template #default="{ row }">
           <el-button
             v-if="row.isControllable"

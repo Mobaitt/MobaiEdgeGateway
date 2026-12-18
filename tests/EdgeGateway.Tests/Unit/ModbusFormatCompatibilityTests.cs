@@ -51,9 +51,48 @@ public class ModbusFormatCompatibilityTests
     }
 
     [Fact]
+    public void WholeRegistersCanBeConfiguredAndDecodedAsBoolean()
+    {
+        var holding = new DataPoint { Address = "40004", DataType = DataValueType.Bool };
+        Assert.Null(ModbusPointConfiguration.Normalize(holding));
+        Assert.Equal("40004", holding.Address);
+        Assert.Equal((byte)1, holding.RegisterLength);
+        Assert.Equal(false, Decode(holding, 0));
+        Assert.Equal(true, Decode(holding, 1));
+        Assert.Equal(true, Decode(holding, 0x8000));
+
+        holding.IsControllable = true;
+        Assert.NotNull(ModbusPointConfiguration.Normalize(holding));
+
+        var input = new DataPoint { Address = "30004", DataType = DataValueType.Bool };
+        Assert.Null(ModbusPointConfiguration.Normalize(input));
+        input.IsControllable = true;
+        Assert.NotNull(ModbusPointConfiguration.Normalize(input));
+    }
+
+    [Fact]
+    public void InvalidNormalizationDoesNotPartiallyMutateTrackedPoint()
+    {
+        var point = new DataPoint
+        {
+            Address = "40004.2",
+            DataType = DataValueType.Float32,
+            RegisterLength = 3,
+            ModbusByteOrder = ModbusByteOrder.CDAB,
+            Scale = 2
+        };
+
+        Assert.NotNull(ModbusPointConfiguration.Normalize(point));
+
+        Assert.Equal("40004.2", point.Address);
+        Assert.Equal(DataValueType.Float32, point.DataType);
+        Assert.Equal((byte)3, point.RegisterLength);
+        Assert.Equal(ModbusByteOrder.CDAB, point.ModbusByteOrder);
+    }
+
+    [Fact]
     public void InvalidFormatsAreRejectedAndNonFiniteReadingsAreBad()
     {
-        Assert.NotNull(ModbusPointConfiguration.Normalize(new DataPoint { Address = "40001", DataType = DataValueType.Bool }));
         Assert.NotNull(ModbusPointConfiguration.Normalize(new DataPoint { Address = "40001", DataType = DataValueType.Int16, ModbusByteOrder = ModbusByteOrder.CDAB }));
         Assert.NotNull(ModbusPointConfiguration.Normalize(new DataPoint { Address = "40001.0", Scale = 2 }));
         Assert.NotNull(ModbusPointConfiguration.Normalize(new DataPoint { Address = "40001", DataType = DataValueType.Int64 }));

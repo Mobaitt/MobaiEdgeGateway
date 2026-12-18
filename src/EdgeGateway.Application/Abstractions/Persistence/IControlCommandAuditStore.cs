@@ -9,6 +9,9 @@ public interface IControlCommandAuditStore
     /// <summary>查询已登记命令，以便 Tag 被修改后仍能安全处理同一命令的重试。</summary>
     Task<ControlCommandAudit?> GetByIdAsync(string commandId, CancellationToken cancellationToken);
 
+    /// <summary>只读取指定网关的命令状态，避免共享审计库时跨网关枚举记录。</summary>
+    Task<ControlCommandAudit?> GetForStatusAsync(string gatewayId, string commandId, CancellationToken cancellationToken);
+
     /// <summary>插入新命令；命令编号已存在时返回现有记录而不覆盖。</summary>
     Task<(bool Created, ControlCommandAudit Audit)> BeginAsync(ControlCommandAudit command, CancellationToken cancellationToken);
 

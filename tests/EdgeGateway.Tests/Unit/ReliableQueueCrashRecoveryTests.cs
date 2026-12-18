@@ -248,14 +248,18 @@ public sealed class ReliableQueueCrashRecoveryTests
         process.StartInfo.ArgumentList.Add(mode);
         process.StartInfo.ArgumentList.Add(databasePath);
 
+        var processStarted = false;
         try
         {
             Assert.True(process.Start(), "可靠队列崩溃测试子进程启动失败。");
+            processStarted = true;
             var outputTask = process.StandardOutput.ReadLineAsync();
             var errorTask = process.StandardError.ReadToEndAsync();
             var signal = await outputTask.WaitAsync(TimeSpan.FromSeconds(15));
             if (signal is null)
             {
+                // stdout EOF 只说明管道关闭；先确认子进程结束，才能读取退出码作为失败诊断。
+                await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(10));
                 var error = await errorTask.WaitAsync(TimeSpan.FromSeconds(2));
                 Assert.Fail($"可靠队列崩溃测试子进程未发出信号，退出码={process.ExitCode}，stderr={error}");
             }
@@ -266,10 +270,10 @@ public sealed class ReliableQueueCrashRecoveryTests
         }
         finally
         {
-            if (!process.HasExited)
+            if (processStarted && !process.HasExited)
             {
                 process.Kill(entireProcessTree: true);
-                await process.WaitForExitAsync();
+                await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(10));
             }
             process.Dispose();
         }

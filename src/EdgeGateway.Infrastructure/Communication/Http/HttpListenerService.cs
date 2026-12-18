@@ -9,7 +9,7 @@ namespace EdgeGateway.Infrastructure.Communication.Http;
 public class HttpListenerService : IHttpListenerService, IDisposable
 {
     private readonly ILogger<HttpListenerService> _logger;
-    private readonly Dictionary<string, Endpoint> _endpoints = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, Endpoint> _endpoints = new(StringComparer.OrdinalIgnoreCase);
     private readonly object _syncRoot = new();
     private bool _disposed;
 
@@ -52,6 +52,7 @@ public class HttpListenerService : IHttpListenerService, IDisposable
 
     public async Task HandleRequestAsync(HttpContext context, Func<bool> validateApiKey)
     {
+        context.Response.Headers.CacheControl = "no-store";
         var path = context.Request.Path.Value ?? "/";
         Endpoint? endpoint;
         lock (_syncRoot) { _endpoints.TryGetValue(path, out endpoint); }
@@ -66,6 +67,7 @@ public class HttpListenerService : IHttpListenerService, IDisposable
         if (!isGet)
         {
             context.Response.StatusCode = StatusCodes.Status405MethodNotAllowed;
+            context.Response.Headers.Allow = "GET";
             await context.Response.WriteAsync($"Method Not Allowed: {context.Request.Method}", context.RequestAborted);
             return;
         }

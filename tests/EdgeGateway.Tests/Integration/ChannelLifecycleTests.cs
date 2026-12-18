@@ -1,6 +1,9 @@
 // 业务说明：本测试模块围绕发送通道的数据路由、排队与协议投递验证正常流程、异常处理和生命周期边界，确保问题能以自动化场景稳定复现。
+using System.Diagnostics;
 using EdgeGateway.Application.Abstractions.Sending;
 using EdgeGateway.Application.Configuration;
+using EdgeGateway.Application.Exceptions;
+using EdgeGateway.Application.Abstractions.Persistence;
 using EdgeGateway.Application.Collection.Models;
 using EdgeGateway.Application.Sending.Models;
 using EdgeGateway.Domain.Channels;
@@ -12,6 +15,7 @@ using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
+using Microsoft.EntityFrameworkCore;
 using Xunit;
 using ChannelApiResponse = EdgeGateway.WebApi.Contracts.Common.ApiResponse<EdgeGateway.WebApi.Contracts.Channels.ChannelResponse>;
 
@@ -22,6 +26,40 @@ namespace EdgeGateway.Tests;
 
 public class ChannelLifecycleTests
 {
+    /// <summary>旧编辑表单不能覆盖已由另一请求提交的新通道配置。</summary>
+    [Fact]
+    public async Task UpdateChannelRejectsStaleConfigurationFingerprint()
+    {
+        await using var context = await GatewayTestContext.CreateAsync();
+        var (channel, _) = await AddChannelAsync(context, SendProtocol.Mqtt);
+
+        await Assert.ThrowsAsync<GatewayConflictException>(() =>
+            context.Management.UpdateChannelAsync(channel, "stale-configuration-fingerprint"));
+
+        var persisted = (await context.Management.GetAllChannelsAsync()).Single(item => item.Id == channel.Id);
+        Assert.Equal(channel.Name, persisted.Name);
+    }
+
+    /// <summary>恢复任务只应用尚未完成的通道变更，完成后重复扫描不会再次改变状态。</summary>
+    [Fact]
+    public async Task PendingChannelMutationIsAppliedOnceAndRemovedFromRecoveryQueue()
+    {
+        await using var context = await GatewayTestContext.CreateAsync();
+        var (channel, _) = await AddChannelAsync(context, SendProtocol.Mqtt);
+        channel.IsEnabled = false;
+        var repository = context.Scope.ServiceProvider.GetRequiredService<IChannelRepository>();
+        var operation = await repository.UpdateWithOperationAsync(channel, "Disable", "old", "new");
+
+        await context.Management.RecoverPendingChannelOperationsAsync();
+        await context.Management.RecoverPendingChannelOperationsAsync();
+
+        var stored = await context.Db.ChannelConfigurationOperations.AsNoTracking()
+            .SingleAsync(item => item.OperationId == operation.OperationId);
+        Assert.Equal("Applied", stored.Status);
+        Assert.Equal(1, stored.Attempts);
+        Assert.Empty(await repository.GetPendingOperationsAsync());
+    }
+
     [Fact]
     public async Task SwitchingToHttp_ReleasesOldStrategyAndPublishesAtNewEndpoint()
     {
@@ -270,12 +308,24 @@ public class ChannelLifecycleTests
         await WaitUntilAsync(() => context.Sender.GetChannelRuntimeStatus(channel.Id).WorkerState == "Quarantined");
         strategy.ReleaseFirstSend.TrySetResult();
 
-        await WaitUntilAsync(() => strategy.InitializeCount >= 2);
+        var recoveryTimeout = Stopwatch.StartNew();
+        await WaitUntilAsync(() =>
+        {
+            var current = context.Sender.GetChannelRuntimeStatus(channel.Id);
+            // 初始化完成不代表新 Runtime 已发布；等入口、代际和 Worker 都就绪才视为恢复。
+            return strategy.InitializeCount >= 2 &&
+                   strategy.DisposeCount == 1 &&
+                   current.IngressReady &&
+                   current.Generation > 0 &&
+                   current.WorkerState == "Running";
+        });
 
         var status = context.Sender.GetChannelRuntimeStatus(channel.Id);
-        Assert.True(status.IngressReady);
+        Assert.True(status.IngressReady, $"通道恢复后入口未就绪：{status}");
         Assert.Equal("Running", status.WorkerState);
+        Assert.True(status.Generation > 0, $"通道恢复后尚未注册有效代际：{status}");
         Assert.Equal(1, strategy.DisposeCount);
+        Assert.True(recoveryTimeout.Elapsed < TimeSpan.FromSeconds(5), $"通道恢复耗时超出有界预期：{recoveryTimeout.Elapsed}; status={status}");
     }
 
     private static async Task<(Channel, CollectedData)> AddChannelAsync(GatewayTestContext context, SendProtocol protocol)

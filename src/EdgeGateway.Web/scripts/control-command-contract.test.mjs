@@ -46,3 +46,59 @@ test('改变点位、值模式或精确目标时创建新命令身份', () => {
   assert.notEqual(original, changedTarget)
   assert.notEqual(original, changedTag)
 })
+
+test('未确认命令在关闭弹窗和页面刷新后仍按网关、账号与点位隔离', () => {
+  const values = new Map()
+  const storage = {
+    getItem: key => values.get(key) ?? null,
+    setItem: (key, value) => values.set(key, value),
+    removeItem: key => values.delete(key)
+  }
+  const created = contract.reuseOrCreateControlCommand('tag|Raw|9007199254740993', null, 1000, () => 'original-command')
+  const command = {
+    ...created,
+    deviceId: 6,
+    dataPointId: 12,
+    tag: 'device.point',
+    valueMode: 'Raw',
+    exactValue: '9007199254740993',
+    isBoolean: false,
+    state: 'Unknown'
+  }
+
+  contract.savePendingControlCommand('gateway-a', 'operator-a', command, storage, 1000)
+
+  const afterRefresh = contract.readControlCommandRegistry('gateway-a', 'operator-a', storage, 2000)
+  assert.equal(contract.findPendingControlCommand(afterRefresh, 6, 12).commandId, 'original-command')
+  assert.equal(contract.findPendingControlCommand(afterRefresh, 6, 12).exactValue, '9007199254740993')
+  assert.equal(contract.readControlCommandRegistry('gateway-b', 'operator-a', storage, 2000).length, 0)
+  assert.equal(contract.readControlCommandRegistry('gateway-a', 'operator-b', storage, 2000).length, 0)
+})
+
+test('绝对截止时间到期只标记待核对，不延长期限或伪装为已完成', () => {
+  const values = new Map()
+  const storage = {
+    getItem: key => values.get(key) ?? null,
+    setItem: (key, value) => values.set(key, value),
+    removeItem: key => values.delete(key)
+  }
+  const command = {
+    ...contract.reuseOrCreateControlCommand('identity', null, 1000, () => 'expired-command'),
+    deviceId: 6,
+    dataPointId: 12,
+    tag: 'device.point',
+    valueMode: 'Engineering',
+    exactValue: '1.25',
+    isBoolean: false,
+    state: 'Unknown'
+  }
+
+  contract.savePendingControlCommand('gateway-a', 'operator-a', command, storage, 1000)
+
+  const expired = contract.findPendingControlCommand(
+    contract.readControlCommandRegistry('gateway-a', 'operator-a', storage, 40_000), 6, 12
+  )
+  assert.equal(expired.state, 'Expired')
+  assert.equal(expired.expiresAt, command.expiresAt)
+  assert.equal(expired.commandId, command.commandId)
+})

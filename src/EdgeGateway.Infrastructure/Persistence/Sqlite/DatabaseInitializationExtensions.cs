@@ -1,5 +1,6 @@
 // 业务说明：创建或升级网关 SQLite 配置库，按版本迁移旧表并保留已有设备、点位、通道和规则数据。
 using EdgeGateway.Domain.Rules;
+using EdgeGateway.Application.Configuration;
 using EdgeGateway.Application.Abstractions.Persistence;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Metadata;
@@ -35,6 +36,7 @@ public static class DatabaseInitializationExtensions
             """
             CREATE TABLE IF NOT EXISTS "ControlCommandAudits" (
                 "CommandId" TEXT NOT NULL CONSTRAINT "PK_ControlCommandAudits" PRIMARY KEY,
+                "GatewayId" TEXT NULL,
                 "DeviceId" INTEGER NOT NULL,
                 "DataPointId" INTEGER NOT NULL,
                 "Tag" TEXT NOT NULL,
@@ -58,6 +60,27 @@ public static class DatabaseInitializationExtensions
                 "FailureMessage" = '进程在命令完成前退出，设备是否执行未知；请先读取现场值。',
                 "UpdatedAt" = CURRENT_TIMESTAMP
             WHERE "Status" = 'Writing';
+            """);
+
+        // 旧版配置库不会由 EnsureCreated 自动新增表，运行时恢复记录必须显式幂等创建。
+        await db.Database.ExecuteSqlRawAsync(
+            """
+            CREATE TABLE IF NOT EXISTS "ChannelConfigurationOperations" (
+                "OperationId" TEXT NOT NULL CONSTRAINT "PK_ChannelConfigurationOperations" PRIMARY KEY,
+                "ChannelId" INTEGER NOT NULL,
+                "OperationType" TEXT NOT NULL,
+                "OldFingerprint" TEXT NULL,
+                "NewFingerprint" TEXT NULL,
+                "Status" TEXT NOT NULL,
+                "Attempts" INTEGER NOT NULL DEFAULT 0,
+                "LastFailure" TEXT NULL,
+                "CreatedAt" TEXT NOT NULL,
+                "UpdatedAt" TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS "IX_ChannelConfigurationOperations_Status_CreatedAt"
+                ON "ChannelConfigurationOperations" ("Status", "CreatedAt");
+            CREATE INDEX IF NOT EXISTS "IX_ChannelConfigurationOperations_ChannelId"
+                ON "ChannelConfigurationOperations" ("ChannelId");
             """);
 
         // EnsureCreated 不会为已存在的旧数据库补建新表。
@@ -155,6 +178,11 @@ public static class DatabaseInitializationExtensions
 
         // 根据实体定义自动补齐缺失列。
         await SyncEntityColumnsAsync(db);
+        // 本地旧审计库升级时绑定当前网关身份；新查询始终按网关 ID 做精确过滤。
+        var gatewayId = scope.ServiceProvider.GetRequiredService<Microsoft.Extensions.Options.IOptions<GatewayOptions>>()
+            .Value.Identity.Id;
+        await db.Database.ExecuteSqlInterpolatedAsync(
+            $"UPDATE \"ControlCommandAudits\" SET \"GatewayId\" = {gatewayId} WHERE \"GatewayId\" IS NULL");
         await MigrateStableDriverIdsAsync(db);
         await db.Database.ExecuteSqlRawAsync(
             "CREATE INDEX IF NOT EXISTS \"IX_Devices_ConnectionId\" ON \"Devices\" (\"ConnectionId\")");

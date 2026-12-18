@@ -17,32 +17,40 @@ public static class ModbusPointConfiguration
         ModbusAddress parsed;
         try { parsed = ModbusAddress.Parse(point.Address); }
         catch (FormatException ex) { return ex.Message; }
-        if (parsed.BitIndex.HasValue) point.DataType = DataValueType.Bool;
+        // 先在局部变量中校验最终协议配置，失败时不得把半规范化字段写回跟踪实体。
+        var dataType = parsed.BitIndex.HasValue ? DataValueType.Bool : point.DataType;
         if (!double.IsFinite(point.Scale) || !double.IsFinite(point.Offset)) return "倍率和偏移须为有限数值";
-        if (point.DataType is not (DataValueType.Bool or DataValueType.Int16 or DataValueType.UInt16 or DataValueType.Int32 or DataValueType.UInt32 or DataValueType.Float32 or DataValueType.Float64))
+        if (dataType is not (DataValueType.Bool or DataValueType.Int16 or DataValueType.UInt16 or DataValueType.Int32 or DataValueType.UInt32 or DataValueType.Float32 or DataValueType.Float64))
             return "Modbus 数据类型须为 Bool、Int16、UInt16、Int32、UInt32、Float32 或 Float64";
-        if (point.DataType == DataValueType.Bool && (point.Scale != 1 || point.Offset != 0))
+        if (dataType == DataValueType.Bool && (point.Scale != 1 || point.Offset != 0))
             return "Bool 的倍率须为 1，偏移须为 0";
-        point.Address = parsed.ToString();
-        point.RegisterLength = point.DataType switch
+        var registerLength = (byte)(dataType switch
         {
             DataValueType.Int32 or DataValueType.UInt32 or DataValueType.Float32 => 2,
             DataValueType.Int64 or DataValueType.UInt64 or DataValueType.Float64 => 4,
             _ => 1
-        };
+        });
         if (point.ModbusSlaveId is < 1 or > 247) return "Invalid Modbus slave ID";
+        var byteOrder = point.ModbusByteOrder;
         if (parsed.FunctionCode is 1 or 2)
-            point.ModbusByteOrder = null;
+            byteOrder = null;
         else
         {
-            point.ModbusByteOrder ??= ModbusByteOrder.ABCD;
-            if (!Enum.IsDefined(point.ModbusByteOrder.Value) || (point.RegisterLength == 1 && point.ModbusByteOrder is not (ModbusByteOrder.ABCD or ModbusByteOrder.BADC)))
-                return point.RegisterLength == 1 ? "16 位寄存器的字节序须为 AB 或 BA" : "Invalid byte order";
+            byteOrder ??= ModbusByteOrder.ABCD;
+            if (!Enum.IsDefined(byteOrder.Value) || (registerLength == 1 && byteOrder is not (ModbusByteOrder.ABCD or ModbusByteOrder.BADC)))
+                return registerLength == 1 ? "16 位寄存器的字节序须为 AB 或 BA" : "Invalid byte order";
         }
-        if (parsed.FunctionCode is 1 or 2 && point.DataType != DataValueType.Bool)
+        if (parsed.FunctionCode is 1 or 2 && dataType != DataValueType.Bool)
             return "Coils and discrete inputs require Boolean data";
         if (point.IsControllable && parsed.IsReadOnly) return "输入数据区为只读，不能允许控制";
-        if (parsed.Offset + point.RegisterLength > 65536) return "Register range exceeds Modbus address space";
+        if (point.IsControllable && dataType == DataValueType.Bool && parsed.FunctionCode == 3 && !parsed.BitIndex.HasValue)
+            return "整寄存器 Bool 仅支持读取；控制请使用设备支持的线圈、寄存器位或经确认的数值点位。";
+        if (parsed.Offset + registerLength > 65536) return "Register range exceeds Modbus address space";
+
+        point.DataType = dataType;
+        point.Address = parsed.ToString();
+        point.RegisterLength = registerLength;
+        point.ModbusByteOrder = byteOrder;
         return null;
     }
 

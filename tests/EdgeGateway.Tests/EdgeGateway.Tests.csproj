@@ -28,10 +28,11 @@
     <ProjectReference Include="..\..\src\EdgeGateway.Host\EdgeGateway.Host.csproj" />
     <ProjectReference Include="..\..\src\EdgeGateway.Updater\EdgeGateway.Updater.csproj" />
     <ProjectReference Include="..\..\src\EdgeGateway.WebApi\EdgeGateway.WebApi.csproj" />
+    <!-- 让标准 solution restore/build/test 包含独立崩溃注入子程序，但不把它作为测试引用程序集。 -->
+    <ProjectReference Include="..\EdgeGateway.CrashHarness\EdgeGateway.CrashHarness.csproj" ReferenceOutputAssembly="false" />
   </ItemGroup>
   <Target Name="CopyReliableQueueCrashHarness" AfterTargets="Build">
-    <!-- 明确用当前测试配置构建可杀进程的 SQLite 子程序，避免 Release 测试误用旧 Debug 二进制。 -->
-    <MSBuild Projects="..\EdgeGateway.CrashHarness\EdgeGateway.CrashHarness.csproj" Targets="Build" Properties="Configuration=$(Configuration)" />
+    <!-- 从同一 solution build 产物复制独立子程序，确保测试运行的是当前配置。 -->
     <ItemGroup>
       <ReliableQueueCrashHarnessFiles Include="..\EdgeGateway.CrashHarness\bin\$(Configuration)\net10.0\EdgeGateway.CrashHarness.*" />
     </ItemGroup>

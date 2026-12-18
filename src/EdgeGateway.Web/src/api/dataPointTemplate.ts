@@ -27,8 +27,6 @@ export interface DataPointTemplatePoint {
   registerLength: number
   isEnabled: boolean
   isControllable: boolean
-  controlPolicyConfirmed?: boolean
-  controlPolicyVersion?: number
   controlMin?: string | null
   controlMax?: string | null
   controlTolerance?: string | null

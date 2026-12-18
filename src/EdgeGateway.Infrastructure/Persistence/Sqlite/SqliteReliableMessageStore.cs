@@ -751,12 +751,15 @@ public sealed class SqliteReliableMessageStore : IReliableMessageStore
 
     private static long? GetAvailableFreeSpace(string databasePath)
     {
-        // Windows 通过盘符定位卷；类 Unix 系统需要完整路径才能识别挂载点。
-        var driveIdentifier = OperatingSystem.IsWindows() ? Path.GetPathRoot(databasePath) : databasePath;
-        if (string.IsNullOrWhiteSpace(driveIdentifier))
+        // Linux/Docker 的数据库文件本身不是卷标识；必须查询其所在目录，避免把可用磁盘空间误判为未知。
+        var fullPath = Path.GetFullPath(databasePath);
+        var volumePath = OperatingSystem.IsWindows()
+            ? Path.GetPathRoot(fullPath)
+            : Path.GetDirectoryName(fullPath);
+        if (string.IsNullOrWhiteSpace(volumePath))
             return null;
 
-        var volume = new DriveInfo(driveIdentifier);
+        var volume = new DriveInfo(volumePath);
         return volume.IsReady ? volume.AvailableFreeSpace : null;
     }
 

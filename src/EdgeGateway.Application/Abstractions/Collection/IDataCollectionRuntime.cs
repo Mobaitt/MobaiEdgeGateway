@@ -21,6 +21,12 @@ public interface IDataCollectionRuntime
         string deviceCode,
         DataQuality? quality = null,
         IDisposable? controlOperation = null);
+    /// <summary>将可信设备回读样本整体写入实时快照，保留原值、质量和设备采样时间。</summary>
+    Task OverrideDataPointValueAsync(
+        DataPoint dataPoint,
+        CollectedData sample,
+        string deviceCode,
+        IDisposable? controlOperation = null);
     /// <summary>在设备控制开始前申请关闭屏障许可，关闭时等待该设备已受理的控制结果。</summary>
     IDisposable BeginControlOperation(int deviceId);
     /// <summary>串行申请设备控制许可，并在关闭屏障下原子登记控制操作。</summary>

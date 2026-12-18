@@ -124,6 +124,7 @@
       :data-point="controllingDataPoint"
       :current-value="controllingCurrentValue"
       :submitting="controlSubmitting"
+      :pending-command="pendingControlCommandInfo"
       @submit="handleControlSubmit"
       @close="handleControlClose"
     />
@@ -142,6 +143,7 @@ import {
   deleteDataPoint,
   getDataPoints,
   getDataPointsPaged,
+  getControlCommandStatus,
   getDevice,
   getDeviceRealtimeData,
   importDataPoints as apiImportDataPoints,
@@ -149,10 +151,23 @@ import {
   updateDataPoint
 } from '@/api/device'
 import { getDataValueTypes } from '@/api/enums'
+import { getCurrentUser } from '@/api/auth'
+import { getGatewayStatus } from '@/api/gateway'
 import { modbusDataTypes, modbusByteOrders, isModbusBitTable } from '@/utils/modbusFormat'
 import { CollectionProtocol, formatDateTime } from '@/api/constants'
 import type { DataPointItem, DataPointTemplateItem, RealtimeDataItem } from '@/types'
-import {controlCommandIdentity, reuseOrCreateControlCommand} from '@/utils/controlCommand'
+import {
+  clearPendingControlCommand,
+  controlCommandIdentity,
+  controlTargetText,
+  findPendingControlCommand,
+  pruneControlCommandRegistry,
+  readControlCommandRegistry,
+  reuseOrCreateControlCommand,
+  savePendingControlCommand,
+  updatePendingControlCommand
+} from '@/utils/controlCommand'
+import type { PendingControlCommand } from '@/utils/controlCommand'
 import { applyDataPointTemplate, createDataPointTemplateFromDevice, getDataPointTemplates } from '@/api/dataPointTemplate'
 import DataPointDialog from '@/dialogs/dataPoint/DataPointDialog.vue'
 import DataPointDiagnosticDialog from '@/dialogs/dataPoint/DataPointDiagnosticDialog.vue'
@@ -174,6 +189,9 @@ type DataPointForm = {
   modbusSlaveId: number
   modbusByteOrder: number
   registerLength: number
+  controlMin?: string | null
+  controlMax?: string | null
+  controlTolerance?: string | null
 }
 
 const route = useRoute()
@@ -210,7 +228,9 @@ const openDiagnostic = (point: DataPointItem) => { diagnosticPoint.value = point
 const controlDialogVisible = ref(false)
 const controllingDataPoint = ref<DataPointItem | null>(null)
 const controlSubmitting = ref(false)
-const pendingControlCommand = ref<{ identity: string; commandId: string; expiresAt: string } | null>(null)
+const pendingControlCommand = ref<PendingControlCommand | null>(null)
+const pendingControlCommandInfo = ref<PendingControlCommand | null>(null)
+const controlRegistryScope = ref<{ gatewayId: string; username: string } | null>(null)
 const templates = ref<DataPointTemplateItem[]>([])
 const selectedTemplateId = ref<number | null>(null)
 const csvInput = ref<HTMLInputElement | null>(null)
@@ -509,7 +529,13 @@ const openEdit = (row: DataPointItem) => {
 
 const openControl = (row: DataPointItem) => {
   controllingDataPoint.value = row as DataPointItem
+  pendingControlCommandInfo.value = findPendingControlCommand(
+    readControlCommandRegistry(controlRegistryScope.value?.gatewayId ?? '', controlRegistryScope.value?.username ?? ''),
+    deviceId.value,
+    row.id
+  )
   controlDialogVisible.value = true
+  if (pendingControlCommandInfo.value) void refreshPendingControlStatus(row)
 }
 
 const handleSubmit = async (data: DataPointForm) => {
@@ -537,6 +563,33 @@ const handleControlSubmit = async (request: { value: unknown; valueMode: 'Raw' |
   if (!controllingDataPoint.value) return
   const { value, valueMode } = request
 
+  const scope = controlRegistryScope.value
+  if (!scope) {
+    ElMessage.error('无法确认当前网关和登录账号，暂不能安全登记控制命令。')
+    return
+  }
+
+  const identity = controlCommandIdentity(controllingDataPoint.value.tag, valueMode, value)
+  const storedCommands = readControlCommandRegistry(scope.gatewayId, scope.username)
+  const previous = findPendingControlCommand(storedCommands, deviceId.value, controllingDataPoint.value.id)
+  if (previous && previous.state === 'Writing') {
+    ElMessage.warning(`命令 ${previous.commandId} 仍在处理中。请先查询状态并读取设备当前值，不要并行下发。`)
+    return
+  }
+  if (previous && ['Unknown', 'Mismatch', 'Expired'].includes(previous.state)) {
+    try {
+      await ElMessageBox.confirm(
+        `命令 ${previous.commandId} 的状态为 ${previous.state}，这不代表设备一定没有执行。请先读取设备当前值并人工核对；完成核对后，才可登记新的命令。是否已完成现场核对并继续？`,
+        '核对未确认命令',
+        { type: 'warning', confirmButtonText: '已核对，继续', cancelButtonText: '返回核对' }
+      )
+    } catch {
+      return
+    }
+    clearPendingControlCommand(scope.gatewayId, scope.username, deviceId.value, controllingDataPoint.value.id)
+    pendingControlCommandInfo.value = null
+  }
+
   try {
     await ElMessageBox.confirm(
       `确认向点位「${controllingDataPoint.value.name}」发送 ${valueMode} 指令值「${String(value)}」吗？`,
@@ -552,10 +605,26 @@ const handleControlSubmit = async (request: { value: unknown; valueMode: 'Raw' |
   }
 
   controlSubmitting.value = true
-  const identity = controlCommandIdentity(controllingDataPoint.value.tag, valueMode, value)
-  const command = reuseOrCreateControlCommand(identity, pendingControlCommand.value)
-  const {commandId, expiresAt} = command
+  const command = {
+    ...reuseOrCreateControlCommand(identity, null),
+    deviceId: deviceId.value,
+    dataPointId: controllingDataPoint.value.id,
+    tag: controllingDataPoint.value.tag,
+    valueMode,
+    exactValue: controlTargetText(value),
+    isBoolean: typeof value === 'boolean',
+    state: 'Writing' as const
+  }
+  const { commandId, expiresAt } = command
+  try {
+    savePendingControlCommand(scope.gatewayId, scope.username, command)
+  } catch (error: any) {
+    controlSubmitting.value = false
+    ElMessage.error(error.message || '无法保存命令登记，未发送设备指令。')
+    return
+  }
   pendingControlCommand.value = command
+  pendingControlCommandInfo.value = command
   try {
     const res = await controlDataPoint(controllingDataPoint.value.tag, value, commandId, valueMode, expiresAt)
     const latest = (res as { data?: RealtimeDataItem }).data
@@ -570,20 +639,30 @@ const handleControlSubmit = async (request: { value: unknown; valueMode: 'Raw' |
       await fetchRealtimeData()
     }
 
+    updatePendingControlCommand(scope.gatewayId, scope.username, deviceId.value, command.dataPointId, {
+      state: 'Confirmed', lastCheckedAt: new Date().toISOString()
+    })
     controlDialogVisible.value = false
-    pendingControlCommand.value = null
     ElMessage.success('指令发送成功，设备读回已确认')
   } catch (error: any) {
     const errorCode = error.response?.data?.errorCode
     const responseStatus = Number(error.response?.status ?? 0)
     if (errorCode === 'CONTROL_VALUE_MISMATCH') {
+      updatePendingControlCommand(scope.gatewayId, scope.username, deviceId.value, command.dataPointId, {
+        state: 'Mismatch', lastCheckedAt: new Date().toISOString()
+      })
       const evidence = error.response?.data?.errorDetails
       const actual = evidence?.actualRawValue !== undefined ? `；设备回读 ${String(evidence.actualRawValue)}` : ''
       ElMessage.warning(`设备回读与目标不一致${actual}，请读取当前值并人工核对。`)
     } else if (errorCode === 'CONTROL_OUTCOME_UNKNOWN' || !error.response || responseStatus >= 500) {
+      updatePendingControlCommand(scope.gatewayId, scope.username, deviceId.value, command.dataPointId, {
+        state: 'Unknown', lastCheckedAt: new Date().toISOString()
+      })
       ElMessage.error('设备是否执行暂时无法确认。请读取设备当前值；本页面不会自动重发该命令。')
     } else {
-      pendingControlCommand.value = null
+      updatePendingControlCommand(scope.gatewayId, scope.username, deviceId.value, command.dataPointId, {
+        state: 'Rejected', lastCheckedAt: new Date().toISOString()
+      })
       ElMessage.error(error.message || '指令发送失败')
     }
   } finally {
@@ -634,10 +713,55 @@ const handleDialogClose = () => {
 const handleControlClose = () => {
   controllingDataPoint.value = null
   pendingControlCommand.value = null
+  pendingControlCommandInfo.value = null
+}
+
+const refreshPendingControlStatus = async (row: DataPointItem) => {
+  const scope = controlRegistryScope.value
+  if (!scope) return
+  let command = findPendingControlCommand(
+    readControlCommandRegistry(scope.gatewayId, scope.username), deviceId.value, row.id
+  )
+  if (!command) return
+
+  for (let attempt = 0; attempt < 8; attempt++) {
+    let state: PendingControlCommand['state'] = 'Unknown'
+    try {
+      const response = await getControlCommandStatus(command.commandId) as {
+        data?: { status?: string }
+      }
+      const status = response.data?.status
+      if (status === 'Writing' || status === 'Confirmed' || status === 'Mismatch' || status === 'Rejected' || status === 'Unknown')
+        state = status
+    } catch {
+      // 无记录或暂时无法查询均保持 Unknown，不推断设备未执行，也不自动重发。
+    }
+    updatePendingControlCommand(scope.gatewayId, scope.username, deviceId.value, row.id, {
+      state, lastCheckedAt: new Date().toISOString()
+    })
+    command = findPendingControlCommand(
+      readControlCommandRegistry(scope.gatewayId, scope.username), deviceId.value, row.id
+    )
+    pendingControlCommandInfo.value = command
+    if (state !== 'Writing' || attempt === 7) return
+    await new Promise(resolve => window.setTimeout(resolve, 1000))
+  }
 }
 
 onMounted(() => {
   void (async () => {
+    try {
+      const [user, gatewayResponse] = await Promise.all([getCurrentUser(), getGatewayStatus()])
+      const gatewayId = (gatewayResponse as { data?: { gatewayId?: string } }).data?.gatewayId
+      if (gatewayId && user.username)
+        controlRegistryScope.value = { gatewayId, username: user.username }
+      if (controlRegistryScope.value) {
+        const removed = pruneControlCommandRegistry(controlRegistryScope.value.gatewayId, controlRegistryScope.value.username)
+        if (removed > 0) ElMessage.warning(`已清理 ${removed} 条超过保留期的已完成本地登记；如需核对，请查询服务端命令审计。`)
+      }
+    } catch {
+      // 无法建立隔离键时禁用物理写入，避免命令无法被后续核对。
+    }
     await fetchDevice()
     await fetchDataPoints()
     await loadDataValueTypes()

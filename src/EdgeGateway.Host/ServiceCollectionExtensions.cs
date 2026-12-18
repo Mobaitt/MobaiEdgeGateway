@@ -16,10 +16,11 @@ public static class ServiceCollectionExtensions
     public static IServiceCollection AddEdgeGateway(
         this IServiceCollection services,
         string dbPath = "gateway.db",
-        IConfiguration? configuration = null)
+        IConfiguration? configuration = null,
+        string? databaseConnectionString = null)
     {
         services.AddGatewayApplication();
-        services.AddGatewayInfrastructure(dbPath, configuration);
+        services.AddGatewayInfrastructure(dbPath, configuration, databaseConnectionString);
         services.AddGatewayRuntime();
         return services;
     }

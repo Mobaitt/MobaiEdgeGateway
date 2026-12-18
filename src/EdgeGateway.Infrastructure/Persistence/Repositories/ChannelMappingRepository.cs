@@ -91,6 +91,18 @@ public class ChannelMappingRepository : IChannelMappingRepository
         await _db.SaveChangesAsync();
     }
 
+    /// <summary>把新增点位映射和路由待恢复记录放进同一配置库事务。</summary>
+    public Task AddRangeWithOperationAsync(IEnumerable<ChannelDataPointMapping> mappings,
+        ChannelConfigurationOperation operation, CancellationToken cancellationToken = default) =>
+        ExecuteAtomicAsync(async () =>
+        {
+            var list = mappings.ToList();
+            list.ForEach(mapping => mapping.CreatedAt = DateTime.UtcNow);
+            await _db.ChannelDataPointMappings.AddRangeAsync(list, cancellationToken);
+            await _db.ChannelConfigurationOperations.AddAsync(operation, cancellationToken);
+            await _db.SaveChangesAsync(cancellationToken);
+        });
+
     /// <inheritdoc/>
     public async Task DeleteAsync(int id)
     {
@@ -99,6 +111,48 @@ public class ChannelMappingRepository : IChannelMappingRepository
         {
             _db.ChannelDataPointMappings.Remove(mapping);
             await _db.SaveChangesAsync();
+        }
+    }
+
+    /// <summary>把映射删除和需要重新应用的路由记录放进同一配置库事务。</summary>
+    public Task DeleteWithOperationAsync(int id, ChannelConfigurationOperation operation,
+        CancellationToken cancellationToken = default) =>
+        ExecuteAtomicAsync(async () =>
+        {
+            var mapping = await _db.ChannelDataPointMappings.FindAsync([id], cancellationToken);
+            if (mapping is not null)
+                _db.ChannelDataPointMappings.Remove(mapping);
+            await _db.ChannelConfigurationOperations.AddAsync(operation, cancellationToken);
+            await _db.SaveChangesAsync(cancellationToken);
+        });
+
+    private async Task ExecuteAtomicAsync(Func<Task> operation)
+    {
+        Microsoft.EntityFrameworkCore.Storage.IDbContextTransaction? transaction = null;
+        try
+        {
+            // BeginTransaction 也可能因外部写锁失败，必须和 SaveChanges、Commit 一样分类。
+            transaction = await _db.Database.BeginTransactionAsync();
+            await operation();
+            await transaction!.CommitAsync();
+        }
+        catch (Exception exception)
+        {
+            var failure = exception;
+            if (transaction is not null)
+            {
+                try { await transaction.RollbackAsync(); }
+                catch (Exception rollbackError) { failure = new AggregateException(exception, rollbackError); }
+            }
+            _db.ChangeTracker.Clear();
+            if (SqliteFailureClassifier.ContainsSqliteFailure(failure))
+                throw SqliteFailureClassifier.Translate(failure);
+            throw;
+        }
+        finally
+        {
+            if (transaction is not null)
+                await transaction.DisposeAsync();
         }
     }
 }

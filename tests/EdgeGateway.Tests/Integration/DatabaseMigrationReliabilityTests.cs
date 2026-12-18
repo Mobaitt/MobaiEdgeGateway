@@ -1,6 +1,11 @@
 // 业务说明：验证 SQLite 旧配置升级前备份、Modbus 地址迁移以及失败后的原库恢复。
 using EdgeGateway.Domain.DataPoints;
 using EdgeGateway.Domain.Devices;
+using EdgeGateway.Application.Exceptions;
+using EdgeGateway.Application.Abstractions.Persistence;
+using EdgeGateway.Application.Sending;
+using EdgeGateway.Application.Sending.Models;
+using EdgeGateway.Domain.Channels;
 using EdgeGateway.Host;
 using EdgeGateway.Infrastructure.Persistence.Sqlite;
 using EdgeGateway.WebApi.Operations;
@@ -15,7 +20,7 @@ namespace EdgeGateway.Tests.Integration;
 public sealed class DatabaseMigrationReliabilityTests
 {
     [Fact]
-    public async Task LegacyControllablePointPolicyColumns_AreAddedIdempotentlyAndRemainUnconfirmed()
+    public async Task LegacyControlConfirmationColumns_AreIgnoredDuringInitialization()
     {
         var directory = CreateTemporaryDirectory();
         var databasePath = Path.Combine(directory, "gateway.db");
@@ -43,14 +48,20 @@ public sealed class DatabaseMigrationReliabilityTests
                     DataType = DataValueType.Int16,
                     RegisterLength = 1,
                     IsEnabled = true,
-                    IsControllable = true
+                    IsControllable = true,
+                    ControlPolicyVersion = 1
                 };
                 db.DataPoints.Add(point);
                 await db.SaveChangesAsync();
                 pointId = point.Id;
 
-                // 用已有实体表删去本轮新增列，模拟真实旧版 SQLite 数据库并保留点位业务数据。
-                await db.Database.ExecuteSqlRawAsync("ALTER TABLE \"DataPoints\" DROP COLUMN \"ControlPolicyConfirmed\"");
+                // 模拟升级前数据库仍含有已废弃的人工控制确认字段。
+                await db.Database.ExecuteSqlRawAsync("ALTER TABLE \"DataPoints\" ADD COLUMN \"ControlPolicyConfirmed\" INTEGER NOT NULL DEFAULT 1");
+                await db.Database.ExecuteSqlRawAsync("ALTER TABLE \"DataPoints\" ADD COLUMN \"ControlPolicyFingerprint\" TEXT NULL");
+                await db.Database.ExecuteSqlRawAsync("ALTER TABLE \"DataPoints\" ADD COLUMN \"ControlPolicyConfirmedBy\" TEXT NULL");
+                await db.Database.ExecuteSqlRawAsync("ALTER TABLE \"DataPoints\" ADD COLUMN \"ControlPolicyConfirmedAt\" TEXT NULL");
+
+                // 用已有实体表删去尚需兼容的配置列，验证初始化仍可补齐业务字段。
                 await db.Database.ExecuteSqlRawAsync("ALTER TABLE \"DataPoints\" DROP COLUMN \"ControlPolicyVersion\"");
                 await db.Database.ExecuteSqlRawAsync("ALTER TABLE \"DataPoints\" DROP COLUMN \"ControlMin\"");
                 await db.Database.ExecuteSqlRawAsync("ALTER TABLE \"DataPoints\" DROP COLUMN \"ControlMax\"");
@@ -65,7 +76,6 @@ public sealed class DatabaseMigrationReliabilityTests
             var migrated = await verifyScope.ServiceProvider.GetRequiredService<GatewayDbContext>()
                 .DataPoints.AsNoTracking().SingleAsync(point => point.Id == pointId);
             Assert.True(migrated.IsControllable);
-            Assert.False(migrated.ControlPolicyConfirmed);
             Assert.Equal(0, migrated.ControlPolicyVersion);
             Assert.Null(migrated.ControlMin);
             Assert.Null(migrated.ControlMax);
@@ -150,6 +160,122 @@ public sealed class DatabaseMigrationReliabilityTests
 
             Assert.Equal(first, second);
             Assert.Empty(Directory.GetFiles(directory, "gateway.db.before-migration-*.bak"));
+        }
+        finally
+        {
+            SqliteConnection.ClearAllPools();
+            Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task ConfigurationSave_CoexistsWithReaderAndReportsCompetingWriter()
+    {
+        var directory = CreateTemporaryDirectory();
+        var databasePath = Path.Combine(directory, "gateway.db");
+        try
+        {
+            await using var services = CreateServices(databasePath);
+            await services.InitializeDatabaseAsync();
+            await using var scope = services.CreateAsyncScope();
+            var db = scope.ServiceProvider.GetRequiredService<GatewayDbContext>();
+            db.Database.SetCommandTimeout(1);
+            var point = await db.DataPoints.OrderBy(point => point.Id).FirstAsync();
+
+            await using var otherConnection = new SqliteConnection($"Data Source={databasePath};Pooling=False");
+            await otherConnection.OpenAsync();
+            await using (var readerTransaction = otherConnection.BeginTransaction(deferred: true))
+            {
+                await using var currentName = otherConnection.CreateCommand();
+                currentName.Transaction = readerTransaction;
+                currentName.CommandText = "SELECT Name FROM DataPoints WHERE Id = $id";
+                currentName.Parameters.AddWithValue("$id", point.Id);
+                var initialName = await currentName.ExecuteScalarAsync();
+
+                point.Name = "Updated while reader is active";
+                await db.SaveChangesAsync();
+                Assert.Equal(initialName, await currentName.ExecuteScalarAsync());
+            }
+
+            await using (var writerTransaction = otherConnection.BeginTransaction())
+            {
+                point.Name = "Updated after competing writer";
+                await Assert.ThrowsAsync<GatewayStorageBusyException>(() => db.SaveChangesAsync());
+            }
+
+            await db.SaveChangesAsync();
+            var savedName = await db.DataPoints.AsNoTracking()
+                .Where(candidate => candidate.Id == point.Id).Select(candidate => candidate.Name).SingleAsync();
+            Assert.Equal(point.Name, savedName);
+        }
+        finally
+        {
+            SqliteConnection.ClearAllPools();
+            Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    /// <summary>验证配置库 BeginTransaction 遇到 BUSY 时不删除通道配置，也不终结独立可靠队列。</summary>
+    [Fact]
+    public async Task ChannelDeleteBeginTransactionBusy_PreservesConfigurationAndReliableQueue()
+    {
+        var directory = CreateTemporaryDirectory();
+        var databasePath = Path.Combine(directory, "gateway.db");
+        try
+        {
+            await using var services = CreateServices(databasePath, busyTimeoutSeconds: 1);
+            await services.InitializeDatabaseAsync();
+            await using var scope = services.CreateAsyncScope();
+            var db = scope.ServiceProvider.GetRequiredService<GatewayDbContext>();
+            var channel = new Channel
+            {
+                Code = "busy-delete-channel",
+                Name = "写锁保护通道",
+                Protocol = SendProtocol.Mqtt,
+                Endpoint = "mqtt://127.0.0.1:1",
+                MqttTopic = "gateway/test",
+                MqttQos = 1,
+                IsEnabled = false,
+                EnableOfflineStorage = true
+            };
+            db.Channels.Add(channel);
+            await db.SaveChangesAsync();
+
+            var store = services.GetRequiredService<IReliableMessageStore>();
+            await store.InitializeAsync();
+            var channelVersion = ChannelConfigurationVersion.Compute(channel);
+            var generation = await store.ActivateChannelGenerationAsync(channel.Id, channelVersion);
+            var now = DateTimeOffset.UtcNow;
+            Assert.True(await store.EnqueueAsync(new ReliableQueueMessage
+            {
+                MessageId = $"busy-delete-{Guid.NewGuid():N}",
+                ChannelId = channel.Id,
+                ChannelVersion = channelVersion,
+                ChannelGeneration = generation,
+                Payload = "{}",
+                CreatedAt = now,
+                ExpiresAt = now.AddHours(1)
+            }, 1024 * 1024, TimeSpan.FromDays(7)));
+
+            await using var competingWriter = new SqliteConnection(new SqliteConnectionStringBuilder
+            {
+                DataSource = databasePath,
+                Pooling = false,
+                DefaultTimeout = 1
+            }.ToString());
+            await competingWriter.OpenAsync();
+            await using var writerTransaction = competingWriter.BeginTransaction();
+
+            var management = scope.ServiceProvider.GetRequiredService<EdgeGateway.Application.Devices.DeviceManagementService>();
+            await Assert.ThrowsAsync<GatewayStorageBusyException>(() => management.DeleteChannelAsync(channel.Id));
+
+            await writerTransaction.RollbackAsync();
+            var persisted = await db.Channels.AsNoTracking().SingleAsync(item => item.Id == channel.Id);
+            Assert.Equal(channel.Code, persisted.Code);
+            Assert.Equal(0, await db.ChannelConfigurationOperations.CountAsync());
+            var queue = await store.GetStatisticsAsync();
+            Assert.Equal(1, queue.PendingCount);
+            Assert.Equal(0, queue.ExpiredCount);
         }
         finally
         {
@@ -252,11 +378,16 @@ public sealed class DatabaseMigrationReliabilityTests
         }
     }
 
-    private static ServiceProvider CreateServices(string databasePath)
+    private static ServiceProvider CreateServices(string databasePath, int busyTimeoutSeconds = 5)
     {
         var collection = new ServiceCollection();
         collection.AddLogging();
-        collection.AddEdgeGateway(databasePath);
+        var connectionString = new SqliteConnectionStringBuilder
+        {
+            DataSource = databasePath,
+            DefaultTimeout = busyTimeoutSeconds
+        }.ToString();
+        collection.AddEdgeGateway(databasePath, databaseConnectionString: connectionString);
         return collection.BuildServiceProvider();
     }
 

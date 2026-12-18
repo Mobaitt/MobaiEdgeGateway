@@ -11,6 +11,7 @@ public static class GatewayPermissions
     public const string DataPointRead = "datapoint:read";
     public const string DataPointManage = "datapoint:manage";
     public const string DataPointWrite = "datapoint:write";
+    public const string ControlAuditRead = "control:audit:read";
     public const string ChannelManage = "channel:manage";
     public const string RuleManage = "rule:manage";
     public const string SystemAdmin = "system:admin";
@@ -24,6 +25,7 @@ public static class GatewayPermissions
         DataPointRead,
         DataPointManage,
         DataPointWrite,
+        ControlAuditRead,
         ChannelManage,
         RuleManage,
         SystemAdmin

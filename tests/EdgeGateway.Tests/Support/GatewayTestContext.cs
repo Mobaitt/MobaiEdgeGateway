@@ -4,6 +4,7 @@ using EdgeGateway.Infrastructure.Persistence.Sqlite;
 using EdgeGateway.Application.Collection;
 using EdgeGateway.Application.Devices;
 using EdgeGateway.Application.Sending;
+using EdgeGateway.Application.DataPoints;
 using EdgeGateway.Runtime.Collection;
 using EdgeGateway.Domain.DataPoints;
 using EdgeGateway.Domain.Devices;
@@ -58,7 +59,6 @@ internal sealed class GatewayTestContext : IAsyncDisposable
             DataType = DataValueType.Int16,
             IsEnabled = true,
             IsControllable = true,
-            ControlPolicyConfirmed = true,
             ControlPolicyVersion = 1,
             ControlMin = "-32768",
             ControlMax = "32767",

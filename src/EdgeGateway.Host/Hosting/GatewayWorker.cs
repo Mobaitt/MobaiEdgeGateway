@@ -3,8 +3,10 @@ using EdgeGateway.Application.Abstractions.Collection;
 using EdgeGateway.Application.Common.Concurrency;
 using EdgeGateway.Application.Configuration;
 using EdgeGateway.Application.Diagnostics;
+using EdgeGateway.Application.Devices;
 using EdgeGateway.Application.Sending;
 using System.Diagnostics;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
@@ -22,6 +24,7 @@ public sealed class GatewayWorker : BackgroundService
 
     private readonly IDataCollectionRuntime _collectionService;
     private readonly DataSendService _sendService;
+    private readonly IServiceScopeFactory _scopeFactory;
     private readonly ILogger<GatewayWorker> _logger;
     private readonly TimeSpan _shutdownBudget;
     private readonly object _stopSync = new();
@@ -30,11 +33,13 @@ public sealed class GatewayWorker : BackgroundService
     public GatewayWorker(
         IDataCollectionRuntime collectionService,
         DataSendService sendService,
+        IServiceScopeFactory scopeFactory,
         IOptions<GatewayOptions> options,
         ILogger<GatewayWorker> logger)
     {
         _collectionService = collectionService;
         _sendService = sendService;
+        _scopeFactory = scopeFactory;
         _logger = logger;
         _shutdownBudget = TimeSpan.FromSeconds(Math.Clamp(options.Value.Shutdown.TotalTimeoutSeconds, 1, 3600));
     }
@@ -45,7 +50,25 @@ public sealed class GatewayWorker : BackgroundService
         _logger.LogInformation("边缘采集网关启动");
         await _sendService.InitializeChannelsAsync(stoppingToken);
         await _collectionService.StartAllAsync(stoppingToken);
-        await Task.Delay(Timeout.Infinite, stoppingToken);
+        using var recoveryTimer = new PeriodicTimer(TimeSpan.FromSeconds(5));
+        while (await recoveryTimer.WaitForNextTickAsync(stoppingToken))
+        {
+            try
+            {
+                // 通道配置已提交但运行时/独立队列应用失败时，后台按持久化记录重试恢复。
+                await using var scope = _scopeFactory.CreateAsyncScope();
+                var management = scope.ServiceProvider.GetRequiredService<DeviceManagementService>();
+                await management.RecoverPendingChannelOperationsAsync(stoppingToken);
+            }
+            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+            {
+                break;
+            }
+            catch (Exception exception)
+            {
+                _logger.LogError(exception, "周期恢复待应用的发送通道变更失败；下一个周期会继续尝试");
+            }
+        }
     }
 
     /// <summary>建立关闭屏障，并在同一个总预算内停止采集、排空数据和释放发送资源。</summary>

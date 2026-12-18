@@ -33,7 +33,6 @@ public class DataPointResponse
 
     public bool IsEnabled { get; set; }
     public bool IsControllable { get; set; }
-    public bool ControlPolicyConfirmed { get; set; }
     public int ControlPolicyVersion { get; set; }
     public string? ControlMin { get; set; }
     public string? ControlMax { get; set; }
@@ -62,12 +61,38 @@ public class DataPointRealtimeResponse
     public string? ExactValue { get; set; }
     /// <summary>控制接口专用字段，普通采集响应保持为空。</summary>
     public string? ValueMode { get; set; }
+    public object? RequestedValue { get; set; }
     public object? TargetRawValue { get; set; }
+    public string? TargetEngineeringValue { get; set; }
     public object? ActualRawValue { get; set; }
     public string? ActualEngineeringValue { get; set; }
+    public int? PolicyVersion { get; set; }
+    public int? ConnectionVersion { get; set; }
+    public string? RequestFingerprint { get; set; }
+    public string? TargetFingerprint { get; set; }
+    public string? EvidenceStatus { get; set; }
+    public bool IsReplay { get; set; }
+    public DateTimeOffset? ReadBackAt { get; set; }
+    public DateTimeOffset? CompletedAt { get; set; }
     public string? Unit { get; set; }
     public string? Outcome { get; set; }
     public string Quality { get; set; } = string.Empty;
     public string? ErrorMessage { get; set; }
     public DateTime Timestamp { get; set; }
 }
+
+/// <summary>只读控制命令审计查询结果，不触发设备连接或状态变更。</summary>
+public sealed record ControlCommandStatusResponse(
+    string CommandId,
+    string GatewayId,
+    int DeviceId,
+    int DataPointId,
+    string Tag,
+    string Status,
+    DateTimeOffset CreatedAt,
+    DateTimeOffset UpdatedAt,
+    System.Text.Json.JsonElement? TargetValue,
+    System.Text.Json.JsonElement? Result,
+    string EvidenceStatus,
+    string? FailureCode,
+    string? FailureMessage);

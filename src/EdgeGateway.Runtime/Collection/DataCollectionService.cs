@@ -352,6 +352,19 @@ public class DataCollectionService : IDataCollectionRuntime
         object? value,
         string deviceCode,
         DataQuality? quality = null,
+        IDisposable? controlOperation = null) =>
+        OverrideDataPointValueAsync(dataPoint, new CollectedData
+        {
+            Value = value,
+            Quality = quality ?? (value is not null ? DataQuality.Good : DataQuality.Bad),
+            Timestamp = UtcNow
+        }, deviceCode, controlOperation);
+
+    /// <summary>保存设备真实回读样本，不把网关接收时刻误写成 Modbus 采样时刻。</summary>
+    public Task OverrideDataPointValueAsync(
+        DataPoint dataPoint,
+        CollectedData sample,
+        string deviceCode,
         IDisposable? controlOperation = null)
     {
         DeviceRuntime? runtime;
@@ -381,10 +394,13 @@ public class DataCollectionService : IDataCollectionRuntime
             DataPointName = dataPoint.Name,
             DeviceId = dataPoint.DeviceId,
             DeviceName = deviceCode,
-            Value = value,
+            Value = sample.Value,
+            RawValue = sample.RawValue,
+            RawRegisters = sample.RawRegisters,
+            ErrorMessage = sample.ErrorMessage,
             Unit = dataPoint.Unit,
-            Quality = quality ?? (value != null ? DataQuality.Good : DataQuality.Bad),
-            Timestamp = UtcNow
+            Quality = sample.Quality,
+            Timestamp = sample.Timestamp
         };
 
         return CompleteControlWriteAsync(collectedData, runtime, configurationVersion, ownsAdmission ? dataPoint.DeviceId : null);

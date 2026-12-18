@@ -8,6 +8,7 @@ using EdgeGateway.Domain.Rules;
 using System.Text.Json;
 using EdgeGateway.WebApi.Middleware;
 using Microsoft.AspNetCore.Http;
+using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -24,6 +25,7 @@ public class BackendBoundaryTests
     [InlineData("validation", 400, "VALIDATION_ERROR")]
     [InlineData("missing", 404, "NOT_FOUND")]
     [InlineData("conflict", 409, "CONFLICT")]
+    [InlineData("databaseBusy", 503, "DATABASE_BUSY")]
     [InlineData("timeout", 504, "DEVICE_TIMEOUT")]
     [InlineData("communication", 502, "DEVICE_COMMUNICATION_ERROR")]
     [InlineData("unexpected", 500, "INTERNAL_ERROR")]
@@ -33,6 +35,7 @@ public class BackendBoundaryTests
             "validation" => new ArgumentException("Invalid address"),
             "missing" => new GatewayNotFoundException("Missing"),
             "conflict" => new GatewayConflictException("Duplicate"),
+            "databaseBusy" => new GatewayStorageBusyException("Configuration database temporarily busy", new Exception("database is locked")),
             "timeout" => new TimeoutException("Timed out"),
             "communication" => new DeviceCommunicationException("Disconnected"),
             _ => new Exception("Internal connection secret")
@@ -48,6 +51,64 @@ public class BackendBoundaryTests
         Assert.Equal(code, body.RootElement.GetProperty("errorCode").GetString());
         Assert.Equal("test-trace", body.RootElement.GetProperty("traceId").GetString());
         if (status == 500) Assert.DoesNotContain("secret", body.RootElement.GetProperty("message").GetString());
+    }
+
+    /// <summary>验证原始 SQLite 语句遇到独占写锁时由 API 边界转换为稳定的 503 错误。</summary>
+    [Fact]
+    public async Task RawSqliteBusyFailureIsTranslatedAtTheApiBoundary()
+    {
+        var directory = Path.Combine(Path.GetTempPath(), $"gateway-raw-sql-busy-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(directory);
+        var databasePath = Path.Combine(directory, "configuration.db");
+        try
+        {
+            var connectionString = new SqliteConnectionStringBuilder
+            {
+                DataSource = databasePath,
+                Pooling = false,
+                DefaultTimeout = 1
+            }.ToString();
+            await using (var setup = new SqliteConnection(connectionString))
+            {
+                await setup.OpenAsync();
+                await using var create = setup.CreateCommand();
+                create.CommandText = "CREATE TABLE LockProbe (Id INTEGER PRIMARY KEY, Value TEXT NOT NULL); INSERT INTO LockProbe VALUES (1, 'initial');";
+                await create.ExecuteNonQueryAsync();
+            }
+
+            await using var writer = new SqliteConnection(connectionString);
+            await writer.OpenAsync();
+            await using var transaction = writer.BeginTransaction();
+            await using (var update = writer.CreateCommand())
+            {
+                update.Transaction = transaction;
+                update.CommandText = "UPDATE LockProbe SET Value = 'held' WHERE Id = 1";
+                await update.ExecuteNonQueryAsync();
+            }
+
+            Exception sqliteFailure;
+            await using (var contender = new SqliteConnection(connectionString))
+            {
+                await contender.OpenAsync();
+                await using var blockedUpdate = contender.CreateCommand();
+                blockedUpdate.CommandText = "UPDATE LockProbe SET Value = 'blocked' WHERE Id = 1";
+                sqliteFailure = await Assert.ThrowsAsync<SqliteException>(() => blockedUpdate.ExecuteNonQueryAsync());
+            }
+
+            var middleware = new GlobalExceptionMiddleware(_ => Task.FromException(sqliteFailure), NullLogger<GlobalExceptionMiddleware>.Instance);
+            var context = new DefaultHttpContext();
+            context.Response.Body = new MemoryStream();
+            await middleware.InvokeAsync(context);
+            Assert.Equal(StatusCodes.Status503ServiceUnavailable, context.Response.StatusCode);
+            context.Response.Body.Position = 0;
+            using var body = await JsonDocument.ParseAsync(context.Response.Body);
+            Assert.Equal("DATABASE_BUSY", body.RootElement.GetProperty("errorCode").GetString());
+        }
+        finally
+        {
+            SqliteConnection.ClearAllPools();
+            Directory.Delete(directory, recursive: true);
+        }
     }
 
     [Fact]

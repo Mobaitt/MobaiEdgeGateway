@@ -23,7 +23,7 @@
           <el-form-item label="点位编码" prop="tag"><el-input v-model="tagSuffix" placeholder="填写名称后自动生成" /></el-form-item>
           <el-form-item label="Modbus 地址" prop="address">
             <el-input v-model="modbusAddress" placeholder="如：40001 或 40001.4" class="mono-input" />
-            <div class="field-hint">00001 线圈 · 10001 离散输入 · 30001 输入寄存器 · 40001 保持寄存器。Bool 可读整寄存器，添加 .4 则读取第 4 位。</div>
+            <div class="field-hint">00001 线圈 · 10001 离散输入 · 30001 输入寄存器 · 40001 保持寄存器。整寄存器 Bool 仅采集；地址添加 .4 后可读取或控制第 4 位。</div>
           </el-form-item>
           <el-form-item label="站号" prop="modbusSlaveId">
             <el-input-number v-model="form.modbusSlaveId" :min="1" :max="247" :precision="0" :step="1" step-strictly controls-position="right" style="width:100%" />
@@ -33,21 +33,22 @@
           <div class="compact-title">解析参数</div>
           <div class="compact-grid parsing-grid" :class="{ 'parsing-grid--boolean': form.dataType === 1, 'parsing-grid--coil': bitTable }">
             <el-form-item label="数据类型" prop="dataType">
-                <el-select v-model="compactType" :disabled="bitTable" style="width:100%" @change="markPolicyChanged">
+                <el-select v-model="compactType" :disabled="bitTable" style="width:100%">
                 <el-option v-for="o in compactTypes" :key="o.value" :label="o.label" :value="o.value" />
               </el-select>
             </el-form-item>
             <el-form-item v-if="!bitTable" label="字节序"><el-select v-model="form.modbusByteOrder" style="width:100%">
               <el-option v-for="o in compactOrders" :key="o.value" :label="o.label" :value="o.value" />
             </el-select></el-form-item>
-            <el-form-item v-if="isNumericPoint" label="倍率"><el-input-number v-model="scale" :controls="false" style="width:100%" @change="markPolicyChanged" /></el-form-item>
-            <el-form-item v-if="isNumericPoint" label="偏移"><el-input-number v-model="offset" :controls="false" style="width:100%" @change="markPolicyChanged" /></el-form-item>
+            <el-form-item v-if="isNumericPoint" label="倍率"><el-input-number v-model="scale" :controls="false" style="width:100%" /></el-form-item>
+            <el-form-item v-if="isNumericPoint" label="偏移"><el-input-number v-model="offset" :controls="false" style="width:100%" /></el-form-item>
             <el-form-item label="单位"><el-input v-model="form.unit" placeholder="例如 °C" /></el-form-item>
           </div>
         </div>
         <div class="state-controls">
           <el-form-item label="启用"><el-switch v-model="form.isEnabled" /></el-form-item>
-          <el-form-item label="允许控制"><el-switch v-model="form.isControllable" /></el-form-item>
+          <el-form-item label="允许控制"><el-switch v-model="form.isControllable" :disabled="wholeRegisterBool" /></el-form-item>
+          <div v-if="wholeRegisterBool" class="field-hint">整寄存器 Bool 会占用整个字，只允许采集，避免写入时覆盖其他位。</div>
         </div>
 
       </template>
@@ -65,14 +66,9 @@
       <section v-if="form.isControllable" class="control-policy-section">
         <div class="compact-title">控制策略</div>
         <div v-if="isNumericPoint" class="compact-grid control-policy-grid">
-          <el-form-item label="工程值下限"><el-input v-model="form.controlMin" placeholder="例如 0" @input="markPolicyChanged" /></el-form-item>
-          <el-form-item label="工程值上限"><el-input v-model="form.controlMax" placeholder="例如 100" @input="markPolicyChanged" /></el-form-item>
-          <el-form-item label="回读容差"><el-input v-model="form.controlTolerance" placeholder="默认 0" @input="markPolicyChanged" /></el-form-item>
-        </div>
-        <div class="policy-confirm-row">
-          <el-switch v-model="form.controlPolicyConfirmed" />
-          <span>管理员已确认此点位的控制策略</span>
-          <small v-if="!form.controlPolicyConfirmed">未确认前允许采集和查看，控制命令会被拒绝。</small>
+          <el-form-item label="工程值下限"><el-input v-model="form.controlMin" placeholder="例如 0" /></el-form-item>
+          <el-form-item label="工程值上限"><el-input v-model="form.controlMax" placeholder="例如 100" /></el-form-item>
+          <el-form-item label="回读容差"><el-input v-model="form.controlTolerance" placeholder="默认 0" /></el-form-item>
         </div>
       </section>
     </el-form>
@@ -110,8 +106,6 @@ interface DataPointForm {
   unit: string
   isEnabled: boolean
   isControllable: boolean
-  controlPolicyConfirmed: boolean
-  controlPolicyVersion: number
   controlMin: string | null
   controlMax: string | null
   controlTolerance: string | null
@@ -156,8 +150,6 @@ const form = ref<DataPointForm>({
   unit: '',
   isEnabled: true,
   isControllable: false,
-  controlPolicyConfirmed: false,
-  controlPolicyVersion: 0,
   controlMin: null,
   controlMax: null,
   controlTolerance: '0',
@@ -188,7 +180,7 @@ const isModbusDevice = computed(() => props.deviceProtocol === CollectionProtoco
 const isMqttDevice = computed(() => props.deviceProtocol === CollectionProtocol.Mqtt.value)
 const isOpcUaDevice = computed(() => props.deviceProtocol === CollectionProtocol.OpcUa.value)
 const isNumericPoint = computed(() => [2, 3, 4, 5, 6, 7, 8, 9].includes(form.value.dataType ?? -1))
-const markPolicyChanged = () => { form.value.controlPolicyConfirmed = false }
+const wholeRegisterBool = computed(() => isModbusDevice.value && form.value.dataType === 1 && /^4\d{4,5}$/.test(form.value.address.trim()))
 
 const scale = ref(1)
 const offset = ref(0)
@@ -212,6 +204,9 @@ watch([() => form.value.dataType, () => form.value.address], () => {
   if (bitTable.value) form.value.modbusByteOrder = null
   else if (!compactOrders.value.some(option => option.value === form.value.modbusByteOrder)) form.value.modbusByteOrder = 1
   if (!isNumericPoint.value) { scale.value = 1; offset.value = 0 }
+  if (wholeRegisterBool.value) {
+    form.value.isControllable = false
+  }
 })
 const modbusAddress = computed({
   get: () => addressInput.value ?? form.value.address,
@@ -236,8 +231,6 @@ const resetForm = () => {
     unit: '',
     isEnabled: true,
     isControllable: false,
-    controlPolicyConfirmed: false,
-    controlPolicyVersion: 0,
     controlMin: null,
     controlMax: null,
     controlTolerance: '0',
@@ -263,8 +256,6 @@ watch(
         unit: dataPoint.unit || '',
         isEnabled: dataPoint.isEnabled,
         isControllable: dataPoint.isControllable ?? false,
-        controlPolicyConfirmed: dataPoint.controlPolicyConfirmed ?? false,
-        controlPolicyVersion: dataPoint.controlPolicyVersion ?? 0,
         controlMin: dataPoint.controlMin ?? null,
         controlMax: dataPoint.controlMax ?? null,
         controlTolerance: dataPoint.controlTolerance ?? '0',
@@ -356,8 +347,6 @@ const handleClose = () => {
 .state-controls :deep(.el-form-item) { display: flex; align-items: center; gap: 12px; }
 .control-policy-section { border-top: 1px solid var(--border-subtle); padding-top: 14px; margin-top: 4px; }
 .control-policy-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
-.policy-confirm-row { display: flex; align-items: center; gap: 10px; color: var(--text-secondary); font-size: 13px; }
-.policy-confirm-row small { color: var(--warning, #e6a23c); margin-left: auto; }
 .datapoint-form :deep(.el-form-item) { margin-bottom: 16px; }
 .field-hint { margin-top: 6px; color: var(--text-muted); font-size: 11px; line-height: 1.5; }
 :deep(.mono-input .el-input__inner) { font-family: var(--font-mono); }

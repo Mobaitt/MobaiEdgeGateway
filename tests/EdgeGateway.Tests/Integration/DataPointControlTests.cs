@@ -21,6 +21,22 @@ namespace EdgeGateway.Tests;
 public class DataPointControlTests
 {
     [Fact]
+    public async Task NonControllablePointIsRejectedBeforeConnectingOrWriting()
+    {
+        var strategy = new FailedReadBackStrategy { ConfirmWrite = true };
+        await using var context = await GatewayTestContext.CreateAsync(services => services.AddSingleton(strategy));
+        var point = await context.AddPointAsync();
+        point.IsControllable = false;
+        await context.Db.SaveChangesAsync();
+        context.Services.GetRequiredService<CollectionStrategyRegistry>().Register<FailedReadBackStrategy>(CollectionProtocol.Simulator);
+        var control = context.Scope.ServiceProvider.GetRequiredService<DataPointControlService>();
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => control.ControlAsync(point.DeviceId, point.Id, 123));
+        Assert.Equal(0, strategy.ConnectCount);
+        Assert.Equal(0, strategy.WriteAttempts);
+    }
+
+    [Fact]
     public async Task Simulator_ControlledValueIsTypedAndVisibleToOtherConnections()
     {
         await using var context = await GatewayTestContext.CreateAsync();
@@ -93,17 +109,59 @@ public class DataPointControlTests
         context.Services.GetRequiredService<CollectionStrategyRegistry>().Register<FailedReadBackStrategy>(CollectionProtocol.Simulator);
         var control = context.Scope.ServiceProvider.GetRequiredService<DataPointControlService>();
 
-        var first = await control.ControlAsync(point.DeviceId, point.Id, 123, actor: "operator", commandId: "confirmed-command-1");
-        var duplicate = await control.ControlAsync(point.DeviceId, point.Id, 123, actor: "operator", commandId: "confirmed-command-1");
+        var first = await control.ControlWithResultAsync(point.DeviceId, point.Id, 123, actor: "operator", commandId: "confirmed-command-1");
+        context.Db.DataPoints.Remove(point);
+        await context.Db.SaveChangesAsync();
+        var duplicate = await control.ControlWithResultAsync(point.DeviceId, point.Id, 123, actor: "operator", commandId: "confirmed-command-1");
 
-        Assert.Equal((short)123, first);
-        Assert.IsType<System.Text.Json.JsonElement>(duplicate);
+        Assert.Equal((short)123, first.DisplayValue);
+        Assert.True(duplicate.IsReplay);
+        Assert.Equal(System.Text.Json.JsonSerializer.Serialize(first with { IsReplay = false }),
+            System.Text.Json.JsonSerializer.Serialize(duplicate with { IsReplay = false }));
         Assert.Equal(1, strategy.WriteAttempts);
         var audit = await context.Db.ControlCommandAudits.AsNoTracking().SingleAsync();
         Assert.Equal("Confirmed", audit.Status);
         Assert.Equal("operator", audit.Actor);
         Assert.NotNull(audit.TargetFingerprint);
         Assert.Equal("123", audit.TargetValueJson);
+        Assert.Contains("schemaVersion", audit.ResultValueJson);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => context.Scope.ServiceProvider
+            .GetRequiredService<IControlCommandAuditStore>()
+            .UpdateAsync(audit.CommandId, "Rejected", audit.Tag, null, null, null, "LATE", "late result", CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task StructuredControlResultKeepsRawEngineeringAndDisplayValuesSeparate()
+    {
+        var strategy = new FailedReadBackStrategy
+        {
+            ConfirmWrite = true,
+            DisplayReadBackValue = 0.5d,
+            RawReadBackValue = (short)5,
+            ReadBackTimestamp = DateTime.UtcNow.AddMilliseconds(-25)
+        };
+        await using var context = await GatewayTestContext.CreateAsync(services => services.AddSingleton(strategy));
+        var point = await context.AddPointAsync();
+        point.Scale = 0.1;
+        point.ControlMin = "-10";
+        point.ControlMax = "10";
+        await context.Db.SaveChangesAsync();
+        context.Services.GetRequiredService<CollectionStrategyRegistry>().Register<FailedReadBackStrategy>(CollectionProtocol.Simulator);
+        var control = context.Scope.ServiceProvider.GetRequiredService<DataPointControlService>();
+
+        var result = await control.ControlWithResultAsync(point.DeviceId, point.Id, 5, actor: "operator", commandId: "scaled-readback-1");
+
+        Assert.Equal("Confirmed", result.Outcome);
+        Assert.Equal((short)5, result.TargetRawValue);
+        Assert.Equal((short)5, result.ActualRawValue);
+        Assert.Equal("0.5", result.TargetEngineeringValue);
+        Assert.Equal("0.5", result.ActualEngineeringValue);
+        Assert.Equal(0.5d, result.DisplayValue);
+        Assert.Equal("Good", result.Quality);
+        Assert.Equal(strategy.ReadBackTimestamp, result.ReadBackAt!.Value.UtcDateTime);
+        var cached = Assert.Single(context.Collection.GetDeviceRealtimeData(point.DeviceId));
+        Assert.Equal((short)5, cached.RawValue);
+        Assert.Equal(strategy.ReadBackTimestamp, cached.Timestamp);
     }
 
     [Fact]
@@ -166,22 +224,6 @@ public class DataPointControlTests
     }
 
     [Fact]
-    public async Task LegacyControllablePointWithoutConfirmedPolicyIsRejectedBeforeWrite()
-    {
-        var strategy = new FailedReadBackStrategy { ConfirmWrite = true };
-        await using var context = await GatewayTestContext.CreateAsync(services => services.AddSingleton(strategy));
-        var point = await context.AddPointAsync();
-        point.ControlPolicyConfirmed = false;
-        await context.Db.SaveChangesAsync();
-        context.Services.GetRequiredService<CollectionStrategyRegistry>().Register<FailedReadBackStrategy>(CollectionProtocol.Simulator);
-        var control = context.Scope.ServiceProvider.GetRequiredService<DataPointControlService>();
-
-        await Assert.ThrowsAsync<InvalidOperationException>(() => control.ControlAsync(point.DeviceId, point.Id, 123));
-
-        Assert.Equal(0, strategy.ConnectCount);
-        Assert.Equal(0, strategy.WriteAttempts);
-    }
-
     [Fact]
     public void UInt64JsonNumberRemainsExactThroughRawNormalization()
     {
@@ -192,7 +234,6 @@ public class DataPointControlTests
             Scale = 1,
             ControlMin = "0",
             ControlMax = "18446744073709551615",
-            ControlPolicyConfirmed = true,
             IsControllable = true
         };
         using var json = System.Text.Json.JsonDocument.Parse("18446744073709551615");
@@ -320,6 +361,9 @@ public class DataPointControlTests
         public bool Uncertain { get; init; }
         public bool GoodReadBackWithoutRaw { get; init; }
         public object? ReadBackValue { get; init; }
+        public object? DisplayReadBackValue { get; init; }
+        public object? RawReadBackValue { get; init; }
+        public DateTime ReadBackTimestamp { get; init; } = DateTime.UtcNow;
         public Action? OnConnect { get; set; }
         public bool Written { get; private set; }
         public int ConnectCount { get; private set; }
@@ -355,9 +399,10 @@ public class DataPointControlTests
                 var actual = ReadBackValue ?? _writtenValue;
                 await callback(new CollectedData
                 {
-                    Value = actual,
-                    RawValue = GoodReadBackWithoutRaw ? null : actual,
-                    Quality = DataQuality.Good
+                    Value = DisplayReadBackValue ?? actual,
+                    RawValue = GoodReadBackWithoutRaw ? null : RawReadBackValue ?? actual,
+                    Quality = DataQuality.Good,
+                    Timestamp = ReadBackTimestamp
                 });
                 return;
             }

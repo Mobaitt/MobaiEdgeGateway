@@ -39,16 +39,28 @@ public static class DependencyInjection
     public static IServiceCollection AddGatewayInfrastructure(
         this IServiceCollection services,
         string dbPath = "gateway.db",
-        IConfiguration? configuration = null)
+        IConfiguration? configuration = null,
+        string? databaseConnectionString = null)
     {
         var driverPlugins = DriverPluginCatalog.Load(configuration);
-        services.Configure<GatewayOptions>(options => options.Database.ConnectionString = $"Data Source={dbPath}");
+        var configurationConnection = new SqliteConnectionStringBuilder(databaseConnectionString ?? $"Data Source={dbPath}");
+        var configuredTimeout = Math.Clamp(configurationConnection.DefaultTimeout, 1, 120);
+        configurationConnection.DefaultTimeout = configuredTimeout;
+        var normalizedConnectionString = configurationConnection.ToString();
+        services.Configure<GatewayOptions>(options =>
+        {
+            options.Database.ConnectionString = normalizedConnectionString;
+            options.Database.BusyTimeoutSeconds = configuredTimeout;
+        });
         services.TryAddSingleton<ITelemetryContext>(provider =>
             new GatewayOpcUaTelemetryContext(provider.GetRequiredService<Microsoft.Extensions.Logging.ILoggerFactory>()));
         // Factory 同时注册可供请求作用域使用的 DbContext，避免重复注册两套 options。
         services.AddDbContextFactory<GatewayDbContext>((provider, options) =>
         {
-            options.UseSqlite($"Data Source={dbPath}");
+            var timeout = Math.Clamp(
+                provider.GetRequiredService<Microsoft.Extensions.Options.IOptions<GatewayOptions>>().Value.Database.BusyTimeoutSeconds,
+                1, 120);
+            options.UseSqlite(normalizedConnectionString, sqlite => sqlite.CommandTimeout(timeout));
             if (provider.GetRequiredService<Microsoft.Extensions.Options.IOptions<GatewayOptions>>().Value.Database.EnableSensitiveDataLogging)
                 options.EnableSensitiveDataLogging();
         });

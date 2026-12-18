@@ -66,9 +66,7 @@ public class HttpSendStrategy : ISendStrategy
         {
             // 服务端模式：注册端点（复用 Web 服务器端口）
             // 自动添加 /api/http-data 前缀
-            var endpointPath = _endpoint.StartsWith("/api/http-data/", StringComparison.OrdinalIgnoreCase) 
-                ? _endpoint 
-                : $"/api/http-data/{_endpoint.TrimStart('/')}";
+            var endpointPath = HttpServerEndpointPath.Normalize(_endpoint);
             
             _httpListenerService.RegisterEndpoint(endpointPath, _endpointOwner, channel.HttpAllowAnonymous);
             _logger.LogInformation(
@@ -94,9 +92,7 @@ public class HttpSendStrategy : ISendStrategy
         // 如果是服务端模式且路径发生变化，先注销旧路径
         if (_mode == "server" && !string.IsNullOrEmpty(oldEndpoint) && (oldEndpoint != channel.Endpoint || channel.HttpMode != "server"))
         {
-            var oldPath = oldEndpoint.StartsWith("/api/http-data/", StringComparison.OrdinalIgnoreCase)
-                ? oldEndpoint
-                : $"/api/http-data/{oldEndpoint.TrimStart('/')}";
+            var oldPath = HttpServerEndpointPath.Normalize(oldEndpoint);
 
             await _httpListenerService.StopAsync(oldPath, _endpointOwner);
         }
@@ -141,9 +137,7 @@ public class HttpSendStrategy : ISendStrategy
             {
                 // 服务端模式：更新缓存数据
                 // 使用与注册时相同的路径
-                var endpointPath = _endpoint.StartsWith("/api/http-data/", StringComparison.OrdinalIgnoreCase)
-                    ? _endpoint
-                    : $"/api/http-data/{_endpoint.TrimStart('/')}";
+                var endpointPath = HttpServerEndpointPath.Normalize(_endpoint);
 
                 _httpListenerService.UpdateData(endpointPath, _endpointOwner, json);
                 return SendResult.Success(package.DataList.Count());
@@ -202,9 +196,7 @@ public class HttpSendStrategy : ISendStrategy
     {
         if (_mode == "server")
         {
-            var endpointPath = _endpoint.StartsWith("/api/http-data/", StringComparison.OrdinalIgnoreCase)
-                ? _endpoint
-                : $"/api/http-data/{_endpoint.TrimStart('/')}";
+            var endpointPath = HttpServerEndpointPath.Normalize(_endpoint);
             await _httpListenerService.StopAsync(endpointPath, _endpointOwner);
         }
     }

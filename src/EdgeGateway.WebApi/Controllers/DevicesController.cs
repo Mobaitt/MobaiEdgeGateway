@@ -1,6 +1,8 @@
 // 业务说明：本控制器负责设备配置、点位维护、实时数据和控制操作的接口。
 using EdgeGateway.Application.Abstractions.Collection;
+using EdgeGateway.Application.Configuration;
 using EdgeGateway.Application.DataPoints;
+using EdgeGateway.Application.Abstractions.Persistence;
 using EdgeGateway.Application.DataPoints.Templates;
 using EdgeGateway.Application.Devices;
 using EdgeGateway.Application.Devices.Runtime;
@@ -13,9 +15,10 @@ using EdgeGateway.WebApi.Contracts.Devices;
 using EdgeGateway.WebApi.Security;
 using Microsoft.AspNetCore.Authorization;
 using System.Text.Json;
-using System.Security.Claims;
 using System.Text.Json.Nodes;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.Extensions.Options;
+using System.Security.Claims;
 
 namespace EdgeGateway.WebApi.Controllers;
 
@@ -34,7 +37,9 @@ public class DevicesController : ControllerBase
     private readonly DataPointControlService _dataPointControlService;
     private readonly DataPointDiagnosticService _diagnostics;
     private readonly DataPointTemplateService _templateService;
+    private readonly IControlCommandAuditStore _controlCommandAuditStore;
     private readonly ILogger<DevicesController> _logger;
+    private readonly string _gatewayId;
 
     public DevicesController(
         DeviceManagementService deviceService,
@@ -42,14 +47,18 @@ public class DevicesController : ControllerBase
         DataPointControlService dataPointControlService,
         DataPointDiagnosticService diagnostics,
         DataPointTemplateService templateService,
-        ILogger<DevicesController> logger)
+        IControlCommandAuditStore controlCommandAuditStore,
+        ILogger<DevicesController> logger,
+        IOptions<GatewayOptions> gatewayOptions)
     {
         _deviceService = deviceService;
         _collectionService = collectionService;
         _dataPointControlService = dataPointControlService;
         _diagnostics = diagnostics;
         _templateService = templateService;
+        _controlCommandAuditStore = controlCommandAuditStore;
         _logger = logger;
+        _gatewayId = gatewayOptions.Value.Identity.Id;
     }
 
     /// <summary>
@@ -340,18 +349,11 @@ public class DevicesController : ControllerBase
                 RegisterLength = item.RegisterLength,
                 IsEnabled = item.IsEnabled,
                 IsControllable = item.IsControllable,
-                ControlPolicyConfirmed = item.ControlPolicyConfirmed,
-                ControlPolicyVersion = item.ControlPolicyConfirmed ? 1 : 0,
+                ControlPolicyVersion = 0,
                 ControlMin = item.ControlMin,
                 ControlMax = item.ControlMax,
                 ControlTolerance = item.ControlTolerance
             };
-
-            if (point.IsControllable && point.ControlPolicyConfirmed)
-            {
-                try { ControlPolicyValidator.ValidateConfiguration(point); }
-                catch (InvalidOperationException exception) { return BadRequest(ApiResponse.Fail($"第 {row} 个点位：{exception.Message}")); }
-            }
 
             if (device.Protocol == CollectionProtocol.Modbus)
             {
@@ -470,8 +472,7 @@ public class DevicesController : ControllerBase
             RegisterLength = req.RegisterLength,
             IsEnabled = req.IsEnabled,
             IsControllable = req.IsControllable,
-            ControlPolicyConfirmed = req.ControlPolicyConfirmed,
-            ControlPolicyVersion = req.ControlPolicyConfirmed ? 1 : 0,
+            ControlPolicyVersion = 0,
             ControlMin = req.ControlMin,
             ControlMax = req.ControlMax,
             ControlTolerance = req.ControlTolerance
@@ -479,13 +480,6 @@ public class DevicesController : ControllerBase
 
         if (!double.IsFinite(dataPoint.Scale) || !double.IsFinite(dataPoint.Offset))
             return BadRequest(ApiResponse.Fail("Scale and offset must be finite numbers"));
-        if (dataPoint.IsControllable && dataPoint.ControlPolicyConfirmed)
-        {
-            try { ControlPolicyValidator.ValidateConfiguration(dataPoint); }
-            catch (InvalidOperationException exception) { return BadRequest(ApiResponse.Fail(exception.Message)); }
-            if (dataPoint.ControlPolicyVersion <= 0)
-                dataPoint.ControlPolicyVersion = 1;
-        }
         if (device.Protocol == CollectionProtocol.Modbus)
         {
             var error = ModbusPointConfiguration.Normalize(dataPoint);
@@ -521,6 +515,14 @@ public class DevicesController : ControllerBase
         var oldScale = dataPoint.Scale;
         var oldOffset = dataPoint.Offset;
         var oldDataType = dataPoint.DataType;
+        var oldTag = dataPoint.Tag;
+        var oldAddress = dataPoint.Address;
+        var oldUnit = dataPoint.Unit;
+        var oldSlaveId = dataPoint.ModbusSlaveId;
+        var oldByteOrder = dataPoint.ModbusByteOrder;
+        var oldRegisterLength = dataPoint.RegisterLength;
+        var oldEnabled = dataPoint.IsEnabled;
+        var oldControllable = dataPoint.IsControllable;
 
         if (req.Scale.HasValue) dataPoint.Scale = req.Scale.Value;
         if (req.Offset.HasValue) dataPoint.Offset = req.Offset.Value;
@@ -535,9 +537,7 @@ public class DevicesController : ControllerBase
         if (req.RegisterLength.HasValue) dataPoint.RegisterLength = req.RegisterLength.Value;
         if (req.IsEnabled.HasValue) dataPoint.IsEnabled = req.IsEnabled.Value;
         if (req.IsControllable.HasValue) dataPoint.IsControllable = req.IsControllable.Value;
-        var controlPolicyChanged = req.ControlPolicyConfirmed.HasValue &&
-                                   req.ControlPolicyConfirmed.Value != dataPoint.ControlPolicyConfirmed;
-        if (req.ControlPolicyConfirmed.HasValue) dataPoint.ControlPolicyConfirmed = req.ControlPolicyConfirmed.Value;
+        var controlPolicyChanged = false;
         var oldMin = dataPoint.ControlMin;
         var oldMax = dataPoint.ControlMax;
         var oldTolerance = dataPoint.ControlTolerance;
@@ -547,26 +547,25 @@ public class DevicesController : ControllerBase
         controlPolicyChanged |= !string.Equals(oldMin, dataPoint.ControlMin, StringComparison.Ordinal) ||
                                 !string.Equals(oldMax, dataPoint.ControlMax, StringComparison.Ordinal) ||
                                 !string.Equals(oldTolerance, dataPoint.ControlTolerance, StringComparison.Ordinal);
+        controlPolicyChanged |= !string.Equals(oldTag, dataPoint.Tag, StringComparison.Ordinal) ||
+                                !string.Equals(oldAddress, dataPoint.Address, StringComparison.Ordinal) ||
+                                !string.Equals(oldUnit, dataPoint.Unit, StringComparison.Ordinal) ||
+                                oldSlaveId != dataPoint.ModbusSlaveId || oldByteOrder != dataPoint.ModbusByteOrder ||
+                                oldRegisterLength != dataPoint.RegisterLength || oldEnabled != dataPoint.IsEnabled ||
+                                oldControllable != dataPoint.IsControllable;
         if (req.Scale.HasValue && req.Scale.Value != oldScale) controlPolicyChanged = true;
         if (req.Offset.HasValue && req.Offset.Value != oldOffset) controlPolicyChanged = true;
         if (req.DataType.HasValue && req.DataType.Value != oldDataType) controlPolicyChanged = true;
-        if (controlPolicyChanged && req.ControlPolicyConfirmed is not true)
-            dataPoint.ControlPolicyConfirmed = false;
-        if (controlPolicyChanged)
-            dataPoint.ControlPolicyVersion = checked(dataPoint.ControlPolicyVersion + 1);
-
         if (!double.IsFinite(dataPoint.Scale) || !double.IsFinite(dataPoint.Offset))
             return BadRequest(ApiResponse.Fail("Scale and offset must be finite numbers"));
-        if (dataPoint.IsControllable && dataPoint.ControlPolicyConfirmed)
-        {
-            try { ControlPolicyValidator.ValidateConfiguration(dataPoint); }
-            catch (InvalidOperationException exception) { return BadRequest(ApiResponse.Fail(exception.Message)); }
-        }
         if (device.Protocol == CollectionProtocol.Modbus)
         {
             var error = ModbusPointConfiguration.Normalize(dataPoint);
             if (error != null) return BadRequest(ApiResponse.Fail(error));
         }
+
+        if (controlPolicyChanged)
+            dataPoint.ControlPolicyVersion = checked(dataPoint.ControlPolicyVersion + 1);
 
         await _deviceService.UpdateDataPointAsync(dataPoint, HttpContext.RequestAborted, mutationOperation);
 
@@ -610,10 +609,10 @@ public class DevicesController : ControllerBase
         var valueMode = req.ValueMode ?? ControlValueMode.Raw;
         _logger.LogInformation("Point control requested by {Actor}: Tag={Tag}", actor, req.Tag);
 
-        (EdgeGateway.Domain.DataPoints.DataPoint DataPoint, object? Value) result;
+        ControlExecutionResult result;
         try
         {
-            result = await _dataPointControlService.ControlByTagAsync(
+            result = await _dataPointControlService.ControlByTagWithResultAsync(
                 req.Tag, controlValue, HttpContext.RequestAborted, actor, commandId, valueMode, req.ExpiresAt);
         }
         catch (Exception exception)
@@ -623,30 +622,97 @@ public class DevicesController : ControllerBase
         }
 
         _logger.LogInformation("Point control confirmed for {Actor}: DeviceId={DeviceId}, PointId={PointId}, Tag={Tag}",
-            actor, result.DataPoint.DeviceId, result.DataPoint.Id, result.DataPoint.Tag);
+            actor, result.DeviceId, result.DataPointId, result.Tag);
 
+        var responseType = result.DataType ?? DataValueType.String;
         var response = new DataPointRealtimeResponse
         {
-            DataPointId = result.DataPoint.Id,
-            CommandId = commandId,
-            Tag = result.DataPoint.Tag,
-            Value = ToExactResponseValue(result.DataPoint.DataType, result.Value),
-            ExactValue = result.DataPoint.DataType is DataValueType.Int64 or DataValueType.UInt64
-                ? Convert.ToString(result.Value, System.Globalization.CultureInfo.InvariantCulture)
+            DataPointId = result.DataPointId,
+            CommandId = result.CommandId,
+            Tag = result.Tag,
+            Value = ToExactResponseValue(responseType, result.DisplayValue),
+            ExactValue = responseType is DataValueType.Int64 or DataValueType.UInt64
+                ? Convert.ToString(result.DisplayValue, System.Globalization.CultureInfo.InvariantCulture)
                 : null,
-            ValueMode = valueMode.ToString(),
-            TargetRawValue = ToExactResponseValue(result.DataPoint.DataType, ControlValueNormalizer.Normalize(result.DataPoint, controlValue, valueMode)),
-            ActualRawValue = ToExactResponseValue(result.DataPoint.DataType, result.Value),
-            ActualEngineeringValue = ControlPolicyValidator.IsNumeric(result.DataPoint.DataType)
-                ? ControlPolicyValidator.ToEngineeringValue(result.DataPoint, ControlValueNormalizer.Normalize(result.DataPoint, result.Value)).ToString(System.Globalization.CultureInfo.InvariantCulture)
-                : null,
-            Unit = result.DataPoint.Unit,
-            Outcome = "Confirmed",
-            Quality = "Good",
-            Timestamp = DateTime.UtcNow
+            ValueMode = result.ValueMode?.ToString(),
+            RequestedValue = result.RequestedValue,
+            TargetRawValue = result.TargetRawValue,
+            TargetEngineeringValue = result.TargetEngineeringValue,
+            ActualRawValue = result.ActualRawValue,
+            ActualEngineeringValue = result.ActualEngineeringValue,
+            PolicyVersion = result.PolicyVersion,
+            ConnectionVersion = result.ConnectionVersion,
+            RequestFingerprint = result.RequestFingerprint,
+            TargetFingerprint = result.TargetFingerprint,
+            EvidenceStatus = result.EvidenceStatus,
+            IsReplay = result.IsReplay,
+            ReadBackAt = result.ReadBackAt,
+            CompletedAt = result.CompletedAt,
+            Unit = result.Unit,
+            Outcome = result.Outcome,
+            Quality = result.Quality ?? string.Empty,
+            Timestamp = (result.ReadBackAt ?? result.CompletedAt ?? result.CreatedAt).UtcDateTime
         };
 
         return Ok(ApiResponse<DataPointRealtimeResponse>.Ok(response, "Data point control succeeded"));
+    }
+
+    /// <summary>读取当前网关的控制命令审计；不连接驱动、不触碰运行状态。</summary>
+    [HttpGet("datapoints/control-commands/{commandId}")]
+    [ProducesResponseType(typeof(ApiResponse<ControlCommandStatusResponse>), 200)]
+    public async Task<IActionResult> GetControlCommandStatus(string commandId, CancellationToken cancellationToken)
+    {
+        if (commandId.Length is < 1 or > 64 || commandId.Any(character =>
+                !char.IsAsciiLetterOrDigit(character) && character is not ('.' or '_' or ':' or '-')))
+            return BadRequest(ApiResponse.Fail("控制命令编号格式无效。"));
+
+        var actor = User.FindFirstValue(ClaimTypes.NameIdentifier) ?? User.FindFirstValue("sub") ?? User.Identity?.Name;
+        var canReadOwn = User.HasClaim(GatewayPermissions.PermissionClaim, GatewayPermissions.DataPointWrite);
+        var canReadAudit = User.HasClaim(GatewayPermissions.PermissionClaim, GatewayPermissions.ControlAuditRead) ||
+                           User.HasClaim(GatewayPermissions.PermissionClaim, GatewayPermissions.SystemAdmin);
+        if (!canReadOwn && !canReadAudit)
+            return Forbid();
+
+        var audit = await _controlCommandAuditStore.GetForStatusAsync(_gatewayId, commandId, cancellationToken);
+        if (audit is null || (!canReadAudit && !string.Equals(audit.Actor, actor, StringComparison.Ordinal)))
+            return NotFound(ApiResponse.Fail("未找到该控制命令审计记录。"));
+
+        Response.Headers.CacheControl = "no-store";
+        var result = ParseAuditJson(audit.ResultValueJson);
+        var evidenceStatus = result is { ValueKind: JsonValueKind.Object } json &&
+                             json.TryGetProperty("schemaVersion", out _) && json.TryGetProperty("evidenceStatus", out _)
+            ? json.GetProperty("evidenceStatus").GetString() ?? "Complete"
+            : audit.ResultValueJson is null ? "Partial" : "Legacy/Partial";
+        var response = new ControlCommandStatusResponse(
+            audit.CommandId,
+            audit.GatewayId ?? _gatewayId,
+            audit.DeviceId,
+            audit.DataPointId,
+            audit.Tag,
+            audit.Status,
+            new DateTimeOffset(DateTime.SpecifyKind(audit.CreatedAt, DateTimeKind.Utc)),
+            new DateTimeOffset(DateTime.SpecifyKind(audit.UpdatedAt, DateTimeKind.Utc)),
+            ParseAuditJson(audit.TargetValueJson),
+            result,
+            evidenceStatus,
+            audit.FailureCode,
+            audit.FailureMessage);
+        return Ok(ApiResponse<ControlCommandStatusResponse>.Ok(response));
+    }
+
+    private static JsonElement? ParseAuditJson(string? json)
+    {
+        if (string.IsNullOrWhiteSpace(json) || json.Length > 64 * 1024)
+            return null;
+        try
+        {
+            using var document = JsonDocument.Parse(json);
+            return document.RootElement.Clone();
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
     }
 
     private static DeviceListItem MapToListItem(
@@ -824,8 +890,10 @@ public class DevicesController : ControllerBase
         target.RecentProcessingFailures = runtimeStatus.RecentProcessingFailures.ToArray();
     }
 
-    private static DataPointResponse MapDataPointToResponse(DataPoint dp, string deviceName) => new()
+    private static DataPointResponse MapDataPointToResponse(DataPoint dp, string deviceName)
     {
+        return new DataPointResponse
+        {
         Id = dp.Id,
         DeviceId = dp.DeviceId,
         DeviceName = deviceName,
@@ -840,7 +908,6 @@ public class DevicesController : ControllerBase
         Offset = dp.Offset,
         IsEnabled = dp.IsEnabled,
         IsControllable = dp.IsControllable,
-        ControlPolicyConfirmed = dp.ControlPolicyConfirmed,
         ControlPolicyVersion = dp.ControlPolicyVersion,
         ControlMin = dp.ControlMin,
         ControlMax = dp.ControlMax,
@@ -849,7 +916,8 @@ public class DevicesController : ControllerBase
         ModbusSlaveId = dp.ModbusSlaveId,
         ModbusByteOrder = dp.ModbusByteOrder.HasValue ? (byte)dp.ModbusByteOrder.Value : (byte?)null,
         RegisterLength = dp.RegisterLength,
-    };
+        };
+    }
 
     private static object? ConvertJsonValue(JsonElement value)
     {

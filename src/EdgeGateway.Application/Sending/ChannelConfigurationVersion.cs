@@ -62,4 +62,11 @@ public static class ChannelConfigurationVersion
             bytes = [.. bytes, 1];
         return Convert.ToHexString(SHA256.HashData(bytes));
     }
+
+    /// <summary>计算包含启用状态的变更指纹，用于检测通道管理表单是否基于旧配置提交。</summary>
+    public static string ComputeState(Channel channel)
+    {
+        var value = $"{Compute(channel)}|enabled={channel.IsEnabled}";
+        return Convert.ToHexString(SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(value)));
+    }
 }

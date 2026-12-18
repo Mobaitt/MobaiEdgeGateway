@@ -17,6 +17,10 @@ internal sealed class ModbusWriter
         var address = parsedAddress.Offset;
         var typedValue = ControlValueNormalizer.Normalize(dataPoint, value);
 
+        // 整字 Bool 采集按非零判真，但写整字会覆盖共享寄存器的其他位，因此协议调用前一律拒绝。
+        if (dataPoint.DataType == DataValueType.Bool && functionCode == 3 && !parsedAddress.BitIndex.HasValue)
+            throw new InvalidOperationException("整寄存器 Bool 仅支持读取，不能写入整个寄存器。");
+
         if (parsedAddress.BitIndex is { } bitIndex)
         {
             if (functionCode != 3)

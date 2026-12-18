@@ -117,6 +117,43 @@ public sealed class SqliteReliableMessageStoreTests
         Assert.Equal(0, (await store.GetStatisticsAsync()).PendingCount);
     }
 
+    /// <summary>真实临时数据库目录可查询磁盘余量并允许入队，覆盖 Linux 挂载目录识别路径。</summary>
+    [Fact]
+    public async Task DatabaseParentDirectoryWithAvailableSpaceAcceptsReliableMessage()
+    {
+        var path = CreateDatabasePath();
+        var store = new SqliteReliableMessageStore(path, minimumFreeSpaceBytes: 0);
+        await store.InitializeAsync();
+        var generation = await store.ActivateChannelGenerationAsync(4, "real-volume-v1");
+        var message = CreateMessage("real-volume-message", "real-volume-v1", "{\"value\":42}", generation);
+
+        Assert.True(await store.EnqueueAsync(message, 1_000_000, TimeSpan.FromDays(7)));
+        Assert.Equal(1, (await store.GetStatisticsAsync()).PendingCount);
+    }
+
+    /// <summary>卷余量恰好覆盖系统预留和估算写入可接受，少 1 字节则必须拒绝。</summary>
+    [Fact]
+    public async Task DiskReserveBoundaryRequiresEstimatedGrowthPlusConfiguredReserve()
+    {
+        const string payload = "{\"value\":42}";
+        const long reserveBytes = 1234;
+        var growthBytes = System.Text.Encoding.UTF8.GetByteCount(payload) + 4096L;
+
+        var exactPath = CreateDatabasePath();
+        var exactStore = new SqliteReliableMessageStore(exactPath, 5000, 5000, reserveBytes, _ => reserveBytes + growthBytes);
+        await exactStore.InitializeAsync();
+        var exactGeneration = await exactStore.ActivateChannelGenerationAsync(4, "boundary-v1");
+        var exactMessage = CreateMessage("exact-space", "boundary-v1", payload, exactGeneration);
+        Assert.True(await exactStore.EnqueueAsync(exactMessage, 1_000_000, TimeSpan.FromDays(7)));
+
+        var shortPath = CreateDatabasePath();
+        var shortStore = new SqliteReliableMessageStore(shortPath, 5000, 5000, reserveBytes, _ => reserveBytes + growthBytes - 1);
+        await shortStore.InitializeAsync();
+        var shortGeneration = await shortStore.ActivateChannelGenerationAsync(4, "boundary-v1");
+        var shortMessage = CreateMessage("one-byte-short", "boundary-v1", payload, shortGeneration);
+        Assert.False(await shortStore.EnqueueAsync(shortMessage, 1_000_000, TimeSpan.FromDays(7)));
+    }
+
     /// <summary>可靠队列进程内写锁等待超过配置上限时必须拒绝当前操作。</summary>
     [Fact]
     public async Task InProcessWriteLockWaitIsBounded()

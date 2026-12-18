@@ -2,6 +2,7 @@
 using EdgeGateway.Application.Abstractions.Collection;
 using EdgeGateway.Application.Abstractions.Persistence;
 using EdgeGateway.Application.Collection.Models;
+using EdgeGateway.Application.Configuration;
 using EdgeGateway.Application.Exceptions;
 using EdgeGateway.Domain.DataPoints;
 using EdgeGateway.Domain.Devices;
@@ -11,6 +12,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
 
 namespace EdgeGateway.Application.DataPoints;
 
@@ -20,12 +22,14 @@ namespace EdgeGateway.Application.DataPoints;
 /// </summary>
 public class DataPointControlService
 {
+    private static readonly JsonSerializerOptions ControlResultJsonOptions = new(JsonSerializerDefaults.Web);
     private readonly IDataPointRepository _dataPointRepository;
     private readonly IDeviceRepository _deviceRepository;
     private readonly ICollectionStrategyRegistry _strategyRegistry;
     private readonly IDataCollectionRuntime _collectionService;
     private readonly IControlCommandAuditStore _controlCommandAuditStore;
     private readonly ILogger<DataPointControlService> _logger;
+    private readonly string _gatewayId;
 
     public DataPointControlService(
         IDataPointRepository dataPointRepository,
@@ -33,7 +37,8 @@ public class DataPointControlService
         ICollectionStrategyRegistry strategyRegistry,
         IDataCollectionRuntime collectionService,
         IControlCommandAuditStore controlCommandAuditStore,
-        ILogger<DataPointControlService> logger)
+        ILogger<DataPointControlService> logger,
+        IOptions<GatewayOptions> gatewayOptions)
     {
         _dataPointRepository = dataPointRepository;
         _deviceRepository = deviceRepository;
@@ -41,12 +46,26 @@ public class DataPointControlService
         _collectionService = collectionService;
         _controlCommandAuditStore = controlCommandAuditStore;
         _logger = logger;
+        _gatewayId = gatewayOptions.Value.Identity.Id;
     }
 
     /// <summary>
     /// 检查设备和点位控制条件后，将目标值写入设备并返回实际结果。
     /// </summary>
     public async Task<object?> ControlAsync(
+        int deviceId,
+        int dataPointId,
+        object? value,
+        CancellationToken cancellationToken = default,
+        string? actor = null,
+        string? commandId = null,
+        string? requestedTag = null,
+        ControlValueMode valueMode = ControlValueMode.Raw,
+        DateTimeOffset? expiresAt = null) =>
+        (await ControlWithResultAsync(deviceId, dataPointId, value, cancellationToken, actor, commandId, requestedTag, valueMode, expiresAt)).DisplayValue;
+
+    /// <summary>执行一次设备控制并返回与审计一致的类型化原值、工程值和真实回读证据。</summary>
+    public async Task<ControlExecutionResult> ControlWithResultAsync(
         int deviceId,
         int dataPointId,
         object? value,
@@ -63,6 +82,7 @@ public class DataPointControlService
         var (created, audit) = await _controlCommandAuditStore.BeginAsync(new ControlCommandAudit
         {
             CommandId = commandId,
+            GatewayId = _gatewayId,
             DeviceId = deviceId,
             DataPointId = dataPointId,
             Tag = requestedTag ?? $"point:{dataPointId}",
@@ -79,9 +99,10 @@ public class DataPointControlService
             if (!string.Equals(audit.RequestFingerprint, requestFingerprint, StringComparison.Ordinal) &&
                 !string.Equals(audit.RequestFingerprint, legacyFingerprint, StringComparison.Ordinal))
                 throw new GatewayConflictException("CommandId 已用于不同的调用者、点位或控制值。");
-            return ReplayExistingCommand(audit);
+            return ReplayExistingCommandResult(audit);
         }
 
+        ControlExecutionResult? attemptedResult = null;
         try
         {
             // 同一绝对截止时间同时约束许可排队、连接和写入；重复命令在上方直接重放历史结果。
@@ -95,37 +116,49 @@ public class DataPointControlService
             commandDeadline.CancelAfter(deadline - now);
             cancellationToken = commandDeadline.Token;
 
-            var actualValue = await ExecuteControlAsync(
-                deviceId, dataPointId, value, commandId, cancellationToken, actor, requestedTag, valueMode, deadline);
+            var executionResult = await ExecuteControlAsync(
+                deviceId, dataPointId, value, commandId, requestFingerprint, audit.CreatedAt, cancellationToken,
+                actor, requestedTag, valueMode, deadline);
+            attemptedResult = executionResult;
             try
             {
                 await _controlCommandAuditStore.UpdateAsync(
                     commandId, "Confirmed", requestedTag ?? audit.Tag, null, null,
-                    JsonSerializer.Serialize(actualValue), null, null, cancellationToken);
+                    JsonSerializer.Serialize(executionResult, ControlResultJsonOptions), null, null, cancellationToken);
             }
             catch (Exception exception)
             {
                 throw new UnknownControlOutcomeException(
                     "设备回读已匹配，但审计库未能确认命令结果；请先读取设备当前值，再决定是否重新提交。", exception);
             }
-            return actualValue;
+            return executionResult;
         }
         catch (UnknownControlOutcomeException exception)
         {
+            var evidence = attemptedResult is null
+                ? CreatePartialResult(audit, requestFingerprint, valueMode, "Unknown", "CONTROL_OUTCOME_UNKNOWN", exception.Message)
+                : attemptedResult with
+                {
+                    Outcome = "Unknown",
+                    FailureCode = "CONTROL_OUTCOME_UNKNOWN",
+                    FailureMessage = exception.Message
+                };
             _ = await TryUpdateAuditAsync(commandId, "Unknown", requestedTag ?? audit.Tag, null, null,
-                null, "CONTROL_OUTCOME_UNKNOWN", exception.Message);
+                JsonSerializer.Serialize(evidence, ControlResultJsonOptions), "CONTROL_OUTCOME_UNKNOWN", exception.Message);
             throw;
         }
         catch (ControlValueMismatchException exception)
         {
-            var mismatchEvidence = JsonSerializer.Serialize(new
-            {
-                targetRawValue = exception.TargetRawValue,
-                actualRawValue = exception.ActualRawValue,
-                actualEngineeringValue = exception.ActualEngineeringValue,
-                unit = exception.Unit,
-                readBackAt = exception.ReadBackAt
-            });
+            var mismatchEvidence = exception.ExecutionResult is { } result
+                ? JsonSerializer.Serialize(result, ControlResultJsonOptions)
+                : JsonSerializer.Serialize(new
+                {
+                    targetRawValue = exception.TargetRawValue,
+                    actualRawValue = exception.ActualRawValue,
+                    actualEngineeringValue = exception.ActualEngineeringValue,
+                    unit = exception.Unit,
+                    readBackAt = exception.ReadBackAt
+                });
             if (!await TryUpdateAuditAsync(commandId, "Mismatch", requestedTag ?? audit.Tag, null, null,
                     mismatchEvidence, "CONTROL_VALUE_MISMATCH", exception.Message))
                 throw new UnknownControlOutcomeException("设备回读与目标不一致，但审计库未能保存真实回读证据；请先读取设备当前状态再人工核对。", exception);
@@ -133,17 +166,32 @@ public class DataPointControlService
         }
         catch (Exception exception)
         {
+            var evidence = CreatePartialResult(audit, requestFingerprint, valueMode, "Rejected", "CONTROL_REJECTED", exception.Message);
             _ = await TryUpdateAuditAsync(commandId, "Rejected", requestedTag ?? audit.Tag, null, null,
-                null, "CONTROL_REJECTED", exception.Message);
+                JsonSerializer.Serialize(evidence), "CONTROL_REJECTED", exception.Message);
             throw;
         }
     }
 
-    private async Task<object?> ExecuteControlAsync(
+    private static ControlExecutionResult CreatePartialResult(
+        ControlCommandAudit audit,
+        string requestFingerprint,
+        ControlValueMode valueMode,
+        string outcome,
+        string failureCode,
+        string? failureMessage) => new(
+        2, audit.CommandId, audit.DeviceId, audit.DataPointId, audit.Tag, null, valueMode, null, outcome,
+        requestFingerprint, audit.TargetFingerprint, 0, 0, null, null, null, null, null, null, null,
+        new DateTimeOffset(DateTime.SpecifyKind(audit.CreatedAt, DateTimeKind.Utc)), null,
+        DateTimeOffset.UtcNow, failureCode, failureMessage, "Partial");
+
+    private async Task<ControlExecutionResult> ExecuteControlAsync(
         int deviceId,
         int dataPointId,
         object? value,
         string commandId,
+        string requestFingerprint,
+        DateTime auditCreatedAt,
         CancellationToken cancellationToken,
         string actor,
         string? requestedTag,
@@ -166,11 +214,18 @@ public class DataPointControlService
         if (!dataPoint.IsControllable)
             throw new InvalidOperationException("The target data point is not controllable");
 
-        var normalizedValue = ControlValueNormalizer.Normalize(dataPoint, value, valueMode);
-        _ = ControlPolicyValidator.ValidateTarget(dataPoint, normalizedValue);
-
         var device = await _deviceRepository.GetFreshByIdAsync(deviceId, cancellationToken)
             ?? throw new GatewayNotFoundException($"Device ID={deviceId} was not found");
+
+        if (device.Protocol == CollectionProtocol.Modbus)
+        {
+            var formatError = ModbusPointConfiguration.Normalize(dataPoint);
+            if (formatError is not null)
+                throw new InvalidOperationException(formatError);
+        }
+
+        var normalizedValue = ControlValueNormalizer.Normalize(dataPoint, value, valueMode);
+        var targetEngineeringValue = ControlPolicyValidator.ValidateTarget(dataPoint, normalizedValue);
 
         if (!device.IsEnabled)
             throw new InvalidOperationException("The target device is disabled");
@@ -187,6 +242,7 @@ public class DataPointControlService
             null, null, null, cancellationToken);
         var strategy = _strategyRegistry.Resolve(device);
         object? actualValue = null;
+        ControlExecutionResult? confirmedResult = null;
         var writeStarted = false;
         var controlConfirmed = false;
         _logger.LogInformation("控制命令已受理：CommandId={CommandId}, Actor={Actor}, DeviceId={DeviceId}, PointId={PointId}, ConnectionVersion={ConnectionVersion}",
@@ -228,26 +284,47 @@ public class DataPointControlService
 
             actualValue = readBack?.Value;
             var quality = actualValue == null ? DataQuality.Bad : readBack!.Quality;
-            await _collectionService.OverrideDataPointValueAsync(dataPoint, actualValue, device.Code, quality, controlOperation);
+            var cacheSample = readBack ?? new CollectedData { Quality = DataQuality.Bad, Timestamp = DateTime.UtcNow };
+            await _collectionService.OverrideDataPointValueAsync(dataPoint, cacheSample, device.Code, controlOperation);
             if (quality != DataQuality.Good)
                 throw new UnknownControlOutcomeException("Write completed, but read-back quality is not Good; the device value is unconfirmed. Read the current device value before retrying.");
 
             var rawReadBack = readBack!.RawValue;
             if (rawReadBack is null)
                 throw new UnknownControlOutcomeException("Write completed, but the driver did not provide a trustworthy raw read-back; the device value is unconfirmed.");
+            var actualEngineeringValue = ControlPolicyValidator.IsNumeric(dataPoint.DataType)
+                ? ControlPolicyValidator.ToEngineeringValue(dataPoint, ControlValueNormalizer.Normalize(dataPoint, rawReadBack)).ToString(System.Globalization.CultureInfo.InvariantCulture)
+                : null;
+            var readBackAt = new DateTimeOffset(DateTime.SpecifyKind(readBack.Timestamp, DateTimeKind.Utc));
             if (!ControlValueMatches(dataPoint, normalizedValue, rawReadBack))
             {
-                object? engineeringValue = null;
-                if (ControlPolicyValidator.IsNumeric(dataPoint.DataType))
-                    engineeringValue = ControlPolicyValidator.ToEngineeringValue(dataPoint, ControlValueNormalizer.Normalize(dataPoint, rawReadBack));
+                var mismatchResult = new ControlExecutionResult(
+                    2, commandId, device.Id, dataPoint.Id, dataPoint.Tag, dataPoint.DataType, valueMode, dataPoint.Unit,
+                    "Mismatch", requestFingerprint, targetFingerprint, targetSnapshot.ControlPolicyVersion,
+                    targetSnapshot.ConnectionVersion, ToAuditValue(dataPoint.DataType, value),
+                    ToAuditValue(dataPoint.DataType, normalizedValue), targetEngineeringValue?.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                    ToAuditValue(dataPoint.DataType, rawReadBack), actualEngineeringValue,
+                    ToAuditValue(dataPoint.DataType, actualValue), quality.ToString(),
+                    new DateTimeOffset(DateTime.SpecifyKind(auditCreatedAt, DateTimeKind.Utc)), readBackAt,
+                    DateTimeOffset.UtcNow, "CONTROL_VALUE_MISMATCH", "设备可信回读与目标不一致。", "Complete");
                 throw new ControlValueMismatchException(
                     "设备已响应写入，但可信原始回读值与目标不一致；请核对设备当前状态。",
                     ToAuditValue(dataPoint.DataType, normalizedValue),
                     ToAuditValue(dataPoint.DataType, rawReadBack),
-                    engineeringValue,
+                    actualEngineeringValue,
                     dataPoint.Unit,
-                    readBack.Timestamp);
+                    readBack.Timestamp,
+                    mismatchResult);
             }
+            confirmedResult = new ControlExecutionResult(
+                2, commandId, device.Id, dataPoint.Id, dataPoint.Tag, dataPoint.DataType, valueMode, dataPoint.Unit,
+                "Confirmed", requestFingerprint, targetFingerprint, targetSnapshot.ControlPolicyVersion,
+                targetSnapshot.ConnectionVersion, ToAuditValue(dataPoint.DataType, value),
+                ToAuditValue(dataPoint.DataType, normalizedValue), targetEngineeringValue?.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                ToAuditValue(dataPoint.DataType, rawReadBack), actualEngineeringValue,
+                ToAuditValue(dataPoint.DataType, actualValue), quality.ToString(),
+                new DateTimeOffset(DateTime.SpecifyKind(auditCreatedAt, DateTimeKind.Utc)), readBackAt,
+                DateTimeOffset.UtcNow, null, null, "Complete");
             controlConfirmed = true;
         }
         catch (UnknownControlOutcomeException)
@@ -303,7 +380,7 @@ public class DataPointControlService
             dataPoint.Tag,
             device.Connection?.ConfigurationVersion ?? 0);
 
-        return actualValue;
+        return confirmedResult ?? throw new InvalidOperationException("控制命令已确认但缺少结构化回读结果。");
     }
 
     /// <summary>
@@ -318,9 +395,25 @@ public class DataPointControlService
         ControlValueMode valueMode = ControlValueMode.Raw,
         DateTimeOffset? expiresAt = null)
     {
+        var result = await ControlByTagWithResultAsync(tag, value, cancellationToken, actor, commandId, valueMode, expiresAt);
+        // 此元组接口只为历史应用内部调用保留；Web API 使用上方快照结果，不读取当前配置来重算历史响应。
+        var point = await _dataPointRepository.GetFreshByIdAsync(result.DataPointId, cancellationToken)
+            ?? new DataPoint { Id = result.DataPointId, DeviceId = result.DeviceId, Tag = result.Tag };
+        return (point, result.DisplayValue);
+    }
+
+    /// <summary>按 Tag 控制并返回结构化结果；相同命令重放直接来自审计快照。</summary>
+    public async Task<ControlExecutionResult> ControlByTagWithResultAsync(
+        string tag,
+        object? value,
+        CancellationToken cancellationToken = default,
+        string? actor = null,
+        string? commandId = null,
+        ControlValueMode valueMode = ControlValueMode.Raw,
+        DateTimeOffset? expiresAt = null)
+    {
         commandId = NormalizeCommandId(commandId);
         actor = NormalizeActor(actor);
-
         var existingAudit = await _controlCommandAuditStore.GetByIdAsync(commandId, cancellationToken);
         if (existingAudit is not null)
         {
@@ -332,29 +425,72 @@ public class DataPointControlService
             if (!string.Equals(existingAudit.RequestFingerprint, fingerprint, StringComparison.Ordinal) &&
                 !string.Equals(existingAudit.RequestFingerprint, legacyFingerprint, StringComparison.Ordinal))
                 throw new GatewayConflictException("CommandId 已用于不同的调用者、点位或控制值。");
-            var replayPoint = await _dataPointRepository.GetFreshByIdAsync(existingAudit.DataPointId, cancellationToken)
-                ?? new DataPoint { Id = existingAudit.DataPointId, DeviceId = existingAudit.DeviceId, Tag = existingAudit.Tag };
-            return (replayPoint, ReplayExistingCommand(existingAudit));
+            return ReplayExistingCommandResult(existingAudit);
         }
 
         var dataPoint = await _dataPointRepository.GetFreshByTagAsync(tag, cancellationToken)
             ?? throw new GatewayNotFoundException($"Data point Tag='{tag}' was not found");
-
-        var actualValue = await ControlAsync(
+        return await ControlWithResultAsync(
             dataPoint.DeviceId, dataPoint.Id, value, cancellationToken, actor, commandId, tag, valueMode, expiresAt);
-        return (dataPoint, actualValue);
     }
 
-    /// <summary>以稳定键避免浏览器或网络重试再次下发同一条物理控制命令。</summary>
-    private static object? ReplayExistingCommand(ControlCommandAudit audit) => audit.Status switch
+    /// <summary>按状态重放完整历史证据；旧标量只能作为明确标记的部分显示值返回。</summary>
+    private static ControlExecutionResult ReplayExistingCommandResult(ControlCommandAudit audit) => audit.Status switch
     {
-        "Confirmed" when audit.ResultValueJson is not null => JsonSerializer.Deserialize<object>(audit.ResultValueJson),
+        "Confirmed" => ReplayConfirmed(audit),
         "Mismatch" => throw ReplayMismatch(audit),
         "Rejected" => throw new InvalidOperationException(audit.FailureMessage ?? "同一命令此前已被拒绝。"),
         "Unknown" or "Writing" => throw new UnknownControlOutcomeException(
             audit.FailureMessage ?? "同一命令已登记但结果未确认；请读取设备当前值，禁止自动重发。"),
         _ => throw new InvalidOperationException("控制命令审计状态无效，已拒绝重复下发。")
     };
+
+    private static ControlExecutionResult ReplayConfirmed(ControlCommandAudit audit)
+    {
+        if (!string.IsNullOrWhiteSpace(audit.ResultValueJson))
+        {
+            try
+            {
+                using var document = JsonDocument.Parse(audit.ResultValueJson);
+                if (document.RootElement.ValueKind == JsonValueKind.Object &&
+                    document.RootElement.TryGetProperty("schemaVersion", out _))
+                {
+                    var stored = JsonSerializer.Deserialize<ControlExecutionResult>(audit.ResultValueJson, ControlResultJsonOptions);
+                    if (stored is not null)
+                        return stored with { IsReplay = true };
+                }
+
+                // 历史标量使用的是当时的显示值；不能据此推断原始寄存器值、单位或工程转换。
+                var legacyDisplay = JsonSerializer.Deserialize<JsonElement>(audit.ResultValueJson);
+                return new ControlExecutionResult(
+                    1, audit.CommandId, audit.DeviceId, audit.DataPointId, audit.Tag, null, null, null,
+                    "Confirmed", audit.RequestFingerprint, audit.TargetFingerprint, 0, 0, null,
+                    ParseOptionalJson(audit.TargetValueJson), null, null, null, legacyDisplay, null,
+                    new DateTimeOffset(DateTime.SpecifyKind(audit.CreatedAt, DateTimeKind.Utc)), null,
+                    new DateTimeOffset(DateTime.SpecifyKind(audit.UpdatedAt, DateTimeKind.Utc)), null, null,
+                    "Legacy", true);
+            }
+            catch (JsonException)
+            {
+                // 损坏历史证据不访问当前设备或点位；以缺失证据响应，避免猜测值语义。
+            }
+        }
+
+        return new ControlExecutionResult(
+            1, audit.CommandId, audit.DeviceId, audit.DataPointId, audit.Tag, null, null, null,
+            "Confirmed", audit.RequestFingerprint, audit.TargetFingerprint, 0, 0, null,
+            ParseOptionalJson(audit.TargetValueJson), null, null, null, null, null,
+            new DateTimeOffset(DateTime.SpecifyKind(audit.CreatedAt, DateTimeKind.Utc)), null,
+            new DateTimeOffset(DateTime.SpecifyKind(audit.UpdatedAt, DateTimeKind.Utc)), null, null,
+            "Partial", true);
+    }
+
+    private static object? ParseOptionalJson(string? json)
+    {
+        if (string.IsNullOrWhiteSpace(json)) return null;
+        try { return JsonSerializer.Deserialize<JsonElement>(json); }
+        catch (JsonException) { return null; }
+    }
 
     private static ControlValueMismatchException ReplayMismatch(ControlCommandAudit audit)
     {
@@ -470,13 +606,14 @@ public class DataPointControlService
             currentDevice.ModbusBaudRate != original.BaudRate || currentDevice.ModbusDataBits != original.DataBits ||
             currentDevice.ModbusParity != original.Parity || currentDevice.ModbusStopBits != original.StopBits ||
             GetConnectionVersion(currentDevice) != original.ConnectionVersion ||
-            !string.Equals(ComputeConnectionFingerprint(currentDevice), original.ConnectionFingerprint, StringComparison.Ordinal) ||
+            !string.Equals(ControlConnectionFingerprint.Compute(currentDevice), original.ConnectionFingerprint, StringComparison.Ordinal) ||
             !string.Equals(currentPoint.Tag, original.PointTag, StringComparison.Ordinal) ||
             !string.Equals(currentPoint.Address, original.PointAddress, StringComparison.Ordinal) ||
             currentPoint.DataType != original.DataType || currentPoint.RegisterLength != original.RegisterLength ||
             currentPoint.ModbusSlaveId != original.SlaveId || currentPoint.ModbusByteOrder != original.ByteOrder ||
             currentPoint.Scale != original.Scale || currentPoint.Offset != original.Offset ||
-            currentPoint.ControlPolicyConfirmed != original.ControlPolicyConfirmed ||
+            !string.Equals(currentPoint.Unit, original.Unit, StringComparison.Ordinal) ||
+            currentPoint.IsEnabled != original.PointEnabled || currentPoint.IsControllable != original.PointControllable ||
             currentPoint.ControlPolicyVersion != original.ControlPolicyVersion ||
             !string.Equals(currentPoint.ControlMin, original.ControlMin, StringComparison.Ordinal) ||
             !string.Equals(currentPoint.ControlMax, original.ControlMax, StringComparison.Ordinal) ||
@@ -504,38 +641,6 @@ public class DataPointControlService
             ? Convert.ToString(value, System.Globalization.CultureInfo.InvariantCulture)
             : value;
 
-    /// <summary>对连接和驱动配置计算不可逆指纹，凭证只进入哈希计算且不写入日志。</summary>
-    private static string ComputeConnectionFingerprint(Device device)
-    {
-        var connection = device.Connection;
-        var configuration = JsonSerializer.Serialize(new
-        {
-            device.DriverId,
-            device.Protocol,
-            device.Address,
-            device.Port,
-            device.ModbusMode,
-            device.ModbusBaudRate,
-            device.ModbusDataBits,
-            device.ModbusParity,
-            device.ModbusStopBits,
-            ConnectionId = connection?.Id,
-            ConnectionDriverId = connection?.DriverId,
-            ConnectionProtocol = connection?.Protocol,
-            ConnectionAddress = connection?.Address,
-            ConnectionPort = connection?.Port,
-            ConnectionTimeoutMs = connection?.TimeoutMs,
-            ConnectionConfigurationVersion = connection?.ConfigurationVersion,
-            ConnectionConfigurationJson = connection?.ConfigurationJson,
-            ConnectionModbusMode = connection?.ModbusMode,
-            ConnectionModbusBaudRate = connection?.ModbusBaudRate,
-            ConnectionModbusDataBits = connection?.ModbusDataBits,
-            ConnectionModbusParity = connection?.ModbusParity,
-            ConnectionModbusStopBits = connection?.ModbusStopBits
-        });
-        return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(configuration)));
-    }
-
     /// <summary>控制开始时复制设备与点位映射，供进入物理通信前检测配置重载。</summary>
     private sealed record ControlTargetSnapshot(
         int DeviceId,
@@ -554,23 +659,25 @@ public class DataPointControlService
         int ConnectionVersion,
         string PointTag,
         string PointAddress,
+        string? Unit,
         DataValueType DataType,
         byte RegisterLength,
         byte? SlaveId,
         ModbusByteOrder? ByteOrder,
         double Scale,
         double Offset,
+        bool PointEnabled,
+        bool PointControllable,
         string? ControlMin,
         string? ControlMax,
         string? ControlTolerance,
-        bool ControlPolicyConfirmed,
         int ControlPolicyVersion)
     {
         public static ControlTargetSnapshot From(Device device, DataPoint point) => new(
-            device.Id, point.Id, device.Protocol, device.ConnectionId, device.DriverId, ComputeConnectionFingerprint(device), device.Address, device.Port,
+            device.Id, point.Id, device.Protocol, device.ConnectionId, device.DriverId, ControlConnectionFingerprint.Compute(device), device.Address, device.Port,
             device.ModbusMode, device.ModbusBaudRate, device.ModbusDataBits, device.ModbusParity,
-            device.ModbusStopBits, GetConnectionVersion(device), point.Tag, point.Address,
+            device.ModbusStopBits, GetConnectionVersion(device), point.Tag, point.Address, point.Unit,
             point.DataType, point.RegisterLength, point.ModbusSlaveId, point.ModbusByteOrder, point.Scale, point.Offset,
-            point.ControlMin, point.ControlMax, point.ControlTolerance, point.ControlPolicyConfirmed, point.ControlPolicyVersion);
+            point.IsEnabled, point.IsControllable, point.ControlMin, point.ControlMax, point.ControlTolerance, point.ControlPolicyVersion);
     }
 }

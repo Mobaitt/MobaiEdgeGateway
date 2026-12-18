@@ -33,7 +33,7 @@ public static class ControlValueNormalizer
         {
             if (!ControlPolicyValidator.IsNumeric(point.DataType))
                 throw new InvalidOperationException("Bool、String、Hex 和 Binary 点位只接受 Raw 原始值模式。");
-            return NormalizeEngineeringValue(point, value);
+            return ControlNumericConverter.NormalizeEngineeringValue(point, NumericText(value));
         }
 
         try
@@ -41,14 +41,14 @@ public static class ControlValueNormalizer
             return point.DataType switch
             {
                 DataValueType.Bool => NormalizeBoolean(value),
-                DataValueType.Int16 => checked((short)ToIntegralDecimal(value)),
-                DataValueType.UInt16 => checked((ushort)ToIntegralDecimal(value)),
-                DataValueType.Int32 => checked((int)ToIntegralDecimal(value)),
-                DataValueType.UInt32 => checked((uint)ToIntegralDecimal(value)),
-                DataValueType.Int64 => checked((long)ToIntegralDecimal(value)),
-                DataValueType.UInt64 => checked((ulong)ToIntegralDecimal(value)),
-                DataValueType.Float32 => NormalizeFloat32(value),
-                DataValueType.Float64 => NormalizeFloat64(value),
+                DataValueType.Int16 => (object)checked((short)ControlNumericConverter.ParseInteger(NumericText(value))),
+                DataValueType.UInt16 => (object)checked((ushort)ControlNumericConverter.ParseInteger(NumericText(value))),
+                DataValueType.Int32 => (object)checked((int)ControlNumericConverter.ParseInteger(NumericText(value))),
+                DataValueType.UInt32 => (object)checked((uint)ControlNumericConverter.ParseInteger(NumericText(value))),
+                DataValueType.Int64 => (object)checked((long)ControlNumericConverter.ParseInteger(NumericText(value))),
+                DataValueType.UInt64 => (object)checked((ulong)ControlNumericConverter.ParseInteger(NumericText(value))),
+                DataValueType.Float32 => (object)NormalizeFloat32(value),
+                DataValueType.Float64 => (object)NormalizeFloat64(value),
                 DataValueType.String => NormalizeString(point, value),
                 DataValueType.Hex => ParseHex(value),
                 DataValueType.Binary => ParseBinary(value),
@@ -65,49 +65,6 @@ public static class ControlValueNormalizer
         }
     }
 
-    /// <summary>按精确十进制倍率和偏移将工程目标反算为协议原始值。</summary>
-    private static object NormalizeEngineeringValue(DataPoint point, object value)
-    {
-        var scale = ToFiniteDecimal(point.Scale, "倍率");
-        var offset = ToFiniteDecimal(point.Offset, "偏移");
-        if (scale == decimal.Zero)
-            throw new InvalidOperationException("工程值控制要求倍率不能为零。");
-        decimal engineeringValue;
-        try
-        {
-            engineeringValue = Convert.ToDecimal(value, CultureInfo.InvariantCulture);
-            var raw = checked((engineeringValue - offset) / scale);
-            return point.DataType switch
-            {
-                DataValueType.Int16 => checked((short)ToIntegralDecimal(raw)),
-                DataValueType.UInt16 => checked((ushort)ToIntegralDecimal(raw)),
-                DataValueType.Int32 => checked((int)ToIntegralDecimal(raw)),
-                DataValueType.UInt32 => checked((uint)ToIntegralDecimal(raw)),
-                DataValueType.Int64 => checked((long)ToIntegralDecimal(raw)),
-                DataValueType.UInt64 => checked((ulong)ToIntegralDecimal(raw)),
-                DataValueType.Float32 => NormalizeFloat32(raw),
-                DataValueType.Float64 => NormalizeFloat64(raw),
-                _ => throw new InvalidOperationException($"不支持数据类型 {point.DataType} 的工程值控制。")
-            };
-        }
-        catch (OverflowException exception)
-        {
-            throw new InvalidOperationException("工程控制值不能被点位类型精确表示。", exception);
-        }
-        catch (FormatException exception)
-        {
-            throw new InvalidOperationException("工程控制值必须是有效数值。", exception);
-        }
-    }
-
-    private static decimal ToFiniteDecimal(double value, string name)
-    {
-        if (!double.IsFinite(value) || !decimal.TryParse(value.ToString("R", CultureInfo.InvariantCulture),
-                NumberStyles.Float, CultureInfo.InvariantCulture, out var result))
-            throw new InvalidOperationException($"点位{name}超出支持的精确十进制范围。");
-        return result;
-    }
-
     private static object UnwrapJsonValue(object value) => value is JsonElement element
         ? element.ValueKind switch
         {
@@ -119,13 +76,12 @@ public static class ControlValueNormalizer
         }
         : value;
 
-    private static decimal ToIntegralDecimal(object value)
+    private static string NumericText(object value) => value switch
     {
-        var number = Convert.ToDecimal(value, CultureInfo.InvariantCulture);
-        if (decimal.Truncate(number) != number)
-            throw new InvalidOperationException("整数点位不接受带小数的控制值。");
-        return number;
-    }
+        string text => text,
+        IFormattable formattable => formattable.ToString(null, CultureInfo.InvariantCulture) ?? string.Empty,
+        _ => throw new InvalidOperationException("控制值必须是十进制数值文本。")
+    };
 
     private static bool NormalizeBoolean(object value) => value switch
     {
@@ -138,14 +94,12 @@ public static class ControlValueNormalizer
 
     private static float NormalizeFloat32(object value)
     {
-        var result = Convert.ToSingle(value, CultureInfo.InvariantCulture);
-        return float.IsFinite(result) ? result : throw new InvalidOperationException("Float32 控制值必须是有限数值。");
+        return ControlNumericConverter.QuantizeFloat32(NumericText(value));
     }
 
     private static double NormalizeFloat64(object value)
     {
-        var result = Convert.ToDouble(value, CultureInfo.InvariantCulture);
-        return double.IsFinite(result) ? result : throw new InvalidOperationException("Float64 控制值必须是有限数值。");
+        return ControlNumericConverter.QuantizeFloat64(NumericText(value));
     }
 
     private static string NormalizeString(DataPoint point, object value)

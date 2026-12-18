@@ -93,8 +93,6 @@ public class CreateDataPointRequest
     public bool IsEnabled { get; set; } = true;
     public bool IsControllable { get; set; }
 
-    /// <summary>管理员明确确认的控制业务范围策略。</summary>
-    public bool ControlPolicyConfirmed { get; set; }
     [MaxLength(64)] public string? ControlMin { get; set; }
     [MaxLength(64)] public string? ControlMax { get; set; }
     [MaxLength(64)] public string? ControlTolerance { get; set; }
@@ -144,8 +142,6 @@ public class UpdateDataPointRequest
     public bool? IsEnabled { get; set; }
     public bool? IsControllable { get; set; }
 
-    /// <summary>更新控制范围时可显式置空；策略确认状态与范围共同提交。</summary>
-    public bool? ControlPolicyConfirmed { get; set; }
     /// <summary>Setter 记录字段是否提交，使显式 null 与字段缺失保持不同更新语义。</summary>
     [JsonIgnore] public bool HasControlMin { get; private set; }
     [JsonIgnore] public bool HasControlMax { get; private set; }

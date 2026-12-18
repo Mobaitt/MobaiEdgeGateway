@@ -59,13 +59,22 @@ public class ChannelsController : ControllerBase
                 Message = capability.ErrorMessage ?? "发送通道配置不受支持。"
             });
 
+        var endpoint = req.Endpoint;
+        if (req.Protocol == SendProtocol.Http && string.Equals(req.HttpMode, "server", StringComparison.OrdinalIgnoreCase))
+        {
+            try { endpoint = HttpServerEndpointPath.Normalize(req.Endpoint); }
+            catch (FormatException exception) { return BadRequest(ApiResponse.Fail(exception.Message)); }
+            if (await HasHttpServerPathConflictAsync(endpoint, null))
+                return Conflict(ApiResponse.Fail("HTTP 服务端路径已被其他通道占用。"));
+        }
+
         var channel = new Channel
         {
             Name        = req.Name,
             Code        = req.Code,
             Description = req.Description,
             Protocol    = req.Protocol,
-            Endpoint    = req.Endpoint,
+            Endpoint    = endpoint,
             // MQTT 配置
             MqttTopic = req.MqttTopic,
             MqttClientId = req.MqttClientId,
@@ -111,9 +120,11 @@ public class ChannelsController : ControllerBase
     [ProducesResponseType(typeof(ApiResponse), 404)]
     public async Task<IActionResult> BindDataPoints(int channelId, [FromBody] BindDataPointsRequest req)
     {
-        await _deviceService.BindDataPointsToChannelAsync(channelId, req.DataPointIds);
+        var mutation = await _deviceService.BindDataPointsToChannelAsync(channelId, req.DataPointIds);
         await _sendService.RefreshChannelsCacheForceAsync();
         _logger.LogInformation("通道 ID={ChannelId} 绑定 {Count} 个数据点", channelId, req.DataPointIds.Count);
+        if (mutation is { Applied: false })
+            return Accepted(ApiResponse<ChannelMutationResult>.Ok(mutation, "映射已保存，运行时应用待恢复。"));
         return Ok(ApiResponse.Ok($"成功绑定 {req.DataPointIds.Count} 个数据点"));
     }
 
@@ -168,8 +179,10 @@ public class ChannelsController : ControllerBase
     [ProducesResponseType(typeof(ApiResponse), 200)]
     public async Task<IActionResult> DeleteMapping(int mappingId)
     {
-        await _deviceService.DeleteMappingAsync(mappingId);
+        var mutation = await _deviceService.DeleteMappingAsync(mappingId);
         await _sendService.RefreshChannelsCacheForceAsync();
+        if (mutation is { Applied: false })
+            return Accepted(ApiResponse<ChannelMutationResult>.Ok(mutation, "映射已删除，运行时应用待恢复。"));
         return Ok(ApiResponse.Ok("映射关系删除成功"));
     }
 
@@ -194,11 +207,23 @@ public class ChannelsController : ControllerBase
         if (target == null)
             return NotFound(ApiResponse.Fail($"通道 ID={channelId} 不存在"));
 
+        // 保存读取时的完整状态；应用服务在持有通道互斥锁后再次核对，拒绝旧表单覆盖并发更新。
+        var expectedFingerprint = ChannelConfigurationVersion.ComputeState(target);
+
+        var endpoint = req.Endpoint;
+        if (req.Protocol == SendProtocol.Http && string.Equals(req.HttpMode, "server", StringComparison.OrdinalIgnoreCase))
+        {
+            try { endpoint = HttpServerEndpointPath.Normalize(req.Endpoint); }
+            catch (FormatException exception) { return BadRequest(ApiResponse.Fail(exception.Message)); }
+            if (await HasHttpServerPathConflictAsync(endpoint, channelId))
+                return Conflict(ApiResponse.Fail("HTTP 服务端路径已被其他通道占用。"));
+        }
+
         target.Name = req.Name;
         target.Code = req.Code;
         target.Description = req.Description;
         target.Protocol = req.Protocol;
-        target.Endpoint = req.Endpoint;
+        target.Endpoint = endpoint;
         // MQTT 配置
         target.MqttTopic = req.MqttTopic;
         target.MqttClientId = req.MqttClientId;
@@ -228,9 +253,12 @@ public class ChannelsController : ControllerBase
         target.EnableOfflineStorage = req.EnableOfflineStorage;
         target.MaxRetries = req.MaxRetries;
 
-        await _deviceService.UpdateChannelAsync(target);
+        var mutation = await _deviceService.UpdateChannelAsync(target, expectedFingerprint);
         await _sendService.RefreshChannelsCacheForceAsync();
         _logger.LogInformation("通道已更新：{Name} (ID={Id})", target.Name, channelId);
+
+        if (!mutation.Applied)
+            return Accepted(ApiResponse<ChannelMutationResult>.Ok(mutation, "通道配置已保存，运行时应用待恢复。"));
 
         return Ok(ApiResponse<ChannelResponse>.Ok(MapToResponse(target), "通道已更新"));
     }
@@ -247,8 +275,11 @@ public class ChannelsController : ControllerBase
         if (target == null)
             return NotFound(ApiResponse.Fail($"通道 ID={channelId} 不存在"));
 
-        await _deviceService.DeleteChannelAsync(channelId);
+        var mutation = await _deviceService.DeleteChannelAsync(channelId);
         _logger.LogInformation("通道已删除：{Name} (ID={Id})", target.Name, channelId);
+
+        if (!mutation.Applied)
+            return Accepted(ApiResponse<ChannelMutationResult>.Ok(mutation, "通道已删除，队列清理待恢复。"));
 
         return Ok(ApiResponse.Ok("通道已删除"));
     }
@@ -268,19 +299,53 @@ public class ChannelsController : ControllerBase
         if (target.IsEnabled)
         {
             // 当前是启用状态，执行停用操作
-            await _deviceService.DisableChannelAsync(channelId);
+            var mutation = await _deviceService.DisableChannelAsync(channelId);
             await _sendService.RefreshChannelsCacheForceAsync();
             _logger.LogInformation("通道已停用：{Name} (ID={Id})", target.Name, channelId);
+            if (!mutation.Applied)
+                return Accepted(ApiResponse<ChannelMutationResult>.Ok(mutation, "停用配置已保存，运行时应用待恢复。"));
             return Ok(ApiResponse.Ok("通道已停用，发送服务已断开"));
         }
         else
         {
             // 当前是停用状态，执行启用操作
-            await _deviceService.EnableChannelAsync(channelId);
+            if (target.Protocol == SendProtocol.Http && string.Equals(target.HttpMode, "server", StringComparison.OrdinalIgnoreCase))
+            {
+                string endpoint;
+                try { endpoint = HttpServerEndpointPath.Normalize(target.Endpoint); }
+                catch (FormatException exception) { return Conflict(ApiResponse.Fail(exception.Message)); }
+                if (await HasHttpServerPathConflictAsync(endpoint, channelId))
+                    return Conflict(ApiResponse.Fail("HTTP 服务端路径已被其他通道占用，无法启用。"));
+            }
+            var mutation = await _deviceService.EnableChannelAsync(channelId);
             await _sendService.RefreshChannelsCacheForceAsync();
             _logger.LogInformation("通道已启用：{Name} (ID={Id})", target.Name, channelId);
+            if (!mutation.Applied)
+                return Accepted(ApiResponse<ChannelMutationResult>.Ok(mutation, "启用配置已保存，运行时应用待恢复。"));
             return Ok(ApiResponse.Ok("通道已启用，发送服务已启动"));
         }
+    }
+
+    private async Task<bool> HasHttpServerPathConflictAsync(string normalizedEndpoint, int? excludedChannelId)
+    {
+        var channels = await _deviceService.GetAllChannelsAsync();
+        foreach (var channel in channels)
+        {
+            if (channel.Id == excludedChannelId || channel.Protocol != SendProtocol.Http ||
+                !string.Equals(channel.HttpMode, "server", StringComparison.OrdinalIgnoreCase))
+                continue;
+            try
+            {
+                if (string.Equals(HttpServerEndpointPath.Normalize(channel.Endpoint), normalizedEndpoint,
+                        StringComparison.OrdinalIgnoreCase))
+                    return true;
+            }
+            catch (FormatException)
+            {
+                // 历史非法路径不能占用规范化后的新路径；其运行注册仍会失败并报告诊断状态。
+            }
+        }
+        return false;
     }
 
     // ==================== 映射方法 ====================

@@ -23,7 +23,6 @@ export interface DataPointImportItem {
   registerLength: number
   isEnabled: boolean
   isControllable: boolean
-  controlPolicyConfirmed: boolean
   controlMin: string | null
   controlMax: string | null
   controlTolerance: string | null
@@ -31,7 +30,7 @@ export interface DataPointImportItem {
 
 const headers = [
   '名称', 'Tag后缀', '描述', '地址', '数据类型', '单位', '从站地址', '字节序',
-  '寄存器长度', '倍率', '偏移', '启用', '允许控制', '控制策略已确认', '工程下限', '工程上限', '回读容差'
+  '寄存器长度', '倍率', '偏移', '启用', '允许控制', '工程下限', '工程上限', '回读容差'
 ]
 
 const aliases: Record<string, string[]> = {
@@ -48,7 +47,6 @@ const aliases: Record<string, string[]> = {
   offset: ['偏移', 'offset'],
   isEnabled: ['启用', 'isenabled'],
   isControllable: ['允许控制', '可控制', 'iscontrollable'],
-  controlPolicyConfirmed: ['控制策略已确认', '策略已确认', 'controlpolicyconfirmed'],
   controlMin: ['工程下限', '控制下限', 'controlmin'],
   controlMax: ['工程上限', '控制上限', 'controlmax'],
   controlTolerance: ['回读容差', '控制容差', 'controltolerance']
@@ -137,7 +135,6 @@ export function exportDataPointsCsv(
       point.offset ?? 0,
       point.isEnabled ? '是' : '否',
       point.isControllable ? '是' : '否',
-      point.controlPolicyConfirmed ? '是' : '否',
       point.controlMin ?? '',
       point.controlMax ?? '',
       point.controlTolerance ?? ''
@@ -251,10 +248,8 @@ export function parseDataPointsCsv(
 
     const isEnabled = parseBoolean(cell(row, 'isEnabled'), true)
     const isControllable = parseBoolean(cell(row, 'isControllable'), false)
-    const controlPolicyConfirmed = parseBoolean(cell(row, 'controlPolicyConfirmed'), false)
     if (isEnabled === null) rowErrors.push('启用字段请填写 是/否')
     if (isControllable === null) rowErrors.push('允许控制字段请填写 是/否')
-    if (controlPolicyConfirmed === null) rowErrors.push('控制策略确认字段请填写 是/否')
     const controlMin = cell(row, 'controlMin') || null
     const controlMax = cell(row, 'controlMax') || null
     const controlTolerance = cell(row, 'controlTolerance') || null
@@ -279,7 +274,6 @@ export function parseDataPointsCsv(
       registerLength,
       isEnabled: isEnabled!,
       isControllable: isControllable!,
-      controlPolicyConfirmed: controlPolicyConfirmed!,
       controlMin,
       controlMax,
       controlTolerance

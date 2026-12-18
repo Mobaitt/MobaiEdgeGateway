@@ -132,6 +132,7 @@ public class ModbusAddressTests
         dataStore.CoilInputs.WritePoints(0, [true]);
         dataStore.InputRegisters.WritePoints(0, [5678]);
         dataStore.HoldingRegisters.WritePoints(0, [1234]);
+        dataStore.HoldingRegisters.WritePoints(3, [0x8000]);
         var slaveNetwork = factory.CreateSlaveNetwork(listener);
         slaveNetwork.AddSlave(factory.CreateSlave(1, dataStore));
         var listening = Task.Run(() => slaveNetwork.ListenAsync());
@@ -144,7 +145,8 @@ public class ModbusAddressTests
             new DataPoint { Id = 4, Address = "40001", DataType = DataValueType.Int16 },
             new DataPoint { Id = 5, Address = "40001.4", DataType = DataValueType.Bool },
             new DataPoint { Id = 6, Address = "40001.10", DataType = DataValueType.Bool },
-            new DataPoint { Id = 7, Address = "40001.15", DataType = DataValueType.Bool, ModbusByteOrder = ModbusByteOrder.BADC }
+            new DataPoint { Id = 7, Address = "40001.15", DataType = DataValueType.Bool, ModbusByteOrder = ModbusByteOrder.BADC },
+            new DataPoint { Id = 8, Address = "40004", DataType = DataValueType.Bool }
         };
         try
         {
@@ -161,6 +163,7 @@ public class ModbusAddressTests
             Assert.Equal(true, values[5]);
             Assert.Equal(true, values[6]);
             Assert.Equal(true, values[7]);
+            Assert.Equal(true, values[8]);
             await strategy.WriteAsync(points[4], false);
             Assert.Equal((ushort)(1234 & ~(1 << 4)), dataStore.HoldingRegisters.ReadPoints(0, 1)[0]);
             await strategy.WriteAsync(points[6], false);
@@ -169,6 +172,9 @@ public class ModbusAddressTests
             await strategy.WriteAsync(points[3], (short)2468);
             Assert.False(dataStore.CoilDiscretes.ReadPoints(0, 1)[0]);
             Assert.Equal((ushort)2468, dataStore.HoldingRegisters.ReadPoints(0, 1)[0]);
+            await Assert.ThrowsAsync<InvalidOperationException>(() => strategy.WriteAsync(points[7], false));
+            await Assert.ThrowsAsync<InvalidOperationException>(() => strategy.WriteAsync(points[7], true));
+            Assert.Equal((ushort)0x8000, dataStore.HoldingRegisters.ReadPoints(3, 1)[0]);
             await Assert.ThrowsAsync<InvalidOperationException>(() => strategy.WriteAsync(points[2], (short)1));
         }
         finally
