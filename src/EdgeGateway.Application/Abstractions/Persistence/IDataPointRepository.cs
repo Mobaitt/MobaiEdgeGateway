@@ -23,7 +23,7 @@ public interface IDataPointRepository
     /// <summary>获取指定设备下的所有数据点</summary>
     Task<IEnumerable<DataPoint>> GetByDeviceIdAsync(int deviceId);
 
-    Task<(List<DataPoint> Items, int Total)> GetPagedByDeviceIdAsync(
+    Task<(List<DataPoint> Items, int Total, int EnabledTotal)> GetPagedByDeviceIdAsync(
         int deviceId,
         int page,
         int pageSize,

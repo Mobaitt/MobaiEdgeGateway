@@ -37,7 +37,7 @@ public class DataPointRepository : IDataPointRepository
             .ToListAsync();
 
     /// <summary>分页查询设备数据点</summary>
-    public async Task<(List<DataPoint> Items, int Total)> GetPagedByDeviceIdAsync(int deviceId, int page, int pageSize, string? search = null, int? dataType = null, bool? isEnabled = null)
+    public async Task<(List<DataPoint> Items, int Total, int EnabledTotal)> GetPagedByDeviceIdAsync(int deviceId, int page, int pageSize, string? search = null, int? dataType = null, bool? isEnabled = null)
     {
         var query = _db.DataPoints
             .Where(dp => dp.DeviceId == deviceId)
@@ -67,6 +67,8 @@ public class DataPointRepository : IDataPointRepository
 
         // 获取总数
         var total = await query.CountAsync();
+        // 汇总当前筛选范围内已启用点位数量，避免前端只按当前页统计。
+        var enabledTotal = await query.CountAsync(dp => dp.IsEnabled);
 
         // 分页查询
         var items = await query
@@ -75,7 +77,7 @@ public class DataPointRepository : IDataPointRepository
             .Take(pageSize)
             .ToListAsync();
 
-        return (items, total);
+        return (items, total, enabledTotal);
     }
 
     /// <inheritdoc/>
